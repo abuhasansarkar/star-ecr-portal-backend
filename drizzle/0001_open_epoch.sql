@@ -1,0 +1,2 @@
+ALTER TABLE "user" ADD COLUMN "role" text DEFAULT 'merchant' NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "user_cvr_unique_idx" ON "user" USING btree ("cvr") WHERE cvr IS NOT NULL AND cvr != '00000000';

@@ -1,0 +1,494 @@
+import ExcelJS from "exceljs";
+import { parse as parseCsv } from "csv-parse/sync";
+import { ApiError } from "./ApiError.js";
+import { parseMoneyInputToDkk } from "./pricing.js";
+
+export const MAX_IMPORT_ROWS = 2000;
+
+const HEADER_ALIASES = new Map([
+  // barcode (required)
+  ["barcode", "barcode"],
+  ["ean", "barcode"],
+  ["ean13", "barcode"],
+  ["gtin", "barcode"],
+  ["stregkode", "barcode"],
+
+  // name (required)
+  ["name", "name"],
+  ["productname", "name"],
+  ["title", "name"],
+  ["varenavn", "name"],
+  ["navn", "name"],
+
+  // salePrice (required)
+  ["saleprice", "salePrice"],
+  ["price", "salePrice"],
+  ["salgspris", "salePrice"],
+  ["pris", "salePrice"],
+
+  // purchasePrice
+  ["purchaseprice", "purchasePrice"],
+  ["cost", "purchasePrice"],
+  ["costprice", "purchasePrice"],
+  ["indkoebspris", "purchasePrice"],
+  ["kostpris", "purchasePrice"],
+
+  // category
+  ["category", "category"],
+  ["categoryname", "category"],
+  ["kategori", "category"],
+
+  // productCode
+  ["productcode", "productCode"],
+  ["sku", "productCode"],
+  ["varenr", "productCode"],
+  ["kode", "productCode"],
+
+  // unit
+  ["unit", "unit"],
+  ["enhed", "unit"],
+
+  // description
+  ["description", "description"],
+  ["beskrivelse", "description"],
+
+  // tax
+  ["tax", "tax"],
+  ["taxcode", "tax"],
+  ["taxrate", "tax"],
+  ["vat", "tax"],
+  ["vatrate", "tax"],
+  ["moms", "tax"],
+
+  // revenueAccount
+  ["revenueaccount", "revenueAccount"],
+  ["accountcode", "revenueAccount"],
+  ["konto", "revenueAccount"],
+  ["omsaetningskonto", "revenueAccount"],
+
+  // branch
+  ["branch", "branch"],
+  ["branchname", "branch"],
+  ["afdeling", "branch"],
+  ["filial", "branch"],
+
+  // isTaxInclusive
+  ["istaxinclusive", "isTaxInclusive"],
+  ["taxinclusive", "isTaxInclusive"],
+  ["inclvat", "isTaxInclusive"],
+  ["inklmoms", "isTaxInclusive"],
+
+  // isStarred
+  ["isstarred", "isStarred"],
+  ["starred", "isStarred"],
+  ["quickkey", "isStarred"],
+  ["favorit", "isStarred"],
+
+  // isActive
+  ["isactive", "isActive"],
+  ["active", "isActive"],
+  ["aktiv", "isActive"],
+
+  // sequence
+  ["sequence", "sequence"],
+  ["sortorder", "sequence"],
+  ["raekkefoelge", "sequence"],
+]);
+
+function normalizeHeaderKey(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/æ/g, "ae")
+    .replace(/ø/g, "oe")
+    .replace(/å/g, "aa")
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function detectCsvDelimiter(csvText) {
+  const firstLine = csvText.split(/\r?\n/).find((l) => l.trim().length > 0) || "";
+  let commas = 0;
+  let semicolons = 0;
+  let inQuotes = false;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === ",") commas++;
+      else if (ch === ";") semicolons++;
+    }
+  }
+  return semicolons > commas ? ";" : ",";
+}
+
+function extractExcelCellValue(val) {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "object") {
+    if (val instanceof Date) return val.toISOString();
+    if (Array.isArray(val.richText)) {
+      return val.richText.map((part) => part.text ?? "").join("").trim();
+    }
+    if ("result" in val) {
+      return val.result === null || val.result === undefined ? "" : String(val.result).trim();
+    }
+    if ("text" in val) {
+      return String(val.text ?? "").trim();
+    }
+    if ("error" in val) {
+      return "";
+    }
+  }
+  return String(val).trim();
+}
+
+/**
+ * Parses flexible boolean spreadsheet values (true/false, 1/0, yes/no, ja/nej).
+ */
+export function parseSpreadsheetBoolean(raw, defaultValue) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { valid: true, value: defaultValue };
+  }
+  const clean = String(raw).trim().toLowerCase();
+  if (["true", "1", "yes", "y", "ja", "j"].includes(clean)) {
+    return { valid: true, value: true };
+  }
+  if (["false", "0", "no", "n", "nej"].includes(clean)) {
+    return { valid: true, value: false };
+  }
+  return { valid: false, value: defaultValue };
+}
+
+/**
+ * Parses a money value from a spreadsheet cell, allowing numeric cells or "10,00" / "10.00" strings.
+ */
+export function parseSpreadsheetMoney(raw, defaultValue = undefined) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return defaultValue !== undefined ? { valid: true, value: defaultValue } : { valid: false, value: null };
+  }
+  const clean = typeof raw === "string" ? raw.replace(/\s*(kr\.?|dkk)\s*$/i, "").trim() : raw;
+  const parsed = parseMoneyInputToDkk(clean);
+  if (parsed === null || parsed < 0 || parsed > 10000000) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: parsed };
+}
+
+function mapRawTableToRows(indexedMatrix) {
+  const nonEmptyRows = indexedMatrix.filter(
+    (entry) => Array.isArray(entry.cells) && entry.cells.some((cell) => String(cell ?? "").trim() !== "")
+  );
+
+  if (nonEmptyRows.length < 2) {
+    throw new ApiError(400, "Spreadsheet must contain a header row and at least one product row.");
+  }
+
+  const headerRow = nonEmptyRows[0].cells;
+  const columnMap = new Map();
+
+  headerRow.forEach((rawHeader, idx) => {
+    const canonical = HEADER_ALIASES.get(normalizeHeaderKey(rawHeader));
+    if (canonical && !columnMap.has(canonical)) {
+      columnMap.set(canonical, idx);
+    }
+  });
+
+  const missingRequired = ["barcode", "name", "salePrice"].filter((col) => !columnMap.has(col));
+  if (missingRequired.length > 0) {
+    throw new ApiError(
+      400,
+      `Missing required column(s): ${missingRequired.join(", ")}. Download the import template for the expected format.`
+    );
+  }
+
+  const dataRows = nonEmptyRows.slice(1);
+  if (dataRows.length > MAX_IMPORT_ROWS) {
+    throw new ApiError(
+      400,
+      `Import file contains ${dataRows.length} rows, exceeding the maximum of ${MAX_IMPORT_ROWS} rows per upload.`
+    );
+  }
+
+  return dataRows.map(({ rowNumber, cells }) => {
+    const raw = {};
+    for (const [field, colIdx] of columnMap.entries()) {
+      raw[field] = cells[colIdx] !== undefined && cells[colIdx] !== null ? String(cells[colIdx]).trim() : "";
+    }
+    return {
+      rowNumber,
+      raw,
+    };
+  });
+}
+
+/**
+ * Parses an uploaded .csv or .xlsx Buffer into normalized raw row objects.
+ */
+export async function parseProductImportFile({ buffer, originalname }) {
+  const ext = String(originalname || "").toLowerCase().split(".").pop();
+
+  if (ext === "csv") {
+    const text = buffer.toString("utf8").replace(/^\uFEFF/, "");
+    if (!text.trim()) {
+      throw new ApiError(400, "Uploaded CSV file is empty.");
+    }
+    const delimiter = detectCsvDelimiter(text);
+    let matrix;
+    try {
+      matrix = parseCsv(text, {
+        delimiter,
+        columns: false,
+        skip_empty_lines: false,
+        trim: true,
+        relax_quotes: true,
+        relax_column_count: true,
+      });
+    } catch (err) {
+      throw new ApiError(400, `Failed to parse CSV file: ${err.message}`);
+    }
+    return mapRawTableToRows(matrix.map((cells, idx) => ({ rowNumber: idx + 1, cells })));
+  }
+
+  if (ext === "xlsx") {
+    const workbook = new ExcelJS.Workbook();
+    try {
+      await workbook.xlsx.load(buffer);
+    } catch {
+      throw new ApiError(400, "Failed to read Excel (.xlsx) file. Ensure it is a valid .xlsx workbook.");
+    }
+
+    const worksheet = workbook.worksheets[0];
+    if (!worksheet || worksheet.rowCount < 2) {
+      throw new ApiError(400, "Excel workbook does not contain a header row and product data.");
+    }
+
+    const indexedMatrix = [];
+    const maxCols = Math.max(worksheet.columnCount || 0, 20);
+    worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+      const cells = [];
+      for (let c = 1; c <= maxCols; c++) {
+        cells.push(extractExcelCellValue(row.getCell(c).value));
+      }
+      indexedMatrix.push({ rowNumber, cells });
+    });
+
+    return mapRawTableToRows(indexedMatrix);
+  }
+
+  throw new ApiError(400, "Unsupported file format. Only .csv and .xlsx files are allowed.");
+}
+
+function escapeCsvCell(value) {
+  const str = String(value ?? "");
+  const formulaSafe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\r\n;]/.test(formulaSafe)) {
+    return `"${formulaSafe.replace(/"/g, '""')}"`;
+  }
+  return formulaSafe;
+}
+
+const TEMPLATE_COLUMNS = [
+  { header: "barcode", key: "barcode", width: 16 },
+  { header: "name", key: "name", width: 28 },
+  { header: "category", key: "category", width: 20 },
+  { header: "salePrice", key: "salePrice", width: 12 },
+  { header: "purchasePrice", key: "purchasePrice", width: 14 },
+  { header: "tax", key: "tax", width: 14 },
+  { header: "revenueAccount", key: "revenueAccount", width: 16 },
+  { header: "productCode", key: "productCode", width: 14 },
+  { header: "unit", key: "unit", width: 10 },
+  { header: "description", key: "description", width: 32 },
+  { header: "isTaxInclusive", key: "isTaxInclusive", width: 15 },
+  { header: "isStarred", key: "isStarred", width: 12 },
+  { header: "isActive", key: "isActive", width: 10 },
+  { header: "sequence", key: "sequence", width: 10 },
+];
+
+const TEMPLATE_SAMPLE_ROWS = [
+  {
+    barcode: "5701234567001",
+    name: "Espresso Double",
+    category: "Coffee & Tea",
+    salePrice: "32.00",
+    purchasePrice: "5.50",
+    tax: "MOMS25",
+    revenueAccount: "1010",
+    productCode: "ESP02",
+    unit: "cup",
+    description: "Double shot organic Arabica",
+    isTaxInclusive: "true",
+    isStarred: "true",
+    isActive: "true",
+    sequence: "1",
+  },
+  {
+    barcode: "5701234567002",
+    name: "Cardamom Croissant",
+    category: "Bakery & Pastries",
+    salePrice: "28.00",
+    purchasePrice: "6.00",
+    tax: "25",
+    revenueAccount: "1010",
+    productCode: "CRO02",
+    unit: "pcs",
+    description: "Fresh baked sourdough pastry",
+    isTaxInclusive: "true",
+    isStarred: "false",
+    isActive: "true",
+    sequence: "2",
+  },
+];
+
+/**
+ * Generates a downloadable .csv or .xlsx product import template Buffer.
+ */
+export async function buildProductImportTemplate(format = "xlsx") {
+  if (format === "csv") {
+    const headers = TEMPLATE_COLUMNS.map((c) => escapeCsvCell(c.header)).join(",");
+    const rows = TEMPLATE_SAMPLE_ROWS.map((row) =>
+      TEMPLATE_COLUMNS.map((c) => escapeCsvCell(row[c.key])).join(",")
+    );
+    const content = `\uFEFF${[headers, ...rows].join("\r\n")}\r\n`;
+    return {
+      filename: "starpay-products-template.csv",
+      contentType: "text/csv; charset=utf-8",
+      buffer: Buffer.from(content, "utf8"),
+    };
+  }
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "StarPay Portal";
+
+  const sheet = workbook.addWorksheet("Products");
+  sheet.columns = TEMPLATE_COLUMNS;
+  sheet.getRow(1).font = { bold: true };
+
+  for (const row of TEMPLATE_SAMPLE_ROWS) {
+    sheet.addRow(row);
+  }
+
+  const guide = workbook.addWorksheet("Instructions");
+  guide.columns = [
+    { header: "Column", key: "col", width: 18 },
+    { header: "Required", key: "req", width: 12 },
+    { header: "Accepted Values & Notes", key: "notes", width: 65 },
+  ];
+  guide.getRow(1).font = { bold: true };
+  guide.addRows([
+    { col: "barcode", req: "Yes", notes: "Unique barcode / EAN (max 64 chars). Used to match existing products on upsert." },
+    { col: "name", req: "Yes", notes: "Product display name (max 160 chars)." },
+    { col: "category", req: "Recommended", notes: "Category name. Missing categories are auto-created if enabled." },
+    { col: "salePrice", req: "Yes", notes: "DKK price (supports 45.00 or 45,00)." },
+    { col: "purchasePrice", req: "No", notes: "Cost price in DKK (defaults to 0)." },
+    { col: "tax", req: "No", notes: "Tax code (e.g. MOMS25), name, or percentage (e.g. 25). Defaults to 25% VAT." },
+    { col: "revenueAccount", req: "No", notes: "Chart of accounts code (e.g. 1010) or name." },
+    { col: "isTaxInclusive", req: "No", notes: "true/false, yes/no, 1/0, ja/nej (defaults to true)." },
+    { col: "isStarred", req: "No", notes: "true/false to pin to POS Quick-Keys (defaults to false)." },
+    { col: "isActive", req: "No", notes: "true/false (defaults to true)." },
+  ]);
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  return {
+    filename: "starpay-products-template.xlsx",
+    contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    buffer: Buffer.from(buffer),
+  };
+}
+
+const EXPORT_COLUMNS = [
+  { header: "barcode", key: "barcode", width: 18 },
+  { header: "name", key: "name", width: 28 },
+  { header: "category", key: "category", width: 22 },
+  { header: "salePrice", key: "salePrice", width: 13 },
+  { header: "purchasePrice", key: "purchasePrice", width: 15 },
+  { header: "tax", key: "tax", width: 14 },
+  { header: "revenueAccount", key: "revenueAccount", width: 16 },
+  { header: "branch", key: "branch", width: 20 },
+  { header: "productCode", key: "productCode", width: 14 },
+  { header: "unit", key: "unit", width: 10 },
+  { header: "description", key: "description", width: 32 },
+  { header: "isTaxInclusive", key: "isTaxInclusive", width: 15 },
+  { header: "isStarred", key: "isStarred", width: 12 },
+  { header: "isActive", key: "isActive", width: 10 },
+  { header: "sequence", key: "sequence", width: 10 },
+  { header: "netPrice", key: "netPrice", width: 13 },
+  { header: "grossPrice", key: "grossPrice", width: 13 },
+  { header: "grossMarginPct", key: "grossMarginPct", width: 16 },
+];
+
+function toExportRow(product) {
+  return {
+    barcode: product.barcode,
+    name: product.name,
+    category: product.category?.name || "",
+    salePrice: Number(product.salePrice.toFixed(2)),
+    purchasePrice: Number(product.purchasePrice.toFixed(2)),
+    tax: product.tax?.code || String(product.taxRate),
+    revenueAccount: product.revenueAccount?.code || "",
+    branch: product.branchName || "",
+    productCode: product.productCode || "",
+    unit: product.unit || "pcs",
+    description: product.description || "",
+    isTaxInclusive: product.isTaxInclusive ? "true" : "false",
+    isStarred: product.isStarred ? "true" : "false",
+    isActive: product.isActive ? "true" : "false",
+    sequence: product.sequence ?? 0,
+    netPrice: Number(product.netPrice.toFixed(2)),
+    grossPrice: Number(product.grossPrice.toFixed(2)),
+    grossMarginPct: Number(product.grossMarginPct.toFixed(1)),
+  };
+}
+
+/**
+ * Generates a downloadable .csv or .xlsx product catalog export Buffer.
+ */
+export async function buildProductExportFile(
+  items,
+  { format = "xlsx", delimiter = "comma" } = {}
+) {
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const rows = items.map(toExportRow);
+
+  if (format === "csv") {
+    const sep = delimiter === "semicolon" ? ";" : ",";
+    const headers = EXPORT_COLUMNS.map((c) => escapeCsvCell(c.header)).join(sep);
+    const bodyLines = rows.map((row) =>
+      EXPORT_COLUMNS.map((c) => {
+        const val = row[c.key];
+        if (typeof val === "number") return String(val);
+        return escapeCsvCell(val);
+      }).join(sep)
+    );
+    const content = `\uFEFF${[headers, ...bodyLines].join("\r\n")}\r\n`;
+    return {
+      filename: `starpay-products-${dateStamp}.csv`,
+      contentType: "text/csv; charset=utf-8",
+      buffer: Buffer.from(content, "utf8"),
+    };
+  }
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "StarPay Portal";
+
+  const sheet = workbook.addWorksheet("Products", {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+  sheet.columns = EXPORT_COLUMNS;
+  sheet.getRow(1).font = { bold: true };
+
+  for (const row of rows) {
+    sheet.addRow(row);
+  }
+
+  for (const colKey of ["salePrice", "purchasePrice", "netPrice", "grossPrice"]) {
+    sheet.getColumn(colKey).numFmt = "0.00";
+  }
+  sheet.getColumn("grossMarginPct").numFmt = "0.0";
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  return {
+    filename: `starpay-products-${dateStamp}.xlsx`,
+    contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    buffer: Buffer.from(buffer),
+  };
+}

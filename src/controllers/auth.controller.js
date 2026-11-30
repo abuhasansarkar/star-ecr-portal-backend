@@ -1,0 +1,430 @@
+import { auth } from "../config/auth.js";
+import { isEmailWhitelisted, addToWhitelist, getWhitelistedEmails } from "../services/whitelist.service.js";
+import { lookupCvr } from "../services/cvr.service.js";
+import { ApiError } from "../utils/ApiError.js";
+import { ApiResponse } from "../utils/ApiResponse.js";
+import { db } from "../config/db.js";
+import { user as userTable } from "../db/schema.js";
+import { eq, ne, and } from "drizzle-orm";
+
+async function assertRealCvrEligible(cvr, excludeUserId = null) {
+  const cvrRecord = await lookupCvr(cvr);
+  if (!cvrRecord.isActive) {
+    throw new ApiError(
+      400,
+      `Company with CVR ${cvr} is inactive (${cvrRecord.statusCode || "Deactive"}) and cannot be registered.`
+    );
+  }
+
+  const whereClause = excludeUserId
+    ? and(eq(userTable.cvr, cvr), ne(userTable.id, excludeUserId))
+    : eq(userTable.cvr, cvr);
+
+  const existing = await db
+    .select({ id: userTable.id })
+    .from(userTable)
+    .where(whereClause)
+    .limit(1);
+
+  if (existing.length > 0) {
+    throw new ApiError(
+      409,
+      `A StarPay account is already registered for CVR number ${cvr}. ` +
+        "Each company can only have one merchant account. " +
+        "Please sign in with the existing account or contact StarPay support."
+    );
+  }
+
+  return cvrRecord;
+}
+
+/**
+ * Handles merchant registration with CVR lookup validation and crypto-only whitelist rules.
+ */
+export async function signupMerchant(req, res, next) {
+  try {
+    const {
+      email,
+      password,
+      name,
+      cvr,
+      companyName,
+      addressStreet,
+      addressNumber,
+      postCode,
+      city,
+      mobileNo,
+      countryCode,
+    } = req.body;
+    const cleanEmail = email.trim().toLowerCase();
+    const isCrypto = cvr === "00000000";
+
+    let resolvedCompanyName = companyName;
+    if (isCrypto) {
+      const allowed = await isEmailWhitelisted(cleanEmail);
+      if (!allowed) {
+        throw new ApiError(
+          403,
+          "This email is not authorized for crypto-only registration (CVR 00000000). Please sign up with a valid Danish CVR number or contact StarPay support."
+        );
+      }
+    } else {
+      const cvrRecord = await assertRealCvrEligible(cvr);
+      resolvedCompanyName = cvrRecord.companyName || companyName;
+    }
+
+    const userResult = await auth.api.signUpEmail({
+      body: {
+        email: cleanEmail,
+        password,
+        name: name.trim(),
+        cvr,
+        companyName: isCrypto ? companyName || "Crypto Merchant" : resolvedCompanyName,
+        addressStreet: isCrypto ? addressStreet || "N/A" : addressStreet,
+        addressNumber: isCrypto ? addressNumber || "N/A" : addressNumber,
+        postCode: isCrypto ? postCode || "0000" : postCode,
+        city: isCrypto ? city || "Global" : city,
+        mobileNo: mobileNo?.trim() || undefined,
+        countryCode: countryCode?.trim().toUpperCase() || undefined,
+        isCryptoOnly: isCrypto,
+      },
+      headers: req.headers,
+    });
+
+    let otpSent = true;
+    try {
+      await auth.api.sendVerificationOTP({
+        body: {
+          email: cleanEmail,
+          type: "email-verification",
+        },
+        headers: req.headers,
+      });
+    } catch (otpErr) {
+      otpSent = false;
+      console.warn("Could not auto-send verification OTP:", otpErr.message);
+    }
+
+    const message = otpSent
+      ? "Merchant registration successful. A verification OTP code has been sent to your email."
+      : "Merchant registration successful, but we could not send the verification email automatically. Please request a new OTP code.";
+
+    return res.status(201).json(
+      new ApiResponse(
+        201,
+        {
+          user: userResult.user,
+          requiresEmailOtpVerification: true,
+          otpSent,
+          isCryptoOnly: isCrypto,
+        },
+        message
+      )
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Sends OTP code for sign-in, email-verification, or forget-password.
+ */
+export async function requestOtp(req, res, next) {
+  try {
+    const { email, type } = req.body;
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (type === "change-email") {
+      const session = await auth.api.getSession({ headers: req.headers });
+      if (!session?.user) {
+        throw new ApiError(401, "Authentication is required to request an email change OTP.");
+      }
+    }
+
+    await auth.api.sendVerificationOTP({
+      body: { email: cleanEmail, type },
+      headers: req.headers,
+    });
+
+    return res.status(200).json(new ApiResponse(200, { email: cleanEmail, type }, `OTP code sent for ${type}`));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Verifies email using Better Auth's OTP verification.
+ */
+export async function verifyEmailOtp(req, res, next) {
+  try {
+    const { email, otp } = req.body;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+
+    const result = await auth.api.verifyEmailOTP({
+      body: { email: cleanEmail, otp: cleanOtp },
+      headers: req.headers,
+    });
+
+    if (!result || result.status === false) {
+      throw new ApiError(400, "Invalid or expired verification code. Please check your email or request a new code.");
+    }
+
+    return res.status(200).json(new ApiResponse(200, result, "Email verified successfully"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Resets user password using the OTP code received via email.
+ */
+export async function resetPasswordWithOtp(req, res, next) {
+  try {
+    const { email, otp, password } = req.body;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+
+    const result = await auth.api.resetPasswordEmailOTP({
+      body: { email: cleanEmail, otp: cleanOtp, password },
+      headers: req.headers,
+    });
+
+    if (!result || (result.success === false && result.status === false)) {
+      throw new ApiError(400, "Failed to reset password. The verification code is invalid or has expired.");
+    }
+
+    return res.status(200).json(
+      new ApiResponse(200, { success: true }, "Password reset successfully. You can now log in.")
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Pre-verifies whether a password reset OTP is valid before the user enters a new password.
+ */
+export async function verifyResetOtp(req, res, next) {
+  try {
+    const { email, otp } = req.body;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = otp.trim();
+
+    const checkResult = await auth.api.checkVerificationOTP({
+      body: {
+        email: cleanEmail,
+        type: "forget-password",
+        otp: cleanOtp,
+      },
+      headers: req.headers,
+    });
+
+    if (!checkResult || checkResult.success === false) {
+      throw new ApiError(400, "Invalid or expired verification code. Please check your email or request a new code.");
+    }
+
+    return res.status(200).json(
+      new ApiResponse(200, { valid: true, email: cleanEmail }, "Verification code is valid. You can now set your new password.")
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Checks if an email is whitelisted for crypto signup.
+ */
+export async function checkCryptoWhitelist(req, res, next) {
+  try {
+    const { email } = req.validated?.query || req.query;
+    const whitelisted = await isEmailWhitelisted(email);
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        { email, isWhitelisted: whitelisted },
+        whitelisted ? "Email is eligible for crypto-only registration" : "Email is not in crypto whitelist"
+      )
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Adds an email to the crypto whitelist.
+ */
+export async function addCryptoWhitelist(req, res, next) {
+  try {
+    const { email, merchantName, notes } = req.body;
+    const entry = await addToWhitelist({ email, merchantName, notes });
+    return res.status(201).json(new ApiResponse(201, entry, "Email successfully added to crypto whitelist"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Lists all whitelisted crypto emails.
+ */
+export async function listCryptoWhitelist(req, res, next) {
+  try {
+    const list = await getWhitelistedEmails();
+    return res.status(200).json(new ApiResponse(200, list, "Whitelisted crypto merchants fetched"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Completes onboarding for Google OAuth users by attaching a CVR + company details.
+ */
+export async function completeGoogleOnboarding(req, res, next) {
+  try {
+    const currentUser = req.user;
+    if (!currentUser) {
+      throw new ApiError(401, "Unauthorized. Please sign in with Google first.");
+    }
+
+    const userId = currentUser.id;
+    const userEmail = currentUser.email;
+
+    const existing = await db
+      .select({ id: userTable.id, cvr: userTable.cvr })
+      .from(userTable)
+      .where(eq(userTable.id, userId))
+      .limit(1);
+
+    if (!existing.length) {
+      throw new ApiError(404, "User account not found.");
+    }
+    if (existing[0].cvr) {
+      throw new ApiError(409, "Your account already has a CVR number attached. Contact support if you need to change it.");
+    }
+
+    const { cvr, companyName, addressStreet, addressNumber, postCode, city, mobileNo, countryCode } =
+      req.body;
+    const isCrypto = cvr === "00000000";
+
+    let resolvedCompanyName = companyName;
+    if (isCrypto) {
+      const allowed = await isEmailWhitelisted(userEmail);
+      if (!allowed) {
+        throw new ApiError(
+          403,
+          "This email is not authorized for crypto-only registration (CVR 00000000). Please use a valid Danish CVR number or contact StarPay support."
+        );
+      }
+    } else {
+      const cvrRecord = await assertRealCvrEligible(cvr, userId);
+      resolvedCompanyName = cvrRecord.companyName || companyName;
+    }
+
+    const [updatedUser] = await db
+      .update(userTable)
+      .set({
+        cvr,
+        companyName: isCrypto ? companyName || "Crypto Merchant" : resolvedCompanyName,
+        addressStreet: isCrypto ? addressStreet || "N/A" : addressStreet,
+        addressNumber: isCrypto ? addressNumber || "N/A" : addressNumber,
+        postCode: isCrypto ? postCode || "0000" : postCode,
+        city: isCrypto ? city || "Global" : city,
+        mobileNo: mobileNo?.trim() || null,
+        countryCode: countryCode?.trim().toUpperCase() || null,
+        isCryptoOnly: isCrypto,
+        updatedAt: new Date(),
+      })
+      .where(eq(userTable.id, userId))
+      .returning();
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        { user: updatedUser },
+        "Company CVR successfully linked to your Google account."
+      )
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Pre-checks whether a CVR is already registered.
+ */
+export async function checkCvrRegistered(req, res, next) {
+  try {
+    const { cvr } = req.validated?.query || req.query;
+
+    if (cvr === "00000000") {
+      return res.status(200).json(
+        new ApiResponse(
+          200,
+          { alreadyRegistered: false, companyName: null },
+          "Crypto CVR is always available for new registrations"
+        )
+      );
+    }
+
+    const existing = await db
+      .select({ id: userTable.id })
+      .from(userTable)
+      .where(eq(userTable.cvr, cvr))
+      .limit(1);
+
+    const alreadyRegistered = existing.length > 0;
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          alreadyRegistered,
+          companyName: null,
+        },
+        alreadyRegistered
+          ? `CVR ${cvr} is already registered with a StarPay account`
+          : `CVR ${cvr} is available for registration`
+      )
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Returns the authenticated merchant's full profile from PostgreSQL.
+ */
+export async function getMerchantProfile(req, res, next) {
+  try {
+    const userId = req.user.id;
+    const records = await db
+      .select()
+      .from(userTable)
+      .where(eq(userTable.id, userId))
+      .limit(1);
+
+    const userProfile = records[0] || req.user;
+    const safeSession = req.session
+      ? {
+          id: req.session.id,
+          userId: req.session.userId,
+          expiresAt: req.session.expiresAt,
+          ipAddress: req.session.ipAddress ?? null,
+          userAgent: req.session.userAgent ?? null,
+        }
+      : undefined;
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          user: userProfile,
+          session: safeSession,
+        },
+        "Merchant profile retrieved successfully"
+      )
+    );
+  } catch (error) {
+    next(error);
+  }
+}

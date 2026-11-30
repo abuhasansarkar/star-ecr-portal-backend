@@ -1,0 +1,265 @@
+import { z } from "zod";
+import { parseMoneyInputToDkk } from "../utils/pricing.js";
+
+const moneyField = z.preprocess(
+  (val) => {
+    const parsed = parseMoneyInputToDkk(val);
+    return parsed === null ? val : parsed;
+  },
+  z
+    .number({ error: "Amount must be a valid number (e.g. 10.00 or 10,00)" })
+    .min(0, "Amount cannot be negative")
+    .max(10000000, "Amount exceeds maximum allowed value")
+);
+
+const positiveQtyField = z.coerce.number().gt(0, "Quantity must be greater than 0").max(100000);
+
+const taxRateField = z.preprocess(
+  (val) => {
+    const parsed = parseMoneyInputToDkk(val);
+    return parsed === null ? val : parsed;
+  },
+  z.number().min(0).max(100)
+);
+
+const uuidParam = z.object({
+  id: z.string().uuid("Invalid resource ID"),
+});
+
+export const ecrIdParamSchema = z.object({ params: uuidParam });
+
+// Branches
+export const createBranchSchema = z.object({
+  body: z.object({
+    name: z.string().trim().min(1, "Branch name is required").max(100),
+    addressStreet: z.string().trim().max(200).optional(),
+    addressPostal: z.string().trim().max(200).optional(),
+    addressCity: z.string().trim().max(200).optional(),
+    phone: z.string().trim().max(20).optional(),
+    timeZone: z.string().trim().max(50).optional(),
+    active: z.boolean().optional().default(true),
+  }),
+});
+
+export const updateBranchSchema = z.object({
+  params: uuidParam,
+  body: z
+    .object({
+      name: z.string().trim().min(1).max(100).optional(),
+      addressStreet: z.string().trim().max(200).nullable().optional(),
+      addressPostal: z.string().trim().max(200).nullable().optional(),
+      addressCity: z.string().trim().max(200).nullable().optional(),
+      phone: z.string().trim().max(20).nullable().optional(),
+      timeZone: z.string().trim().max(50).optional(),
+      active: z.boolean().optional(),
+    })
+    .refine((d) => Object.keys(d).length > 0, "At least one branch field is required"),
+});
+
+const jsonStringField = z.string().refine(
+  (val) => {
+    try {
+      const parsed = JSON.parse(val);
+      return typeof parsed === "object" && parsed !== null;
+    } catch {
+      return false;
+    }
+  },
+  { message: "permissionsBlob must be a valid JSON object string" }
+);
+
+// POS Roles & Staff Accounts
+export const createPosRoleSchema = z.object({
+  body: z.object({
+    name: z.string().trim().min(1, "Role name is required").max(50),
+    permissionsBlob: jsonStringField.optional().default("{}"),
+  }),
+});
+
+export const updatePosRoleSchema = z.object({
+  params: uuidParam,
+  body: z
+    .object({
+      name: z.string().trim().min(1).max(50).optional(),
+      permissionsBlob: jsonStringField.optional(),
+    })
+    .refine((d) => Object.keys(d).length > 0, "At least one role field is required"),
+});
+
+export const createStaffAccountSchema = z.object({
+  body: z.object({
+    branchId: z.string().uuid().nullable().optional(),
+    roleId: z.string().uuid().nullable().optional(),
+    username: z.string().trim().min(2).max(50),
+    password: z.string().min(4, "PIN or password must be at least 4 characters").max(100),
+    active: z.boolean().optional().default(true),
+  }),
+});
+
+export const updateStaffAccountSchema = z.object({
+  params: uuidParam,
+  body: z
+    .object({
+      branchId: z.string().uuid().nullable().optional(),
+      roleId: z.string().uuid().nullable().optional(),
+      username: z.string().trim().min(2).max(50).optional(),
+      password: z.string().min(4).max(100).optional(),
+      active: z.boolean().optional(),
+    })
+    .refine((d) => Object.keys(d).length > 0, "At least one staff field is required"),
+});
+
+export const staffLoginSchema = z.object({
+  body: z.object({
+    username: z.string().trim().min(1),
+    password: z.string().min(1),
+    deviceId: z.string().uuid().nullable().optional(),
+  }),
+});
+
+export const staffLogoutSchema = z.object({
+  body: z.object({
+    sessionId: z.string().uuid(),
+  }),
+});
+
+// Payment Methods
+export const createPaymentMethodSchema = z.object({
+  body: z.object({
+    code: z.string().trim().min(1).max(20),
+    description: z.string().trim().min(1).max(50),
+    isDigital: z.boolean().optional().default(false),
+    isActive: z.boolean().optional().default(true),
+  }),
+});
+
+export const updatePaymentMethodSchema = z.object({
+  params: uuidParam,
+  body: z
+    .object({
+      code: z.string().trim().min(1).max(20).optional(),
+      description: z.string().trim().min(1).max(50).optional(),
+      isDigital: z.boolean().optional(),
+      isActive: z.boolean().optional(),
+    })
+    .refine((d) => Object.keys(d).length > 0, "At least one payment method field is required"),
+});
+
+// Shifts
+export const openShiftSchema = z.object({
+  body: z.object({
+    branchId: z.string().uuid().nullable().optional(),
+    staffUserId: z.string().uuid().nullable().optional(),
+    deviceId: z.string().uuid().nullable().optional(),
+    openingFloat: moneyField.optional().default(0),
+  }),
+});
+
+export const closeShiftSchema = z.object({
+  params: uuidParam,
+  body: z.object({
+    closingCashCounted: moneyField,
+  }),
+});
+
+// Transactions & Refunds
+export const createTransactionSchema = z.object({
+  body: z.object({
+    branchId: z.string().uuid().nullable().optional(),
+    deviceId: z.string().uuid().nullable().optional(),
+    staffUserId: z.string().uuid().nullable().optional(),
+    shiftId: z.string().uuid().nullable().optional(),
+    staffSessionId: z.string().uuid().nullable().optional(),
+    customerReference: z.string().trim().max(64).nullable().optional(),
+    isTraining: z.boolean().optional().default(false),
+    lines: z
+      .array(
+        z.object({
+          productId: z.string().uuid().nullable().optional(),
+          productCode: z.string().trim().max(30).optional(),
+          productName: z.string().trim().min(1).max(160).optional(),
+          quantity: positiveQtyField,
+          unitPrice: moneyField.optional(),
+          isTaxInclusive: z.boolean().optional(),
+          vatRate: taxRateField.optional(),
+          discount: moneyField.optional().default(0),
+        })
+      )
+      .min(1, "Transaction must contain at least one line item"),
+    payments: z
+      .array(
+        z.object({
+          paymentMethodId: z.string().uuid().nullable().optional(),
+          paymentMethodCode: z.string().trim().max(20).optional(),
+          amount: moneyField,
+          currency: z.string().trim().max(10).optional().default("DKK"),
+          externalReference: z.string().trim().max(100).nullable().optional(),
+        })
+      )
+      .min(1, "Transaction must contain at least one payment"),
+  }),
+});
+
+export const refundTransactionSchema = z.object({
+  params: uuidParam,
+  body: z
+    .object({
+      branchId: z.string().uuid().nullable().optional(),
+      deviceId: z.string().uuid().nullable().optional(),
+      staffUserId: z.string().uuid().nullable().optional(),
+      shiftId: z.string().uuid().nullable().optional(),
+      staffSessionId: z.string().uuid().nullable().optional(),
+      reason: z.string().trim().max(250).optional(),
+    })
+    .optional()
+    .default({}),
+});
+
+export const listTransactionsQuerySchema = z.object({
+  query: z.object({
+    branchId: z.string().uuid().optional(),
+    status: z.enum(["completed", "refunded", "voided"]).optional(),
+    isTraining: z
+      .enum(["true", "false"])
+      .transform((v) => v === "true")
+      .optional(),
+    from: z.string().datetime().optional(),
+    to: z.string().datetime().optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+  }),
+});
+
+// Compliance & Outbound Sync
+export const journalQuerySchema = z.object({
+  query: z.object({
+    branchId: z.string().uuid().optional(),
+    deviceId: z.string().uuid().optional(),
+    eventType: z.string().trim().max(50).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+  }),
+});
+
+export const createSaftExportSchema = z.object({
+  body: z.object({
+    branchId: z.string().uuid().nullable().optional(),
+    deviceId: z.string().uuid().nullable().optional(),
+    exportType: z.enum(["PERIODIC", "ANNUAL", "AUDIT"]).optional().default("PERIODIC"),
+    periodStart: z.string().datetime(),
+    periodEnd: z.string().datetime(),
+  }),
+});
+
+export const outboundSyncQuerySchema = z.object({
+  query: z.object({
+    status: z.enum(["pending", "sent", "failed"]).default("pending"),
+    limit: z.coerce.number().int().min(1).max(200).default(100),
+  }),
+});
+
+export const ackOutboundSyncSchema = z.object({
+  body: z.object({
+    syncIds: z.array(z.coerce.number().int().positive()).min(1).max(500),
+  }),
+});

@@ -1,0 +1,124 @@
+import dotenv from "dotenv";
+import { resolve, dirname } from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+dotenv.config({ path: resolve(__dirname, "../../.env") });
+dotenv.config();
+
+const NODE_ENV = process.env.NODE_ENV || "development";
+const DEFAULT_DEV_SECRET = "starpay-dev-only-secret-change-before-production-32chars";
+const rawSecret = process.env.BETTER_AUTH_SECRET?.trim() || "";
+
+const DB_HOST = process.env.DB_HOST?.trim() || "localhost";
+const DB_PORT = Number(process.env.DB_PORT) || 5432;
+const DB_USER = process.env.DB_USER?.trim() || "postgres";
+const DB_PASSWORD = process.env.DB_PASSWORD ?? "postgres";
+const DB_NAME = process.env.DB_NAME?.trim() || "starpay";
+
+const constructedDatabaseUrl = `postgresql://${encodeURIComponent(DB_USER)}:${encodeURIComponent(DB_PASSWORD)}@${DB_HOST}:${DB_PORT}/${DB_NAME}`;
+const DATABASE_URL = process.env.DATABASE_URL?.trim() || constructedDatabaseUrl;
+
+const hasExplicitDbConfig = Boolean(
+  process.env.DATABASE_URL?.trim() ||
+    (process.env.DB_HOST?.trim() && process.env.DB_USER?.trim() && process.env.DB_NAME?.trim())
+);
+
+if (NODE_ENV === "production") {
+  if (!hasExplicitDbConfig) {
+    throw new Error("FATAL: DATABASE_URL (or DB_HOST/DB_USER/DB_PASSWORD/DB_NAME) must be set in production.");
+  }
+  if (
+    !rawSecret ||
+    rawSecret.length < 32 ||
+    rawSecret === "your_better_auth_secret_minimum_32_characters" ||
+    rawSecret === "starpay-default-secret-key-min-32-chars-long"
+  ) {
+    throw new Error("FATAL: A strong BETTER_AUTH_SECRET (at least 32 chars) must be set in production.");
+  }
+}
+
+const rawClientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+const CLIENT_ORIGINS = rawClientUrl
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+export const env = {
+  PORT: Number(process.env.PORT) || 5000,
+  NODE_ENV,
+  CLIENT_URL: CLIENT_ORIGINS[0] || "http://localhost:3000",
+  CLIENT_ORIGINS: CLIENT_ORIGINS.length > 0 ? CLIENT_ORIGINS : ["http://localhost:3000"],
+
+  // Database Connection & Pool Variables
+  DB_HOST,
+  DB_PORT,
+  DB_USER,
+  DB_PASSWORD,
+  DB_NAME,
+  DATABASE_URL,
+  DB_POOL_MAX: Number(process.env.DB_POOL_MAX) || 20,
+  DB_IDLE_TIMEOUT_MS: Number(process.env.DB_IDLE_TIMEOUT_MS) || 30000,
+  DB_CONNECTION_TIMEOUT_MS: Number(process.env.DB_CONNECTION_TIMEOUT_MS) || 5000,
+  DB_SSL: process.env.DB_SSL === "true",
+
+  // Better Auth & OAuth
+  BETTER_AUTH_SECRET: rawSecret || DEFAULT_DEV_SECRET,
+  BETTER_AUTH_URL: (process.env.BETTER_AUTH_URL || "http://localhost:5000").replace(/\/+$/, ""),
+  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID?.trim() || "",
+  GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET?.trim() || "",
+
+  // Danish CVR Registry (Virk)
+  CVR_API_BASE_URL: (process.env.CVR_API_BASE_URL || "http://distribution.virk.dk").replace(/\/+$/, ""),
+  CVR_API_USER: process.env.CVR_API_USER?.trim() || "",
+  CVR_API_PASSWORD: process.env.CVR_API_PASSWORD?.trim() || "",
+  CVR_API_TOKEN: process.env.CVR_API_TOKEN?.trim() || "",
+  CVR_API_TIMEOUT_MS: Number(process.env.CVR_API_TIMEOUT_MS) || 8000,
+  ENABLE_MOCK_CVR: process.env.ENABLE_MOCK_CVR === "true",
+
+  // Email / SMTP
+  GMAIL_USER: process.env.GMAIL_USER?.trim() || "",
+  GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "") || "",
+  SMTP_HOST: process.env.SMTP_HOST?.trim() || "",
+  SMTP_PORT: Number(process.env.SMTP_PORT) || 587,
+  SMTP_USER: process.env.SMTP_USER?.trim() || "",
+  SMTP_PASS: process.env.SMTP_PASS || "",
+  EMAIL_FROM: process.env.EMAIL_FROM?.trim() || "noreply@starpay.dk",
+
+  // Star ECR / Danish POS & SAF-T Defaults
+  DEFAULT_CURRENCY: process.env.DEFAULT_CURRENCY?.trim() || "DKK",
+  DEFAULT_TIMEZONE: process.env.DEFAULT_TIMEZONE?.trim() || "Europe/Copenhagen",
+  DEFAULT_VAT_RATE_BPS: Number(process.env.DEFAULT_VAT_RATE_BPS) || 2500,
+  SAFT_VERSION: process.env.SAFT_VERSION?.trim() || "1.0",
+};
+
+export function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  const clean = origin.replace(/\/+$/, "");
+  if (env.CLIENT_ORIGINS.includes(clean)) return true;
+
+  if (NODE_ENV === "development") {
+    try {
+      const parsed = new URL(clean);
+      const host = parsed.hostname.toLowerCase();
+      const isLocalHost =
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "[::1]" ||
+        /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && isLocalHost) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export default env;

@@ -1,0 +1,137 @@
+import express from "express";
+import cors from "cors";
+import cookieParser from "cookie-parser";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import { toNodeHandler } from "better-auth/node";
+import { env, isAllowedOrigin } from "./config/env.js";
+import { auth } from "./config/auth.js";
+import apiRouter from "./routes/index.js";
+import { errorHandler } from "./middlewares/error.middleware.js";
+import { ApiError } from "./utils/ApiError.js";
+
+const app = express();
+
+// Respect reverse proxy headers (Docker / Nginx / Load Balancers) for accurate IP rate limiting
+app.set("trust proxy", 1);
+
+// 1. Security & CORS configuration
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  })
+);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (isAllowedOrigin(origin)) {
+        return callback(null, true);
+      }
+      return callback(new ApiError(403, "Origin not allowed by CORS policy"));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "Cookie"],
+  })
+);
+
+// 2. Rate limiting
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many authentication requests, please try again later.",
+  },
+});
+
+const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many OTP attempts, please wait 15 minutes before trying again.",
+  },
+});
+
+const cvrLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many CVR lookup requests, please try again later.",
+  },
+});
+
+const catalogWriteLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 180,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many catalog updates in a short time. Please slow down slightly.",
+  },
+});
+
+const staffLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many POS staff login attempts, please try again later.",
+  },
+});
+
+app.use("/api/auth/email-otp", otpLimiter);
+app.use("/api/v1/auth/otp", otpLimiter);
+app.use("/api/v1/auth/password/reset-with-otp", otpLimiter);
+app.use("/api/v1/cvr", cvrLimiter);
+app.use("/api/v1/auth/check-cvr", cvrLimiter);
+app.use("/api/v1/staff/sessions/login", staffLoginLimiter);
+app.use("/api/v1/products", catalogWriteLimiter);
+app.use("/api/v1/categories", catalogWriteLimiter);
+app.use("/api/v1/taxes", catalogWriteLimiter);
+app.use("/api/v1/revenue-accounts", catalogWriteLimiter);
+app.use("/api/auth", authLimiter);
+app.use("/api/v1/auth", authLimiter);
+
+// 3. Better Auth catch-all MUST be mounted BEFORE express.json()
+app.all("/api/auth/*splat", toNodeHandler(auth));
+
+// 4. Body parsers (only after Better Auth handler)
+app.use(express.json({ limit: "100kb" }));
+app.use(express.urlencoded({ extended: true, limit: "100kb" }));
+app.use(cookieParser());
+
+// 5. API v1 Routes
+app.use("/api/v1", apiRouter);
+
+// 6. Root Route
+app.get("/", (req, res) => {
+  res.json({
+    name: "StarPay Portal Backend API",
+    version: "1.0.0",
+    status: "running",
+    docs: "/api/v1/health",
+  });
+});
+
+// 7. 404 Catch-All Handler
+app.use((req, res, next) => {
+  next(new ApiError(404, `Endpoint ${req.method} ${req.originalUrl} not found`));
+});
+
+// 8. Global Error Handler
+app.use(errorHandler);
+
+export default app;

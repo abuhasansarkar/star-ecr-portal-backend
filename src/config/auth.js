@@ -1,0 +1,112 @@
+import { env, isAllowedOrigin } from "./env.js";
+import { betterAuth } from "better-auth";
+import { emailOTP } from "better-auth/plugins";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { db } from "./db.js";
+import * as schema from "../db/schema.js";
+import { sendOtpEmail } from "./mailer.js";
+
+const socialProviders = {};
+
+if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+  socialProviders.google = {
+    clientId: env.GOOGLE_CLIENT_ID,
+    clientSecret: env.GOOGLE_CLIENT_SECRET,
+  };
+  if (env.NODE_ENV === "development") {
+    console.log("Google OAuth configured.");
+  }
+} else if (env.NODE_ENV === "development") {
+  console.warn("Google OAuth is NOT configured — missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET.");
+}
+
+export const auth = betterAuth({
+  database: drizzleAdapter(db, {
+    provider: "pg",
+    schema: {
+      user: schema.user,
+      session: schema.session,
+      account: schema.account,
+      verification: schema.verification,
+    },
+    usePlural: false,
+  }),
+  secret: env.BETTER_AUTH_SECRET,
+  baseURL: env.BETTER_AUTH_URL,
+  trustedOrigins: (request) => {
+    const origins = new Set(env.CLIENT_ORIGINS);
+    const reqOrigin = request?.headers?.get?.("origin");
+    if (reqOrigin && isAllowedOrigin(reqOrigin)) {
+      origins.add(reqOrigin.replace(/\/+$/, ""));
+    }
+    return [...origins];
+  },
+  emailAndPassword: {
+    enabled: true,
+    requireEmailVerification: true,
+  },
+  account: {
+    accountLinking: {
+      enabled: true,
+      trustedProviders: ["google"],
+    },
+  },
+  socialProviders,
+  plugins: [
+    emailOTP({
+      async sendVerificationOTP({ email, otp, type }) {
+        await sendOtpEmail({ email, otp, type });
+      },
+      otpLength: 6,
+      expiresIn: 900, // 15 minutes
+      disableSignUp: true,
+    }),
+  ],
+  user: {
+    additionalFields: {
+      cvr: {
+        type: "string",
+        required: false,
+      },
+      companyName: {
+        type: "string",
+        required: false,
+      },
+      addressStreet: {
+        type: "string",
+        required: false,
+      },
+      addressNumber: {
+        type: "string",
+        required: false,
+      },
+      postCode: {
+        type: "string",
+        required: false,
+      },
+      city: {
+        type: "string",
+        required: false,
+      },
+      mobileNo: {
+        type: "string",
+        required: false,
+      },
+      countryCode: {
+        type: "string",
+        required: false,
+      },
+      isCryptoOnly: {
+        type: "boolean",
+        defaultValue: false,
+        required: false,
+      },
+      role: {
+        type: "string",
+        defaultValue: "merchant",
+        required: false,
+        input: false,
+      },
+    },
+  },
+});

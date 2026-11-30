@@ -1,0 +1,81 @@
+import { env } from "../config/env.js";
+
+function getPgError(err) {
+  const code = err?.code || err?.cause?.code;
+  const constraint = err?.constraint || err?.cause?.constraint;
+  return { code, constraint };
+}
+
+const TEXT_STATUS_MAP = {
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  UNPROCESSABLE_ENTITY: 422,
+  TOO_MANY_REQUESTS: 429,
+};
+
+function normalizeStatusCode(err) {
+  const { code } = getPgError(err);
+  if (code === "23505") return 409;
+  if (code === "23503" || code === "22P02") return 400;
+
+  if (typeof err?.status === "string" && TEXT_STATUS_MAP[err.status]) {
+    return TEXT_STATUS_MAP[err.status];
+  }
+
+  const candidate = Number(err?.statusCode ?? err?.status);
+  if (Number.isInteger(candidate) && candidate >= 100 && candidate < 600) {
+    return candidate;
+  }
+  return 500;
+}
+
+function conflictMessageFromConstraint(constraint) {
+  if (!constraint) return "A record with this value already exists.";
+  if (constraint.includes("user_cvr_unique_idx")) return "A StarPay account is already registered for this CVR number.";
+  if (constraint.includes("user_email_key")) return "An account with this email already exists.";
+  if (constraint.includes("pos_transactions_merchant_receipt_idx")) {
+    return "Receipt number conflict detected. Please retry the transaction.";
+  }
+  if (constraint.includes("barcode")) return "A product with this barcode already exists.";
+  if (constraint.includes("product_categories")) return "A category with this name already exists.";
+  if (constraint.includes("taxes")) return "A tax with this name already exists.";
+  if (constraint.includes("revenue_accounts")) return "A revenue account with this code already exists.";
+  if (constraint.includes("branches")) return "A branch with this name already exists.";
+  if (constraint.includes("pos_roles")) return "A POS role with this name already exists.";
+  if (constraint.includes("pos_staff_accounts")) return "A staff account with this username already exists.";
+  if (constraint.includes("payment_methods")) return "A payment method with this code already exists.";
+  return "A record with this value already exists.";
+}
+
+export function errorHandler(err, req, res, next) {
+  const statusCode = normalizeStatusCode(err);
+  const { code, constraint } = getPgError(err);
+
+  let message = err?.message || "Internal Server Error";
+  if (code === "23505") {
+    message = conflictMessageFromConstraint(constraint);
+  } else if (code === "23503") {
+    message = "Referenced resource does not exist.";
+  } else if (code === "22P02") {
+    message = "Invalid request data.";
+  } else if (statusCode >= 500 && env.NODE_ENV === "production") {
+    message = "Internal Server Error";
+  }
+
+    const errors = Array.isArray(err?.errors) ? err.errors : [];
+
+    if (statusCode >= 500) {
+      console.error("Internal Server Error:", err);
+    }
+
+    res.status(statusCode).json({
+      success: false,
+      statusCode,
+      message,
+      errors,
+      ...(env.NODE_ENV === "development" && { stack: err?.stack }),
+    });
+  }

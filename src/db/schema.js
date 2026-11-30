@@ -1,0 +1,770 @@
+import {
+  pgTable,
+  pgSequence,
+  text,
+  boolean,
+  timestamp,
+  date,
+  varchar,
+  serial,
+  integer,
+  uuid,
+  jsonb,
+  index,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
+import { relations, sql } from "drizzle-orm";
+
+/**
+ * Better Auth User Table
+ * Contains core authentication fields plus StarPay custom company/merchant fields
+ */
+export const user = pgTable(
+  "user",
+  {
+    id: text("id").primaryKey().notNull(),
+    name: text("name").notNull(),
+    email: text("email").notNull(),
+    emailVerified: boolean("emailVerified").notNull().default(false),
+    image: text("image"),
+    createdAt: timestamp("createdAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updatedAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    cvr: text("cvr"),
+    companyName: text("companyName"),
+    addressStreet: text("addressStreet"),
+    addressNumber: text("addressNumber"),
+    postCode: text("postCode"),
+    city: text("city"),
+    mobileNo: text("mobileNo"),
+    countryCode: varchar("countryCode", { length: 2 }),
+    isCryptoOnly: boolean("isCryptoOnly").default(false),
+    role: text("role").default("merchant").notNull(),
+  },
+  (table) => [
+    unique("user_email_key").on(table.email),
+    // Partial unique index: enforce one account per real CVR, but allow many crypto-only (00000000) accounts
+    uniqueIndex("user_cvr_unique_idx")
+      .on(table.cvr)
+      .where(sql`cvr IS NOT NULL AND cvr != '00000000'`),
+  ]
+);
+
+/**
+ * Better Auth Session Table
+ */
+export const session = pgTable(
+  "session",
+  {
+    id: text("id").primaryKey().notNull(),
+    expiresAt: timestamp("expiresAt", { withTimezone: true, mode: "date" }).notNull(),
+    token: text("token").notNull(),
+    createdAt: timestamp("createdAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updatedAt", { withTimezone: true, mode: "date" }).notNull(),
+    ipAddress: text("ipAddress"),
+    userAgent: text("userAgent"),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+  },
+  (table) => [
+    index("session_userId_idx").on(table.userId),
+    unique("session_token_key").on(table.token),
+  ]
+);
+
+/**
+ * Better Auth Account Table (Passwords & OAuth Providers)
+ */
+export const account = pgTable(
+  "account",
+  {
+    id: text("id").primaryKey().notNull(),
+    accountId: text("accountId").notNull(),
+    providerId: text("providerId").notNull(),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    accessToken: text("accessToken"),
+    refreshToken: text("refreshToken"),
+    idToken: text("idToken"),
+    accessTokenExpiresAt: timestamp("accessTokenExpiresAt", { withTimezone: true, mode: "date" }),
+    refreshTokenExpiresAt: timestamp("refreshTokenExpiresAt", { withTimezone: true, mode: "date" }),
+    scope: text("scope"),
+    password: text("password"),
+    createdAt: timestamp("createdAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updatedAt", { withTimezone: true, mode: "date" }).notNull(),
+  },
+  (table) => [
+    index("account_userId_idx").on(table.userId),
+  ]
+);
+
+/**
+ * Better Auth Verification Table (Email OTPs & tokens)
+ */
+export const verification = pgTable(
+  "verification",
+  {
+    id: text("id").primaryKey().notNull(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
+    expiresAt: timestamp("expiresAt", { withTimezone: true, mode: "date" }).notNull(),
+    createdAt: timestamp("createdAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updatedAt", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("verification_identifier_idx").on(table.identifier),
+  ]
+);
+
+/**
+ * StarPay Crypto Whitelist Table
+ * Pre-approved merchants permitted to register with crypto bypass (CVR 00000000)
+ */
+export const cryptoWhitelist = pgTable(
+  "crypto_whitelist",
+  {
+    id: serial("id").primaryKey().notNull(),
+    email: varchar("email", { length: 255 }).notNull(),
+    merchantName: varchar("merchant_name", { length: 255 }),
+    isActive: boolean("is_active").default(true),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).default(sql`CURRENT_TIMESTAMP`),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => [
+    unique("crypto_whitelist_email_key").on(table.email),
+  ]
+);
+
+/**
+ * Branches Table (Merchant store locations, mapped from star_ecr.branch)
+ */
+export const branches = pgTable(
+  "branches",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 100 }).notNull(),
+    addressStreet: varchar("address_street", { length: 200 }),
+    addressPostal: varchar("address_postal", { length: 200 }),
+    addressCity: varchar("address_city", { length: 200 }),
+    phone: varchar("phone", { length: 20 }),
+    timeZone: varchar("time_zone", { length: 50 }).default("Europe/Copenhagen").notNull(),
+    active: boolean("active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("branches_merchant_name_idx").on(table.merchantId, table.name),
+  ]
+);
+
+/**
+ * Product Categories Table (Merchant-scoped, mapped from star_ecr.category)
+ */
+export const productCategories = pgTable(
+  "product_categories",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    categoryCode: varchar("category_code", { length: 20 }),
+    name: varchar("name", { length: 120 }).notNull(),
+    slug: varchar("slug", { length: 120 }).notNull(),
+    icon: varchar("icon", { length: 40 }),
+    sequence: integer("sequence").default(0).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("product_categories_merchant_slug_idx").on(table.merchantId, table.slug),
+    uniqueIndex("product_categories_merchant_name_idx").on(table.merchantId, table.name),
+    index("product_categories_merchant_seq_idx").on(table.merchantId, table.sequence),
+  ]
+);
+
+/**
+ * Taxes Table (Merchant-scoped VAT / tax definitions, mapped from star_ecr.vat_rate)
+ */
+export const taxes = pgTable(
+  "taxes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 80 }).notNull(),
+    code: varchar("code", { length: 32 }),
+    rateBps: integer("rate_bps").notNull(),
+    validFrom: date("valid_from"),
+    validTo: date("valid_to"),
+    isDefault: boolean("is_default").default(false).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("taxes_merchant_name_idx").on(table.merchantId, table.name),
+  ]
+);
+
+/**
+ * Revenue Accounts Table (Merchant-scoped Danish chart of accounts)
+ */
+export const revenueAccounts = pgTable(
+  "revenue_accounts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    code: varchar("code", { length: 24 }).notNull(),
+    name: varchar("name", { length: 160 }).notNull(),
+    isDefault: boolean("is_default").default(false).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("revenue_accounts_merchant_code_idx").on(table.merchantId, table.code),
+  ]
+);
+
+/**
+ * Monotonic catalog sync sequence for POS delta replication & optimistic locking
+ */
+export const catalogSyncSeq = pgSequence("catalog_sync_version_seq", { startWith: 1 });
+
+/**
+ * Products Table (Merchant-scoped catalog & POS Quick-Key items, aligned with star_ecr.product)
+ */
+export const products = pgTable(
+  "products",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    categoryId: uuid("category_id")
+      .notNull()
+      .references(() => productCategories.id, { onDelete: "restrict" }),
+    taxId: uuid("tax_id").references(() => taxes.id, { onDelete: "set null" }),
+    revenueAccountId: uuid("revenue_account_id").references(() => revenueAccounts.id, {
+      onDelete: "set null",
+    }),
+    productCode: varchar("product_code", { length: 30 }),
+    barcode: varchar("barcode", { length: 64 }).notNull(),
+    name: varchar("name", { length: 160 }).notNull(),
+    unit: varchar("unit", { length: 20 }).default("pcs").notNull(),
+    sequence: integer("sequence").default(0).notNull(),
+    description: text("description").default("").notNull(),
+    currency: varchar("currency", { length: 3 }).default("DKK").notNull(),
+    salePriceOre: integer("sale_price_ore").notNull(),
+    purchasePriceOre: integer("purchase_price_ore").default(0).notNull(),
+    taxRateBps: integer("tax_rate_bps").default(2500).notNull(),
+    isTaxInclusive: boolean("is_tax_inclusive").default(true).notNull(),
+    isStarred: boolean("is_starred").default(false).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    version: integer("version").default(sql`nextval('catalog_sync_version_seq')`).notNull(),
+    syncedAt: timestamp("synced_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    deletedAt: timestamp("deleted_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    uniqueIndex("products_merchant_barcode_active_idx")
+      .on(table.merchantId, table.barcode)
+      .where(sql`deleted_at IS NULL`),
+    index("products_merchant_active_cat_idx").on(table.merchantId, table.isActive, table.categoryId),
+    index("products_merchant_seq_idx").on(table.merchantId, table.sequence),
+    index("products_merchant_starred_idx").on(table.merchantId, table.isStarred),
+    index("products_merchant_version_idx").on(table.merchantId, table.version),
+  ]
+);
+
+/**
+ * Product Price History Table (Audit trail of effective ex-VAT & inc-VAT prices, from star_ecr.product_price_history)
+ */
+export const productPriceHistory = pgTable(
+  "product_price_history",
+  {
+    id: serial("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    validFrom: date("valid_from").notNull(),
+    validTo: date("valid_to"),
+    priceExVatOre: integer("price_ex_vat_ore").notNull(),
+    priceInclVatOre: integer("price_incl_vat_ore").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("product_price_history_product_idx").on(table.merchantId, table.productId),
+  ]
+);
+
+/**
+ * POS Registers / Devices Table (Tracks terminal hardware & sync status, aligned with star_ecr.device)
+ */
+export const posRegisters = pgTable(
+  "pos_registers",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    name: varchar("name", { length: 100 }).notNull(),
+    terminalId: varchar("terminal_id", { length: 64 }).notNull(),
+    serialNumber: varchar("serial_number", { length: 50 }),
+    model: varchar("model", { length: 50 }),
+    saftVersion: varchar("saft_version", { length: 20 }).default("1.0").notNull(),
+    status: varchar("status", { length: 24 }).default("online").notNull(),
+    lastSyncedVersion: integer("last_synced_version").default(0).notNull(),
+    pendingQueueCount: integer("pending_queue_count").default(0).notNull(),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_registers_merchant_terminal_idx").on(table.merchantId, table.terminalId),
+  ]
+);
+
+/**
+ * POS Roles & Staff Accounts / Sessions (Cashier accounts per branch, aligned with star_ecr.role, user_account, user_session)
+ */
+export const posRoles = pgTable(
+  "pos_roles",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 50 }).notNull(),
+    permissionsBlob: text("permissions_blob").default("{}").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_roles_merchant_name_idx").on(table.merchantId, table.name),
+  ]
+);
+
+export const posStaffAccounts = pgTable(
+  "pos_staff_accounts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    roleId: uuid("role_id").references(() => posRoles.id, { onDelete: "set null" }),
+    username: varchar("username", { length: 50 }).notNull(),
+    passwordHash: varchar("password_hash", { length: 200 }).notNull(),
+    active: boolean("active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_staff_accounts_merchant_username_idx").on(table.merchantId, table.username),
+  ]
+);
+
+export const posStaffSessions = pgTable(
+  "pos_staff_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    staffUserId: uuid("staff_user_id")
+      .notNull()
+      .references(() => posStaffAccounts.id, { onDelete: "cascade" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    loginTime: timestamp("login_time", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    logoutTime: timestamp("logout_time", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("pos_staff_sessions_merchant_staff_idx").on(table.merchantId, table.staffUserId),
+  ]
+);
+
+/**
+ * Payment Methods Table (aligned with star_ecr.payment_method)
+ */
+export const paymentMethods = pgTable(
+  "payment_methods",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    code: varchar("code", { length: 20 }).notNull(),
+    description: varchar("description", { length: 50 }).notNull(),
+    isDigital: boolean("is_digital").default(false).notNull(),
+    isActive: boolean("is_active").default(true).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("payment_methods_merchant_code_idx").on(table.merchantId, table.code),
+  ]
+);
+
+/**
+ * Cash Drawer Shifts Table (aligned with star_ecr.shift)
+ */
+export const shifts = pgTable(
+  "shifts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "set null" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    startTime: timestamp("start_time", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    endTime: timestamp("end_time", { withTimezone: true, mode: "date" }),
+    openingFloatOre: integer("opening_float_ore").default(0).notNull(),
+    closingCashCountedOre: integer("closing_cash_counted_ore"),
+    cashDifferenceOre: integer("cash_difference_ore"),
+  },
+  (table) => [
+    index("shifts_merchant_start_idx").on(table.merchantId, table.startTime),
+  ]
+);
+
+/**
+ * POS Transactions, Lines & Payments (aligned with star_ecr.pos_transaction, transaction_line, transaction_payment)
+ */
+export const posTransactions = pgTable(
+  "pos_transactions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "set null" }),
+    shiftId: uuid("shift_id").references(() => shifts.id, { onDelete: "set null" }),
+    staffSessionId: uuid("staff_session_id").references(() => posStaffSessions.id, { onDelete: "set null" }),
+    receiptNumber: integer("receipt_number").notNull(),
+    transactionDatetime: timestamp("transaction_datetime", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    netAmountOre: integer("net_amount_ore").notNull(),
+    totalVatAmountOre: integer("total_vat_amount_ore").notNull(),
+    grossAmountOre: integer("gross_amount_ore").notNull(),
+    status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | refunded | voided
+    originalTransactionId: uuid("original_transaction_id"),
+    customerReference: varchar("customer_reference", { length: 64 }),
+    isTraining: boolean("is_training").default(false).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_transactions_merchant_receipt_idx").on(table.merchantId, table.receiptNumber),
+    index("pos_transactions_merchant_dt_idx").on(table.merchantId, table.transactionDatetime),
+  ]
+);
+
+export const transactionLines = pgTable(
+  "transaction_lines",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    transactionId: uuid("transaction_id")
+      .notNull()
+      .references(() => posTransactions.id, { onDelete: "cascade" }),
+    sequenceNo: integer("sequence_no").notNull(),
+    productId: uuid("product_id").references(() => products.id, { onDelete: "set null" }),
+    productCode: varchar("product_code", { length: 30 }),
+    productName: varchar("product_name", { length: 160 }).notNull(),
+    quantityMilli: integer("quantity_milli").notNull(), // 1000 = 1.000 unit
+    unitPriceExVatOre: integer("unit_price_ex_vat_ore").notNull(),
+    lineDiscountOre: integer("line_discount_ore").default(0).notNull(),
+    lineNetOre: integer("line_net_ore").notNull(),
+    lineVatRateBps: integer("line_vat_rate_bps").notNull(),
+    lineVatOre: integer("line_vat_ore").notNull(),
+    lineGrossOre: integer("line_gross_ore").notNull(),
+  },
+  (table) => [
+    index("transaction_lines_tx_idx").on(table.transactionId),
+    index("transaction_lines_product_idx").on(table.productId),
+  ]
+);
+
+export const transactionPayments = pgTable(
+  "transaction_payments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    transactionId: uuid("transaction_id")
+      .notNull()
+      .references(() => posTransactions.id, { onDelete: "cascade" }),
+    paymentMethodId: uuid("payment_method_id").references(() => paymentMethods.id, { onDelete: "set null" }),
+    amountOre: integer("amount_ore").notNull(),
+    currency: varchar("currency", { length: 10 }).default("DKK").notNull(),
+    externalReference: varchar("external_reference", { length: 100 }),
+    isChange: boolean("is_change").default(false).notNull(),
+  },
+  (table) => [
+    index("transaction_payments_tx_idx").on(table.transactionId),
+  ]
+);
+
+/**
+ * Danish SAF-T Compliance: Electronic Journal, SAF-T Exports, Config Audit & Sync Outbound Queue
+ */
+export const electronicJournalEvents = pgTable(
+  "electronic_journal_events",
+  {
+    id: serial("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "set null" }),
+    staffSessionId: uuid("staff_session_id").references(() => posStaffSessions.id, { onDelete: "set null" }),
+    eventDatetime: timestamp("event_datetime", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    eventType: varchar("event_type", { length: 50 }).notNull(),
+    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "set null" }),
+    data: text("data"),
+  },
+  (table) => [
+    index("ej_events_merchant_dt_idx").on(table.merchantId, table.eventDatetime),
+  ]
+);
+
+export const saftExports = pgTable(
+  "saft_exports",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    exportType: varchar("export_type", { length: 20 }).default("PERIODIC").notNull(),
+    saftVersion: varchar("saft_version", { length: 20 }).default("1.0").notNull(),
+    periodStart: timestamp("period_start", { withTimezone: true, mode: "date" }).notNull(),
+    periodEnd: timestamp("period_end", { withTimezone: true, mode: "date" }).notNull(),
+    generatedAt: timestamp("generated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    generatedByUserId: text("generated_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    fileHash: varchar("file_hash", { length: 100 }),
+    filePath: varchar("file_path", { length: 200 }),
+    summaryJson: jsonb("summary_json"),
+    sentToServerAt: timestamp("sent_to_server_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("saft_exports_merchant_period_idx").on(table.merchantId, table.periodStart, table.periodEnd),
+  ]
+);
+
+export const configAuditLogs = pgTable(
+  "config_audit_logs",
+  {
+    id: serial("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    actorUserId: text("actor_user_id").references(() => user.id, { onDelete: "set null" }),
+    entityType: varchar("entity_type", { length: 50 }).notNull(),
+    entityId: text("entity_id").notNull(),
+    action: varchar("action", { length: 20 }).notNull(),
+    changeDatetime: timestamp("change_datetime", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    oldValues: text("old_values"),
+    newValues: text("new_values"),
+  },
+  (table) => [
+    index("config_audit_logs_merchant_dt_idx").on(table.merchantId, table.changeDatetime),
+  ]
+);
+
+export const syncOutboundQueue = pgTable(
+  "sync_outbound_queue",
+  {
+    id: serial("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    entityType: varchar("entity_type", { length: 50 }).notNull(),
+    entityId: text("entity_id").notNull(),
+    operation: varchar("operation", { length: 20 }).notNull(),
+    payload: text("payload").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
+    status: varchar("status", { length: 20 }).default("pending").notNull(),
+  },
+  (table) => [
+    index("sync_outbound_merchant_status_idx").on(table.merchantId, table.status, table.createdAt),
+  ]
+);
+
+/**
+ * Product Change Logs Table (Powers Undo & Audit Trail)
+ */
+export const productChangeLogs = pgTable(
+  "product_change_logs",
+  {
+    id: serial("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").references(() => products.id, { onDelete: "set null" }),
+    action: varchar("action", { length: 32 }).notNull(),
+    previousState: jsonb("previous_state"),
+    newState: jsonb("new_state"),
+    revertedAt: timestamp("reverted_at", { withTimezone: true, mode: "date" }),
+    createdBy: text("created_by").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("product_change_logs_merchant_created_idx").on(table.merchantId, table.createdAt),
+  ]
+);
+
+// Drizzle Schema Relations
+export const userRelations = relations(user, ({ many }) => ({
+  sessions: many(session),
+  accounts: many(account),
+  branches: many(branches),
+  categories: many(productCategories),
+  taxes: many(taxes),
+  revenueAccounts: many(revenueAccounts),
+  products: many(products),
+  registers: many(posRegisters),
+  transactions: many(posTransactions),
+}));
+
+export const productCategoryRelations = relations(productCategories, ({ one, many }) => ({
+  merchant: one(user, {
+    fields: [productCategories.merchantId],
+    references: [user.id],
+  }),
+  branch: one(branches, {
+    fields: [productCategories.branchId],
+    references: [branches.id],
+  }),
+  products: many(products),
+}));
+
+export const productRelations = relations(products, ({ one, many }) => ({
+  merchant: one(user, {
+    fields: [products.merchantId],
+    references: [user.id],
+  }),
+  branch: one(branches, {
+    fields: [products.branchId],
+    references: [branches.id],
+  }),
+  category: one(productCategories, {
+    fields: [products.categoryId],
+    references: [productCategories.id],
+  }),
+  tax: one(taxes, {
+    fields: [products.taxId],
+    references: [taxes.id],
+  }),
+  revenueAccount: one(revenueAccounts, {
+    fields: [products.revenueAccountId],
+    references: [revenueAccounts.id],
+  }),
+  priceHistory: many(productPriceHistory),
+}));
+
+export const sessionRelations = relations(session, ({ one }) => ({
+  user: one(user, {
+    fields: [session.userId],
+    references: [user.id],
+  }),
+}));
+
+export const accountRelations = relations(account, ({ one }) => ({
+  user: one(user, {
+    fields: [account.userId],
+    references: [user.id],
+  }),
+}));
+

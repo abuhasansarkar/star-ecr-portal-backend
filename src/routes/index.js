@@ -1,0 +1,89 @@
+import { Router } from "express";
+import authRoutes from "./auth.routes.js";
+import cvrRoutes from "./cvr.routes.js";
+import productRoutes from "./product.routes.js";
+import categoryRoutes from "./category.routes.js";
+import taxRoutes from "./tax.routes.js";
+import revenueAccountRoutes from "./revenueAccount.routes.js";
+import registerRoutes from "./register.routes.js";
+import branchRoutes from "./branch.routes.js";
+import staffRoutes from "./staff.routes.js";
+import paymentMethodRoutes from "./paymentMethod.routes.js";
+import shiftRoutes from "./shift.routes.js";
+import transactionRoutes from "./transaction.routes.js";
+import complianceRoutes from "./compliance.routes.js";
+import syncRoutes from "./sync.routes.js";
+import { checkDatabaseHealth } from "../config/db.js";
+import { env } from "../config/env.js";
+import { ApiResponse } from "../utils/ApiResponse.js";
+import { ApiError } from "../utils/ApiError.js";
+
+const router = Router();
+
+// Health Check (includes PostgreSQL connectivity probe)
+router.get("/health", async (req, res, next) => {
+  try {
+    await checkDatabaseHealth();
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          status: "healthy",
+          database: "connected",
+          uptime: process.uptime(),
+          timestamp: new Date().toISOString(),
+        },
+        "StarPay Backend API is operational"
+      )
+    );
+  } catch (error) {
+    return next(new ApiError(503, "Database health check failed"));
+  }
+});
+
+// OAuth Provider Status (development diagnostic endpoint only)
+router.get("/health/oauth", (req, res, next) => {
+  if (env.NODE_ENV === "production") {
+    return next(new ApiError(404, "Endpoint GET /api/v1/health/oauth not found"));
+  }
+
+  const googleConfigured = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      {
+        providers: {
+          google: googleConfigured ? "configured" : "not_configured",
+          github: "not_configured",
+        },
+        envLoaded: {
+          GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID
+            ? `...${env.GOOGLE_CLIENT_ID.slice(-6)}`
+            : "MISSING",
+          BETTER_AUTH_URL: env.BETTER_AUTH_URL || "MISSING",
+          CLIENT_URL: env.CLIENT_URL || "MISSING",
+        },
+      },
+      "OAuth provider status"
+    )
+  );
+});
+
+// Resource Routers
+router.use("/auth", authRoutes);
+router.use("/cvr", cvrRoutes);
+router.use("/products", productRoutes);
+router.use("/categories", categoryRoutes);
+router.use("/taxes", taxRoutes);
+router.use("/revenue-accounts", revenueAccountRoutes);
+router.use("/registers", registerRoutes);
+router.use("/branches", branchRoutes);
+router.use("/staff", staffRoutes);
+router.use("/payment-methods", paymentMethodRoutes);
+router.use("/shifts", shiftRoutes);
+router.use("/transactions", transactionRoutes);
+router.use("/compliance", complianceRoutes);
+router.use("/sync", syncRoutes);
+
+export default router;

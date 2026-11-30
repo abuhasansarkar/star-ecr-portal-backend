@@ -1,0 +1,49 @@
+{
+  "name": "starpay-backend",
+  "version": "1.0.0",
+  "description": "StarPay Portal Backend",
+  "license": "ISC",
+  "author": "AbuHasan",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "test": "node tests/verify.test.js && node tests/catalog.test.js && node tests/ecr.test.js",
+    "test:catalog": "node tests/catalog.test.js",
+    "test:ecr": "node tests/ecr.test.js",
+    "start": "node server.js",
+    "dev": "node --watch-path=src --watch-path=server.js server.js",
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "db:migrate": "drizzle-kit migrate",
+    "db:studio": "drizzle-kit studio",
+    "db:introspect": "drizzle-kit introspect",
+    "db:seed": "node src/db/seed.js",
+    "db:import-star-ecr": "node src/db/importStarEcr.js",
+    "docker:build": "docker compose build",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f api",
+    "docker:migrate": "docker compose exec api npx -y drizzle-kit migrate",
+    "docker:db:push": "docker compose exec api npx -y drizzle-kit push"
+  },
+  "dependencies": {
+    "better-auth": "^1.7.15",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "csv-parse": "^7.0.3",
+    "dotenv": "^18.0.9",
+    "drizzle-orm": "^0.45.4",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.3",
+    "helmet": "^8.3.0",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.3.1",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@better-auth/cli": "^1.4.22",
+    "drizzle-kit": "^0.31.11"
+  }
+}

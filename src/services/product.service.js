@@ -1,0 +1,1625 @@
+import { db } from "../config/db.js";
+import {
+  products,
+  productCategories,
+  taxes,
+  revenueAccounts,
+  branches,
+  productPriceHistory,
+  productChangeLogs,
+  configAuditLogs,
+  syncOutboundQueue,
+} from "../db/schema.js";
+import { eq, and, or, ilike, isNull, gt, inArray, asc, desc, sql } from "drizzle-orm";
+import { ApiError } from "../utils/ApiError.js";
+import { env } from "../config/env.js";
+import {
+  QUICK_KEY_LIMIT,
+  dkkToOre,
+  oreToDkk,
+  taxRateToBps,
+  bpsToTaxRate,
+  calculateProductMetrics,
+  serializeProduct,
+  parseMoneyInputToDkk,
+} from "../utils/pricing.js";
+import { ensureDefaultCatalogMeta } from "./catalogMeta.service.js";
+import {
+  parseProductImportFile,
+  parseSpreadsheetBoolean,
+  parseSpreadsheetMoney,
+  buildProductExportFile,
+} from "../utils/spreadsheet.js";
+
+function mapJoinedProduct(row) {
+  return serializeProduct({
+    ...row.product,
+    category: row.category?.id
+      ? {
+          id: row.category.id,
+          name: row.category.name,
+          slug: row.category.slug,
+          icon: row.category.icon,
+        }
+      : null,
+    tax: row.tax?.id
+      ? {
+          id: row.tax.id,
+          name: row.tax.name,
+          code: row.tax.code,
+          rate: bpsToTaxRate(row.tax.rateBps),
+        }
+      : null,
+    revenueAccount: row.revenueAccount?.id
+      ? {
+          id: row.revenueAccount.id,
+          code: row.revenueAccount.code,
+          name: row.revenueAccount.name,
+        }
+      : null,
+  });
+}
+
+async function fetchJoinedProduct(executor, merchantId, productId, includeDeleted = false) {
+  const conditions = [eq(products.id, productId), eq(products.merchantId, merchantId)];
+  if (!includeDeleted) conditions.push(isNull(products.deletedAt));
+
+  const rows = await executor
+    .select({
+      product: products,
+      category: productCategories,
+      tax: taxes,
+      revenueAccount: revenueAccounts,
+    })
+    .from(products)
+    .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+    .leftJoin(taxes, eq(products.taxId, taxes.id))
+    .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+    .where(and(...conditions))
+    .limit(1);
+
+  return rows[0] ? mapJoinedProduct(rows[0]) : null;
+}
+
+async function assertBranchOwned(executor, merchantId, branchId) {
+  if (!branchId) return;
+  const [branchRow] = await executor
+    .select({ id: branches.id })
+    .from(branches)
+    .where(and(eq(branches.id, branchId), eq(branches.merchantId, merchantId)))
+    .limit(1);
+  if (!branchRow) {
+    throw new ApiError(404, "Selected branch does not exist for this merchant.");
+  }
+}
+
+async function assertCategoryOwned(executor, merchantId, categoryId) {
+  const [cat] = await executor
+    .select({ id: productCategories.id })
+    .from(productCategories)
+    .where(and(eq(productCategories.id, categoryId), eq(productCategories.merchantId, merchantId)))
+    .limit(1);
+  if (!cat) {
+    throw new ApiError(404, "Selected category does not exist for this merchant.");
+  }
+}
+
+async function resolveTaxInput(
+  executor,
+  merchantId,
+  { taxId, taxRate },
+  fallbackRateBps = env.DEFAULT_VAT_RATE_BPS
+) {
+  if (taxId) {
+    const [taxRow] = await executor
+      .select()
+      .from(taxes)
+      .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
+      .limit(1);
+    if (!taxRow) {
+      throw new ApiError(404, "Selected tax record does not exist for this merchant.");
+    }
+    return {
+      taxId: taxRow.id,
+      taxRateBps: taxRate !== undefined ? taxRateToBps(taxRate) : taxRow.rateBps,
+    };
+  }
+  if (taxRate !== undefined) {
+    return { taxId: null, taxRateBps: taxRateToBps(taxRate) };
+  }
+  return { taxId: null, taxRateBps: fallbackRateBps };
+}
+
+async function assertRevenueAccountOwned(executor, merchantId, revenueAccountId) {
+  if (!revenueAccountId) return;
+  const [acct] = await executor
+    .select({ id: revenueAccounts.id })
+    .from(revenueAccounts)
+    .where(and(eq(revenueAccounts.id, revenueAccountId), eq(revenueAccounts.merchantId, merchantId)))
+    .limit(1);
+  if (!acct) {
+    throw new ApiError(404, "Selected revenue account does not exist for this merchant.");
+  }
+}
+
+async function recordPriceHistorySnapshot(tx, merchantId, productRow) {
+  const today = new Date().toISOString().slice(0, 10);
+  const metrics = calculateProductMetrics({
+    salePriceOre: productRow.salePriceOre,
+    purchasePriceOre: productRow.purchasePriceOre,
+    taxRateBps: productRow.taxRateBps,
+    isTaxInclusive: productRow.isTaxInclusive,
+  });
+
+  await tx
+    .update(productPriceHistory)
+    .set({ validTo: today })
+    .where(
+      and(
+        eq(productPriceHistory.merchantId, merchantId),
+        eq(productPriceHistory.productId, productRow.id),
+        isNull(productPriceHistory.validTo)
+      )
+    );
+
+  await tx.insert(productPriceHistory).values({
+    merchantId,
+    productId: productRow.id,
+    validFrom: today,
+    validTo: null,
+    priceExVatOre: metrics.netPriceOre,
+    priceInclVatOre: metrics.grossPriceOre,
+  });
+}
+
+async function recordProductAuditAndSync(tx, { merchantId, actorUserId, productRow, operation, previousState = null }) {
+  await tx.insert(configAuditLogs).values({
+    merchantId,
+    actorUserId,
+    entityType: "product",
+    entityId: productRow.id,
+    action: operation,
+    oldValues: previousState ? JSON.stringify(previousState) : null,
+    newValues: JSON.stringify(productRow),
+  });
+
+  await tx.insert(syncOutboundQueue).values({
+    merchantId,
+    entityType: "product",
+    entityId: productRow.id,
+    operation,
+    payload: JSON.stringify(productRow),
+    status: "pending",
+  });
+}
+
+function getSortColumn(sortBy) {
+  switch (sortBy) {
+    case "name":
+      return products.name;
+    case "barcode":
+      return products.barcode;
+    case "salePrice":
+      return products.salePriceOre;
+    case "purchasePrice":
+      return products.purchasePriceOre;
+    case "updatedAt":
+      return products.updatedAt;
+    case "sequence":
+    default:
+      return products.sequence;
+  }
+}
+
+function escapeLikePattern(value) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function buildProductWhereExpr(merchantId, filters) {
+  const {
+    q,
+    branchId,
+    categoryId,
+    starredOnly,
+    lowMarginOnly,
+    maxMargin = 60,
+    includeInactive,
+  } = filters;
+
+  const conditions = [eq(products.merchantId, merchantId), isNull(products.deletedAt)];
+
+  if (!includeInactive) {
+    conditions.push(eq(products.isActive, true));
+  }
+  if (branchId) {
+    conditions.push(eq(products.branchId, branchId));
+  }
+  if (categoryId) {
+    conditions.push(eq(products.categoryId, categoryId));
+  }
+  if (starredOnly) {
+    conditions.push(eq(products.isStarred, true));
+  }
+  if (q) {
+    const pattern = `%${escapeLikePattern(q)}%`;
+    conditions.push(
+      or(
+        ilike(products.name, pattern),
+        ilike(products.description, pattern),
+        ilike(products.barcode, pattern),
+        ilike(products.productCode, pattern)
+      )
+    );
+  }
+  if (lowMarginOnly) {
+    conditions.push(sql`
+      (CASE
+        WHEN ${products.isTaxInclusive} THEN
+          CASE WHEN ${products.salePriceOre} <= 0 THEN 0
+          ELSE (
+            (${products.salePriceOre} / (1.0 + ${products.taxRateBps} / 10000.0)) - ${products.purchasePriceOre}
+          ) / (${products.salePriceOre} / (1.0 + ${products.taxRateBps} / 10000.0)) * 100.0
+          END
+        ELSE
+          CASE WHEN ${products.salePriceOre} <= 0 THEN 0
+          ELSE (${products.salePriceOre} - ${products.purchasePriceOre})::float / ${products.salePriceOre} * 100.0
+          END
+      END) < ${maxMargin}
+    `);
+  }
+
+  return and(...conditions);
+}
+
+export async function listProducts(merchantId, filters) {
+  const {
+    sortBy = "sequence",
+    sortDir = "asc",
+    page = 1,
+    limit = 50,
+  } = filters;
+
+  const whereExpr = buildProductWhereExpr(merchantId, filters);
+  const sortCol = getSortColumn(sortBy);
+  const orderExpr = sortDir === "desc" ? desc(sortCol) : asc(sortCol);
+  const offset = (page - 1) * limit;
+
+  const [rows, countRows, summaryRows, categoryRows] = await Promise.all([
+    db
+      .select({
+        product: products,
+        category: productCategories,
+        tax: taxes,
+        revenueAccount: revenueAccounts,
+      })
+      .from(products)
+      .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+      .leftJoin(taxes, eq(products.taxId, taxes.id))
+      .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+      .where(whereExpr)
+      .orderBy(orderExpr, asc(products.createdAt))
+      .limit(limit)
+      .offset(offset),
+    db
+      .select({ total: sql`COUNT(*)::int` })
+      .from(products)
+      .where(whereExpr),
+    db
+      .select({
+        totalActiveItems: sql`COUNT(*)::int`,
+        starredCount: sql`COUNT(*) FILTER (WHERE ${products.isStarred} = true)::int`,
+        avgGrossMargin: sql`COALESCE(ROUND(AVG(
+          CASE
+            WHEN ${products.isTaxInclusive} THEN
+              CASE WHEN ${products.salePriceOre} <= 0 THEN 0::numeric
+              ELSE ROUND((
+                ((${products.salePriceOre} / (1.0 + ${products.taxRateBps} / 10000.0)) - ${products.purchasePriceOre})
+                / (${products.salePriceOre} / (1.0 + ${products.taxRateBps} / 10000.0)) * 100.0
+              )::numeric, 1)
+              END
+            ELSE
+              CASE WHEN ${products.salePriceOre} <= 0 THEN 0::numeric
+              ELSE ROUND((
+                (${products.salePriceOre} - ${products.purchasePriceOre})::float / ${products.salePriceOre} * 100.0
+              )::numeric, 1)
+              END
+          END
+        ), 1), 0)::float`,
+      })
+      .from(products)
+      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt), eq(products.isActive, true))),
+    db
+      .select({
+        id: productCategories.id,
+        name: productCategories.name,
+        slug: productCategories.slug,
+        sequence: productCategories.sequence,
+        count: sql`COALESCE(COUNT(${products.id}) FILTER (WHERE ${products.deletedAt} IS NULL AND ${products.isActive} = true), 0)::int`,
+      })
+      .from(productCategories)
+      .leftJoin(products, eq(products.categoryId, productCategories.id))
+      .where(eq(productCategories.merchantId, merchantId))
+      .groupBy(productCategories.id)
+      .orderBy(asc(productCategories.sequence), asc(productCategories.name)),
+  ]);
+
+  const total = countRows[0]?.total || 0;
+  const totalActiveItems = summaryRows[0]?.totalActiveItems || 0;
+  const starredCount = summaryRows[0]?.starredCount || 0;
+  const avgGrossMargin = Number(summaryRows[0]?.avgGrossMargin || 0);
+
+  return {
+    items: rows.map(mapJoinedProduct),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+    summary: {
+      totalActiveItems,
+      avgGrossMargin,
+      starredCount,
+      quickKeyLimit: QUICK_KEY_LIMIT,
+    },
+    categoryCounts: categoryRows,
+  };
+}
+
+export async function getProductById(merchantId, productId) {
+  const product = await fetchJoinedProduct(db, merchantId, productId);
+  if (!product) {
+    throw new ApiError(404, "Product not found.");
+  }
+  return product;
+}
+
+export async function listProductsByCategory(merchantId, categoryId, { includeInactive = false } = {}) {
+  const [category] = await db
+    .select()
+    .from(productCategories)
+    .where(and(eq(productCategories.id, categoryId), eq(productCategories.merchantId, merchantId)))
+    .limit(1);
+
+  if (!category) {
+    throw new ApiError(404, "Category not found.");
+  }
+
+  const conditions = [
+    eq(products.merchantId, merchantId),
+    eq(products.categoryId, categoryId),
+    isNull(products.deletedAt),
+  ];
+  if (!includeInactive) {
+    conditions.push(eq(products.isActive, true));
+  }
+
+  const rows = await db
+    .select({
+      product: products,
+      category: productCategories,
+      tax: taxes,
+      revenueAccount: revenueAccounts,
+    })
+    .from(products)
+    .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+    .leftJoin(taxes, eq(products.taxId, taxes.id))
+    .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+    .where(and(...conditions))
+    .orderBy(asc(products.sequence), asc(products.createdAt));
+
+  return {
+    category,
+    items: rows.map(mapJoinedProduct),
+  };
+}
+
+export async function createProductsInCategory(merchantId, categoryId, items, actorUserId) {
+  return db.transaction(async (tx) => {
+    await assertCategoryOwned(tx, merchantId, categoryId);
+
+    const [maxSeqRow] = await tx
+      .select({ maxSeq: sql`COALESCE(MAX(${products.sequence}), 0)::int` })
+      .from(products)
+      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt)));
+    let nextSequence = (maxSeqRow?.maxSeq || 0) + 1;
+
+    const createdProducts = [];
+    for (const payload of items) {
+      await assertBranchOwned(tx, merchantId, payload.branchId);
+      await assertRevenueAccountOwned(tx, merchantId, payload.revenueAccountId);
+      const resolvedTax = await resolveTaxInput(tx, merchantId, {
+        taxId: payload.taxId,
+        taxRate: payload.taxRate,
+      });
+
+      const sequence = payload.sequence !== undefined ? payload.sequence : nextSequence++;
+      const cleanBarcode = payload.barcode.trim();
+
+      const [created] = await tx
+        .insert(products)
+        .values({
+          merchantId,
+          branchId: payload.branchId ?? null,
+          categoryId,
+          taxId: resolvedTax.taxId,
+          revenueAccountId: payload.revenueAccountId ?? null,
+          productCode: payload.productCode?.trim() || cleanBarcode.slice(0, 30),
+          barcode: cleanBarcode,
+          name: payload.name.trim(),
+          unit: payload.unit?.trim() || "pcs",
+          sequence,
+          description: payload.description?.trim() ?? "",
+          currency: env.DEFAULT_CURRENCY,
+          salePriceOre: dkkToOre(payload.salePrice),
+          purchasePriceOre: dkkToOre(payload.purchasePrice),
+          taxRateBps: resolvedTax.taxRateBps,
+          isTaxInclusive: payload.isTaxInclusive ?? true,
+          isStarred: payload.isStarred ?? false,
+          isActive: payload.isActive ?? true,
+        })
+        .returning();
+
+      await recordPriceHistorySnapshot(tx, merchantId, created);
+      await tx.insert(productChangeLogs).values({
+        merchantId,
+        productId: created.id,
+        action: "create",
+        previousState: null,
+        newState: created,
+        createdBy: actorUserId,
+      });
+      await recordProductAuditAndSync(tx, {
+        merchantId,
+        actorUserId,
+        productRow: created,
+        operation: "create",
+      });
+
+      const joined = await fetchJoinedProduct(tx, merchantId, created.id);
+      createdProducts.push(joined);
+    }
+
+    return createdProducts;
+  });
+}
+
+export async function getProductPriceHistory(merchantId, productId) {
+  await getProductById(merchantId, productId);
+  const rows = await db
+    .select()
+    .from(productPriceHistory)
+    .where(and(eq(productPriceHistory.merchantId, merchantId), eq(productPriceHistory.productId, productId)))
+    .orderBy(desc(productPriceHistory.id));
+
+  return rows.map((row) => ({
+    id: row.id,
+    productId: row.productId,
+    validFrom: row.validFrom,
+    validTo: row.validTo,
+    priceExVat: oreToDkk(row.priceExVatOre),
+    priceInclVat: oreToDkk(row.priceInclVatOre),
+    createdAt: row.createdAt,
+  }));
+}
+
+export async function createProduct(merchantId, payload, actorUserId) {
+  return db.transaction(async (tx) => {
+    await assertBranchOwned(tx, merchantId, payload.branchId);
+    await assertCategoryOwned(tx, merchantId, payload.categoryId);
+    await assertRevenueAccountOwned(tx, merchantId, payload.revenueAccountId);
+    const resolvedTax = await resolveTaxInput(tx, merchantId, {
+      taxId: payload.taxId,
+      taxRate: payload.taxRate,
+    });
+
+    let sequence = payload.sequence;
+    if (sequence === undefined) {
+      const [maxSeqRow] = await tx
+        .select({ maxSeq: sql`COALESCE(MAX(${products.sequence}), 0)::int` })
+        .from(products)
+        .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt)));
+      sequence = (maxSeqRow?.maxSeq || 0) + 1;
+    }
+
+    const cleanBarcode = payload.barcode.trim();
+
+    const [created] = await tx
+      .insert(products)
+      .values({
+        merchantId,
+        branchId: payload.branchId ?? null,
+        categoryId: payload.categoryId,
+        taxId: resolvedTax.taxId,
+        revenueAccountId: payload.revenueAccountId ?? null,
+        productCode: payload.productCode?.trim() || cleanBarcode.slice(0, 30),
+        barcode: cleanBarcode,
+        name: payload.name.trim(),
+        unit: payload.unit?.trim() || "pcs",
+        sequence,
+        description: payload.description?.trim() ?? "",
+        currency: env.DEFAULT_CURRENCY,
+        salePriceOre: dkkToOre(payload.salePrice),
+        purchasePriceOre: dkkToOre(payload.purchasePrice),
+        taxRateBps: resolvedTax.taxRateBps,
+        isTaxInclusive: payload.isTaxInclusive ?? true,
+        isStarred: payload.isStarred ?? false,
+        isActive: payload.isActive ?? true,
+      })
+      .returning();
+
+    await recordPriceHistorySnapshot(tx, merchantId, created);
+    await tx.insert(productChangeLogs).values({
+      merchantId,
+      productId: created.id,
+      action: "create",
+      previousState: null,
+      newState: created,
+      createdBy: actorUserId,
+    });
+    await recordProductAuditAndSync(tx, {
+      merchantId,
+      actorUserId,
+      productRow: created,
+      operation: "create",
+    });
+
+    return fetchJoinedProduct(tx, merchantId, created.id);
+  });
+}
+
+export async function updateProduct(merchantId, productId, patch, actorUserId) {
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(products)
+      .where(
+        and(eq(products.id, productId), eq(products.merchantId, merchantId), isNull(products.deletedAt))
+      )
+      .limit(1);
+
+    if (!existing) {
+      throw new ApiError(404, "Product not found.");
+    }
+
+    if (patch.version !== undefined && patch.version !== existing.version) {
+      throw new ApiError(
+        409,
+        "Product was modified concurrently. Please refresh and retry your edit."
+      );
+    }
+
+    if (patch.branchId !== undefined) await assertBranchOwned(tx, merchantId, patch.branchId);
+    if (patch.categoryId !== undefined) await assertCategoryOwned(tx, merchantId, patch.categoryId);
+    if (patch.revenueAccountId !== undefined) {
+      await assertRevenueAccountOwned(tx, merchantId, patch.revenueAccountId);
+    }
+
+    const updates = {
+      updatedAt: new Date(),
+      version: sql`nextval('catalog_sync_version_seq')`,
+    };
+
+    if (patch.branchId !== undefined) updates.branchId = patch.branchId;
+    if (patch.productCode !== undefined) updates.productCode = patch.productCode?.trim() || null;
+    if (patch.barcode !== undefined) updates.barcode = patch.barcode.trim();
+    if (patch.name !== undefined) updates.name = patch.name.trim();
+    if (patch.unit !== undefined) updates.unit = patch.unit.trim();
+    if (patch.sequence !== undefined) updates.sequence = patch.sequence;
+    if (patch.description !== undefined) updates.description = patch.description.trim();
+    if (patch.categoryId !== undefined) updates.categoryId = patch.categoryId;
+    if (patch.revenueAccountId !== undefined) updates.revenueAccountId = patch.revenueAccountId;
+    if (patch.salePrice !== undefined) updates.salePriceOre = dkkToOre(patch.salePrice);
+    if (patch.purchasePrice !== undefined) updates.purchasePriceOre = dkkToOre(patch.purchasePrice);
+    if (patch.isTaxInclusive !== undefined) updates.isTaxInclusive = patch.isTaxInclusive;
+    if (patch.isStarred !== undefined) updates.isStarred = patch.isStarred;
+    if (patch.isActive !== undefined) updates.isActive = patch.isActive;
+
+    if (patch.taxId !== undefined || patch.taxRate !== undefined) {
+      const resolvedTax = await resolveTaxInput(
+        tx,
+        merchantId,
+        { taxId: patch.taxId, taxRate: patch.taxRate },
+        existing.taxRateBps
+      );
+      updates.taxId = patch.taxId === null ? null : resolvedTax.taxId;
+      updates.taxRateBps = resolvedTax.taxRateBps;
+    }
+
+    const [updated] = await tx
+      .update(products)
+      .set(updates)
+      .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
+      .returning();
+
+    const priceChanged =
+      updated.salePriceOre !== existing.salePriceOre ||
+      updated.taxRateBps !== existing.taxRateBps ||
+      updated.isTaxInclusive !== existing.isTaxInclusive;
+
+    if (priceChanged) {
+      await recordPriceHistorySnapshot(tx, merchantId, updated);
+    }
+
+    await tx.insert(productChangeLogs).values({
+      merchantId,
+      productId: updated.id,
+      action: "update",
+      previousState: existing,
+      newState: updated,
+      createdBy: actorUserId,
+    });
+    await recordProductAuditAndSync(tx, {
+      merchantId,
+      actorUserId,
+      productRow: updated,
+      operation: "update",
+      previousState: existing,
+    });
+
+    return fetchJoinedProduct(tx, merchantId, updated.id);
+  });
+}
+
+export async function bulkUpdateProducts(merchantId, { productIds, operation }, actorUserId) {
+  return db.transaction(async (tx) => {
+    const existingRows = await tx
+      .select()
+      .from(products)
+      .where(
+        and(
+          eq(products.merchantId, merchantId),
+          inArray(products.id, productIds),
+          isNull(products.deletedAt)
+        )
+      );
+
+    if (existingRows.length === 0) {
+      throw new ApiError(404, "No matching products found for bulk update.");
+    }
+
+    if (operation.type === "category") {
+      await assertCategoryOwned(tx, merchantId, operation.categoryId);
+    } else if (operation.type === "revenue_account") {
+      await assertRevenueAccountOwned(tx, merchantId, operation.revenueAccountId);
+    }
+
+    let resolvedTax = null;
+    if (operation.type === "tax") {
+      resolvedTax = await resolveTaxInput(tx, merchantId, {
+        taxId: operation.taxId,
+        taxRate: operation.taxRate,
+      });
+    }
+
+    const now = new Date();
+    const logItems = [];
+
+    for (const row of existingRows) {
+      const updates = {
+        updatedAt: now,
+        version: sql`nextval('catalog_sync_version_seq')`,
+      };
+
+      switch (operation.type) {
+        case "sale_price_percent":
+          updates.salePriceOre = Math.max(
+            0,
+            Math.round(row.salePriceOre * (1 + operation.percent / 100))
+          );
+          break;
+        case "sale_price_fixed":
+          updates.salePriceOre = dkkToOre(operation.salePrice);
+          break;
+        case "purchase_price_percent":
+          updates.purchasePriceOre = Math.max(
+            0,
+            Math.round(row.purchasePriceOre * (1 + operation.percent / 100))
+          );
+          break;
+        case "category":
+          updates.categoryId = operation.categoryId;
+          break;
+        case "tax":
+          updates.taxId = operation.taxId === null ? null : resolvedTax.taxId;
+          updates.taxRateBps = resolvedTax.taxRateBps;
+          break;
+        case "revenue_account":
+          updates.revenueAccountId = operation.revenueAccountId;
+          break;
+        case "is_tax_inclusive":
+          updates.isTaxInclusive = operation.isTaxInclusive;
+          break;
+        case "is_starred":
+          updates.isStarred = operation.isStarred;
+          break;
+        case "is_active":
+          updates.isActive = operation.isActive;
+          break;
+      }
+
+      const [updated] = await tx
+        .update(products)
+        .set(updates)
+        .where(and(eq(products.id, row.id), eq(products.merchantId, merchantId)))
+        .returning();
+
+      if (
+        updated.salePriceOre !== row.salePriceOre ||
+        updated.taxRateBps !== row.taxRateBps ||
+        updated.isTaxInclusive !== row.isTaxInclusive
+      ) {
+        await recordPriceHistorySnapshot(tx, merchantId, updated);
+      }
+
+      await recordProductAuditAndSync(tx, {
+        merchantId,
+        actorUserId,
+        productRow: updated,
+        operation: "update",
+        previousState: row,
+      });
+
+      logItems.push({
+        id: row.id,
+        previousState: row,
+        newState: updated,
+      });
+    }
+
+    await tx.insert(productChangeLogs).values({
+      merchantId,
+      productId: null,
+      action: "bulk_update",
+      previousState: { items: logItems.map((i) => i.previousState) },
+      newState: { items: logItems.map((i) => i.newState) },
+      createdBy: actorUserId,
+    });
+
+    return {
+      updatedCount: logItems.length,
+      updatedIds: logItems.map((i) => i.id),
+    };
+  });
+}
+
+function toRestorableFields(snapshot) {
+  return {
+    branchId: snapshot.branchId ?? null,
+    categoryId: snapshot.categoryId,
+    taxId: snapshot.taxId ?? null,
+    revenueAccountId: snapshot.revenueAccountId ?? null,
+    productCode: snapshot.productCode ?? null,
+    barcode: snapshot.barcode,
+    name: snapshot.name,
+    unit: snapshot.unit ?? "pcs",
+    sequence: snapshot.sequence,
+    description: snapshot.description ?? "",
+    salePriceOre: snapshot.salePriceOre,
+    purchasePriceOre: snapshot.purchasePriceOre,
+    taxRateBps: snapshot.taxRateBps,
+    isTaxInclusive: snapshot.isTaxInclusive,
+    isStarred: snapshot.isStarred,
+    isActive: snapshot.isActive,
+    deletedAt: snapshot.deletedAt ? new Date(snapshot.deletedAt) : null,
+  };
+}
+
+export async function undoLastChange(merchantId) {
+  return db.transaction(async (tx) => {
+    const [lastLog] = await tx
+      .select()
+      .from(productChangeLogs)
+      .where(and(eq(productChangeLogs.merchantId, merchantId), isNull(productChangeLogs.revertedAt)))
+      .orderBy(desc(productChangeLogs.id))
+      .limit(1);
+
+    if (!lastLog) {
+      throw new ApiError(404, "No recent product changes available to undo.");
+    }
+
+    const now = new Date();
+    const affectedIds = [];
+
+    if (lastLog.action === "create" && lastLog.productId) {
+      const [reverted] = await tx
+        .update(products)
+        .set({
+          deletedAt: now,
+          isActive: false,
+          isStarred: false,
+          updatedAt: now,
+          version: sql`nextval('catalog_sync_version_seq')`,
+        })
+        .where(and(eq(products.id, lastLog.productId), eq(products.merchantId, merchantId)))
+        .returning();
+      if (reverted) {
+        await recordProductAuditAndSync(tx, {
+          merchantId,
+          actorUserId: merchantId,
+          productRow: reverted,
+          operation: "delete",
+        });
+      }
+      affectedIds.push(lastLog.productId);
+    } else if ((lastLog.action === "update" || lastLog.action === "delete") && lastLog.productId && lastLog.previousState) {
+      const prev = lastLog.previousState;
+      const [restored] = await tx
+        .update(products)
+        .set({
+          ...toRestorableFields(prev),
+          updatedAt: now,
+          version: sql`nextval('catalog_sync_version_seq')`,
+        })
+        .where(and(eq(products.id, lastLog.productId), eq(products.merchantId, merchantId)))
+        .returning();
+      if (restored) {
+        await recordPriceHistorySnapshot(tx, merchantId, restored);
+        await recordProductAuditAndSync(tx, {
+          merchantId,
+          actorUserId: merchantId,
+          productRow: restored,
+          operation: "update",
+        });
+      }
+      affectedIds.push(lastLog.productId);
+    } else if (lastLog.action === "bulk_update" && Array.isArray(lastLog.previousState?.items)) {
+      for (const prev of lastLog.previousState.items) {
+        const [restored] = await tx
+          .update(products)
+          .set({
+            ...toRestorableFields(prev),
+            updatedAt: now,
+            version: sql`nextval('catalog_sync_version_seq')`,
+          })
+          .where(and(eq(products.id, prev.id), eq(products.merchantId, merchantId)))
+          .returning();
+        if (restored) {
+          await recordPriceHistorySnapshot(tx, merchantId, restored);
+          await recordProductAuditAndSync(tx, {
+            merchantId,
+            actorUserId: merchantId,
+            productRow: restored,
+            operation: "update",
+          });
+        }
+        affectedIds.push(prev.id);
+      }
+    } else if (lastLog.action === "import" && lastLog.previousState) {
+      const createdIds = Array.isArray(lastLog.previousState.createdIds)
+        ? lastLog.previousState.createdIds
+        : [];
+      const updatedItems = Array.isArray(lastLog.previousState.updatedItems)
+        ? lastLog.previousState.updatedItems
+        : [];
+
+      for (const createdId of createdIds) {
+        const [reverted] = await tx
+          .update(products)
+          .set({
+            deletedAt: now,
+            isActive: false,
+            isStarred: false,
+            updatedAt: now,
+            version: sql`nextval('catalog_sync_version_seq')`,
+          })
+          .where(and(eq(products.id, createdId), eq(products.merchantId, merchantId)))
+          .returning();
+        if (reverted) {
+          await recordProductAuditAndSync(tx, {
+            merchantId,
+            actorUserId: merchantId,
+            productRow: reverted,
+            operation: "delete",
+          });
+        }
+        affectedIds.push(createdId);
+      }
+
+      for (const prev of updatedItems) {
+        const [restored] = await tx
+          .update(products)
+          .set({
+            ...toRestorableFields(prev),
+            updatedAt: now,
+            version: sql`nextval('catalog_sync_version_seq')`,
+          })
+          .where(and(eq(products.id, prev.id), eq(products.merchantId, merchantId)))
+          .returning();
+        if (restored) {
+          await recordPriceHistorySnapshot(tx, merchantId, restored);
+          await recordProductAuditAndSync(tx, {
+            merchantId,
+            actorUserId: merchantId,
+            productRow: restored,
+            operation: "update",
+          });
+        }
+        affectedIds.push(prev.id);
+      }
+    }
+
+    await tx
+      .update(productChangeLogs)
+      .set({ revertedAt: now })
+      .where(eq(productChangeLogs.id, lastLog.id));
+
+    return {
+      revertedLogId: lastLog.id,
+      revertedAction: lastLog.action,
+      affectedIds,
+    };
+  });
+}
+
+export async function deleteProduct(merchantId, productId, { hard = false } = {}, actorUserId) {
+  return db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(products)
+      .where(
+        and(eq(products.id, productId), eq(products.merchantId, merchantId), isNull(products.deletedAt))
+      )
+      .limit(1);
+
+    if (!existing) {
+      throw new ApiError(404, "Product not found.");
+    }
+
+    if (hard) {
+      const now = new Date();
+      await tx
+        .update(productChangeLogs)
+        .set({ revertedAt: now })
+        .where(
+          and(
+            eq(productChangeLogs.merchantId, merchantId),
+            eq(productChangeLogs.productId, productId),
+            isNull(productChangeLogs.revertedAt)
+          )
+        );
+
+      await recordProductAuditAndSync(tx, {
+        merchantId,
+        actorUserId,
+        productRow: { ...existing, deletedAt: now, isActive: false },
+        operation: "delete",
+        previousState: existing,
+      });
+
+      await tx
+        .delete(products)
+        .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)));
+      return { deleted: true, hard: true, id: productId };
+    }
+
+    const now = new Date();
+    const [softDeleted] = await tx
+      .update(products)
+      .set({
+        deletedAt: now,
+        isActive: false,
+        isStarred: false,
+        updatedAt: now,
+        version: sql`nextval('catalog_sync_version_seq')`,
+      })
+      .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
+      .returning();
+
+    await tx.insert(productChangeLogs).values({
+      merchantId,
+      productId: existing.id,
+      action: "delete",
+      previousState: existing,
+      newState: softDeleted,
+      createdBy: actorUserId,
+    });
+    await recordProductAuditAndSync(tx, {
+      merchantId,
+      actorUserId,
+      productRow: softDeleted,
+      operation: "delete",
+      previousState: existing,
+    });
+
+    return { deleted: true, hard: false, id: productId };
+  });
+}
+
+export async function getSyncDelta(merchantId, sinceVersion = 0, limit = 200) {
+  const rows = await db
+    .select({
+      product: products,
+      category: productCategories,
+      tax: taxes,
+      revenueAccount: revenueAccounts,
+    })
+    .from(products)
+    .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+    .leftJoin(taxes, eq(products.taxId, taxes.id))
+    .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+    .where(and(eq(products.merchantId, merchantId), gt(products.version, sinceVersion)))
+    .orderBy(asc(products.version))
+    .limit(limit);
+
+  const items = rows.map(mapJoinedProduct);
+  const latestVersion = items.length > 0 ? items[items.length - 1].version : sinceVersion;
+
+  return {
+    items,
+    sinceVersion,
+    latestVersion,
+    hasMore: items.length === limit,
+  };
+}
+
+function toCategorySlug(name) {
+  return (
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/æ/g, "ae")
+      .replace(/ø/g, "oe")
+      .replace(/å/g, "aa")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "category"
+  );
+}
+
+/**
+ * Parses, validates, previews (dryRun=true), or commits (dryRun=false) a CSV/XLSX product import.
+ */
+export async function importProductsFromSpreadsheet(
+  merchantId,
+  file,
+  {
+    dryRun = true,
+    duplicateMode = "skip",
+    errorMode = "all_or_nothing",
+    autoCreateCategories = true,
+    defaultCategoryId,
+  },
+  actorUserId
+) {
+  const parsedRows = await parseProductImportFile({
+    buffer: file.buffer,
+    originalname: file.originalname,
+  });
+
+  await ensureDefaultCatalogMeta(merchantId);
+
+  const [existingCats, existingTaxes, existingAccounts, existingBranches, existingProducts] =
+    await Promise.all([
+      db.select().from(productCategories).where(eq(productCategories.merchantId, merchantId)),
+      db.select().from(taxes).where(eq(taxes.merchantId, merchantId)),
+      db.select().from(revenueAccounts).where(eq(revenueAccounts.merchantId, merchantId)),
+      db.select().from(branches).where(eq(branches.merchantId, merchantId)),
+      db
+        .select()
+        .from(products)
+        .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt))),
+    ]);
+
+  let defaultCategory = null;
+  if (defaultCategoryId) {
+    defaultCategory = existingCats.find((c) => c.id === defaultCategoryId) || null;
+    if (!defaultCategory) {
+      throw new ApiError(404, "Selected default category does not exist for this merchant.");
+    }
+  }
+
+  const catById = new Map(existingCats.map((c) => [c.id, c]));
+  const catByName = new Map(existingCats.map((c) => [c.name.trim().toLowerCase(), c]));
+  const catBySlug = new Map(existingCats.map((c) => [c.slug, c]));
+  const catByCode = new Map(
+    existingCats.filter((c) => c.categoryCode).map((c) => [c.categoryCode.trim().toLowerCase(), c])
+  );
+
+  const taxByCode = new Map(
+    existingTaxes.filter((t) => t.code).map((t) => [t.code.trim().toLowerCase(), t])
+  );
+  const taxByName = new Map(existingTaxes.map((t) => [t.name.trim().toLowerCase(), t]));
+  const taxByRateBps = new Map(existingTaxes.map((t) => [t.rateBps, t]));
+  const defaultTax = existingTaxes.find((t) => t.isDefault) || existingTaxes[0] || null;
+
+  const acctByCode = new Map(existingAccounts.map((a) => [a.code.trim().toLowerCase(), a]));
+  const acctByName = new Map(existingAccounts.map((a) => [a.name.trim().toLowerCase(), a]));
+  const defaultAccount = existingAccounts.find((a) => a.isDefault) || existingAccounts[0] || null;
+
+  const branchByName = new Map(existingBranches.map((b) => [b.name.trim().toLowerCase(), b]));
+  const productByBarcode = new Map(existingProducts.map((p) => [p.barcode, p]));
+
+  const maxExistingSeq = existingProducts.reduce((m, p) => Math.max(m, p.sequence || 0), 0);
+  let nextAutoSeq = maxExistingSeq + 1;
+
+  const seenBarcodes = new Map();
+  const categoriesToCreateSet = new Set();
+  const evaluatedRows = [];
+
+  for (const { rowNumber, raw } of parsedRows) {
+    const errors = [];
+    const barcode = (raw.barcode || "").trim();
+    const name = (raw.name || "").trim();
+
+    if (!barcode) {
+      errors.push("Barcode is required");
+    } else if (barcode.length > 64) {
+      errors.push("Barcode exceeds 64 characters");
+    } else if (seenBarcodes.has(barcode)) {
+      errors.push(`Duplicate barcode in file (first seen at row ${seenBarcodes.get(barcode)})`);
+    } else {
+      seenBarcodes.set(barcode, rowNumber);
+    }
+
+    if (!name) {
+      errors.push("Product name is required");
+    } else if (name.length > 160) {
+      errors.push("Product name exceeds 160 characters");
+    }
+
+    const saleParsed = parseSpreadsheetMoney(raw.salePrice);
+    if (!saleParsed.valid) {
+      errors.push("Sale price must be a valid non-negative DKK amount (e.g. 45.00 or 45,00)");
+    }
+
+    const purchaseParsed = parseSpreadsheetMoney(raw.purchasePrice, 0);
+    if (!purchaseParsed.valid) {
+      errors.push("Purchase price must be a valid non-negative DKK amount");
+    }
+
+    const productCode = raw.productCode ? raw.productCode.trim() : null;
+    if (productCode && productCode.length > 30) {
+      errors.push("Product code exceeds 30 characters");
+    }
+
+    const unit = raw.unit ? raw.unit.trim() : "pcs";
+    if (unit.length > 20) {
+      errors.push("Unit exceeds 20 characters");
+    }
+
+    const description = raw.description ? raw.description.trim() : "";
+    if (description.length > 1000) {
+      errors.push("Description exceeds 1000 characters");
+    }
+
+    const taxInclParsed = parseSpreadsheetBoolean(raw.isTaxInclusive, true);
+    if (!taxInclParsed.valid) {
+      errors.push("isTaxInclusive must be true/false, yes/no, or 1/0");
+    }
+
+    const starredParsed = parseSpreadsheetBoolean(raw.isStarred, false);
+    if (!starredParsed.valid) {
+      errors.push("isStarred must be true/false, yes/no, or 1/0");
+    }
+
+    const activeParsed = parseSpreadsheetBoolean(raw.isActive, true);
+    if (!activeParsed.valid) {
+      errors.push("isActive must be true/false, yes/no, or 1/0");
+    }
+
+    let sequence;
+    if (raw.sequence !== undefined && raw.sequence !== "") {
+      const seqNum = Number(raw.sequence);
+      if (!Number.isInteger(seqNum) || seqNum < 0) {
+        errors.push("Sequence must be a non-negative integer");
+      } else {
+        sequence = seqNum;
+      }
+    }
+
+    const existingProduct = barcode ? productByBarcode.get(barcode) || null : null;
+
+    // Resolve category
+    const categoryRaw = (raw.category || "").trim();
+    let resolvedCategory = null;
+    let resolvedCategoryName = categoryRaw;
+    let pendingCategoryToCreate = null;
+    if (categoryRaw) {
+      const key = categoryRaw.toLowerCase();
+      resolvedCategory =
+        catByName.get(key) || catByCode.get(key) || catBySlug.get(toCategorySlug(categoryRaw)) || null;
+      if (!resolvedCategory) {
+        if (autoCreateCategories) {
+          if (categoryRaw.length > 120) {
+            errors.push("Category name exceeds 120 characters");
+          } else {
+            pendingCategoryToCreate = categoryRaw;
+          }
+        } else if (defaultCategory) {
+          resolvedCategory = defaultCategory;
+          resolvedCategoryName = defaultCategory.name;
+        } else {
+          errors.push(`Category '${categoryRaw}' does not exist`);
+        }
+      } else {
+        resolvedCategoryName = resolvedCategory.name;
+      }
+    } else if (defaultCategory) {
+      resolvedCategory = defaultCategory;
+      resolvedCategoryName = defaultCategory.name;
+    } else if (existingProduct && duplicateMode === "upsert") {
+      resolvedCategory = catById.get(existingProduct.categoryId) || null;
+      resolvedCategoryName = resolvedCategory?.name || "";
+    } else {
+      errors.push("Category is required (or select a default fallback category)");
+    }
+
+    // Resolve tax
+    let resolvedTaxId = defaultTax?.id ?? null;
+    let resolvedTaxRateBps = defaultTax?.rateBps ?? env.DEFAULT_VAT_RATE_BPS;
+    const taxRaw = (raw.tax || "").trim();
+    if (taxRaw) {
+      const taxKey = taxRaw.toLowerCase();
+      let matchedTax = taxByCode.get(taxKey) || taxByName.get(taxKey) || null;
+      if (!matchedTax) {
+        const numericStr = taxRaw.replace(/%$/, "").trim();
+        const parsedPct = parseMoneyInputToDkk(numericStr);
+        if (parsedPct !== null && parsedPct >= 0 && parsedPct <= 100) {
+          const bps = taxRateToBps(parsedPct);
+          matchedTax =
+            defaultTax && defaultTax.rateBps === bps ? defaultTax : taxByRateBps.get(bps) || null;
+          resolvedTaxId = matchedTax?.id ?? null;
+          resolvedTaxRateBps = bps;
+        } else {
+          errors.push(`Unrecognized tax '${taxRaw}'`);
+        }
+      } else {
+        resolvedTaxId = matchedTax.id;
+        resolvedTaxRateBps = matchedTax.rateBps;
+      }
+    }
+
+    // Resolve revenue account
+    let resolvedRevenueAccountId = defaultAccount?.id ?? null;
+    const acctRaw = (raw.revenueAccount || "").trim();
+    if (acctRaw) {
+      const acctKey = acctRaw.toLowerCase();
+      const matchedAcct = acctByCode.get(acctKey) || acctByName.get(acctKey) || null;
+      if (!matchedAcct) {
+        errors.push(`Revenue account '${acctRaw}' does not exist`);
+      } else {
+        resolvedRevenueAccountId = matchedAcct.id;
+      }
+    }
+
+    // Resolve branch
+    let resolvedBranchId = null;
+    const branchRaw = (raw.branch || "").trim();
+    if (branchRaw) {
+      const matchedBranch = branchByName.get(branchRaw.toLowerCase()) || null;
+      if (!matchedBranch) {
+        errors.push(`Branch '${branchRaw}' does not exist`);
+      } else {
+        resolvedBranchId = matchedBranch.id;
+      }
+    }
+
+    let action = "create";
+    if (existingProduct) {
+      if (duplicateMode === "fail") {
+        errors.push(`Barcode '${barcode}' already exists in catalog`);
+        action = "error";
+      } else if (duplicateMode === "skip") {
+        action = "skip";
+      } else if (duplicateMode === "upsert") {
+        action = "update";
+      }
+    }
+
+    if (errors.length > 0) {
+      action = "error";
+    } else if (pendingCategoryToCreate && (action === "create" || action === "update")) {
+      categoriesToCreateSet.add(pendingCategoryToCreate);
+    }
+
+    evaluatedRows.push({
+      rowNumber,
+      action,
+      barcode,
+      name,
+      category: resolvedCategoryName || "Uncategorized",
+      salePrice: saleParsed.valid ? saleParsed.value : null,
+      purchasePrice: purchaseParsed.valid ? purchaseParsed.value : null,
+      taxRate: bpsToTaxRate(resolvedTaxRateBps),
+      errors,
+      _resolved:
+        action === "create" || action === "update"
+          ? {
+              existingProduct,
+              resolvedCategory,
+              categoryNameToCreate: !resolvedCategory ? categoryRaw : null,
+              branchId: resolvedBranchId,
+              taxId: resolvedTaxId,
+              taxRateBps: resolvedTaxRateBps,
+              revenueAccountId: resolvedRevenueAccountId,
+              productCode: productCode || barcode.slice(0, 30),
+              barcode,
+              name,
+              unit,
+              sequence,
+              description,
+              salePriceOre: dkkToOre(saleParsed.value),
+              purchasePriceOre: dkkToOre(purchaseParsed.value),
+              isTaxInclusive: taxInclParsed.value,
+              isStarred: starredParsed.value,
+              isActive: activeParsed.value,
+            }
+          : null,
+    });
+  }
+
+  const toCreate = evaluatedRows.filter((r) => r.action === "create");
+  const toUpdate = evaluatedRows.filter((r) => r.action === "update");
+  const toSkip = evaluatedRows.filter((r) => r.action === "skip");
+  const errorRows = evaluatedRows.filter((r) => r.action === "error");
+
+  const serializePreviewRow = (r) => ({
+    rowNumber: r.rowNumber,
+    action: r.action,
+    barcode: r.barcode,
+    name: r.name,
+    category: r.category,
+    salePrice: r.salePrice,
+    purchasePrice: r.purchasePrice,
+    taxRate: r.taxRate,
+    errors: r.errors,
+  });
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      fileName: file.originalname,
+      summary: {
+        totalRows: evaluatedRows.length,
+        toCreate: toCreate.length,
+        toUpdate: toUpdate.length,
+        toSkip: toSkip.length,
+        errorCount: errorRows.length,
+        categoriesToCreate: [...categoriesToCreateSet],
+      },
+      rows: evaluatedRows.map(serializePreviewRow),
+    };
+  }
+
+  if (errorMode === "all_or_nothing" && errorRows.length > 0) {
+    throw new ApiError(
+      400,
+      `Import aborted: ${errorRows.length} row(s) failed validation.`,
+      errorRows.map((r) => `Row ${r.rowNumber} (${r.barcode || "no barcode"}): ${r.errors.join("; ")}`)
+    );
+  }
+
+  if (toCreate.length === 0 && toUpdate.length === 0) {
+    return {
+      dryRun: false,
+      fileName: file.originalname,
+      summary: {
+        totalRows: evaluatedRows.length,
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: toSkip.length,
+        errorCount: errorRows.length,
+        categoriesCreated: [],
+      },
+      rows: evaluatedRows.map(serializePreviewRow),
+    };
+  }
+
+  return db.transaction(async (tx) => {
+    const createdCategoryNames = [];
+    const createdCatMap = new Map();
+    let nextCatSeq = existingCats.reduce((m, c) => Math.max(m, c.sequence || 0), 0) + 1;
+
+    for (const catName of categoriesToCreateSet) {
+      const key = catName.trim().toLowerCase();
+      if (catByName.has(key) || createdCatMap.has(key)) continue;
+
+      let candidateSlug = toCategorySlug(catName);
+      let suffix = 2;
+      while (catBySlug.has(candidateSlug)) {
+        candidateSlug = `${toCategorySlug(catName)}-${suffix++}`;
+      }
+
+      const [newCat] = await tx
+        .insert(productCategories)
+        .values({
+          merchantId,
+          name: catName.trim(),
+          slug: candidateSlug,
+          sequence: nextCatSeq++,
+          isActive: true,
+        })
+        .returning();
+
+      catByName.set(key, newCat);
+      catBySlug.set(newCat.slug, newCat);
+      createdCatMap.set(key, newCat);
+      createdCategoryNames.push(newCat.name);
+    }
+
+    const createdIds = [];
+    const updatedPreviousStates = [];
+
+    for (const row of evaluatedRows) {
+      if (!row._resolved) continue;
+      const spec = row._resolved;
+      const resolvedCat =
+        spec.resolvedCategory ||
+        catByName.get(String(spec.categoryNameToCreate || "").trim().toLowerCase());
+
+      if (row.action === "create") {
+        const sequence = spec.sequence !== undefined ? spec.sequence : nextAutoSeq++;
+        const [created] = await tx
+          .insert(products)
+          .values({
+            merchantId,
+            branchId: spec.branchId,
+            categoryId: resolvedCat.id,
+            taxId: spec.taxId,
+            revenueAccountId: spec.revenueAccountId,
+            productCode: spec.productCode,
+            barcode: spec.barcode,
+            name: spec.name,
+            unit: spec.unit,
+            sequence,
+            description: spec.description,
+            currency: env.DEFAULT_CURRENCY,
+            salePriceOre: spec.salePriceOre,
+            purchasePriceOre: spec.purchasePriceOre,
+            taxRateBps: spec.taxRateBps,
+            isTaxInclusive: spec.isTaxInclusive,
+            isStarred: spec.isStarred,
+            isActive: spec.isActive,
+          })
+          .returning();
+
+        await recordPriceHistorySnapshot(tx, merchantId, created);
+        await recordProductAuditAndSync(tx, {
+          merchantId,
+          actorUserId,
+          productRow: created,
+          operation: "create",
+        });
+        createdIds.push(created.id);
+      } else if (row.action === "update" && spec.existingProduct) {
+        const prev = spec.existingProduct;
+        const now = new Date();
+        const [updated] = await tx
+          .update(products)
+          .set({
+            branchId: spec.branchId ?? prev.branchId,
+            categoryId: resolvedCat.id,
+            taxId: spec.taxId,
+            revenueAccountId: spec.revenueAccountId,
+            productCode: spec.productCode,
+            name: spec.name,
+            unit: spec.unit,
+            sequence: spec.sequence !== undefined ? spec.sequence : prev.sequence,
+            description: spec.description,
+            salePriceOre: spec.salePriceOre,
+            purchasePriceOre: spec.purchasePriceOre,
+            taxRateBps: spec.taxRateBps,
+            isTaxInclusive: spec.isTaxInclusive,
+            isStarred: spec.isStarred,
+            isActive: spec.isActive,
+            updatedAt: now,
+            version: sql`nextval('catalog_sync_version_seq')`,
+          })
+          .where(and(eq(products.id, prev.id), eq(products.merchantId, merchantId)))
+          .returning();
+
+        if (
+          updated.salePriceOre !== prev.salePriceOre ||
+          updated.taxRateBps !== prev.taxRateBps ||
+          updated.isTaxInclusive !== prev.isTaxInclusive
+        ) {
+          await recordPriceHistorySnapshot(tx, merchantId, updated);
+        }
+
+        await recordProductAuditAndSync(tx, {
+          merchantId,
+          actorUserId,
+          productRow: updated,
+          operation: "update",
+          previousState: prev,
+        });
+        updatedPreviousStates.push(prev);
+      }
+    }
+
+    await tx.insert(productChangeLogs).values({
+      merchantId,
+      productId: null,
+      action: "import",
+      previousState: {
+        createdIds,
+        updatedItems: updatedPreviousStates,
+      },
+      newState: {
+        fileName: file.originalname,
+        createdCount: createdIds.length,
+        updatedCount: updatedPreviousStates.length,
+        skippedCount: toSkip.length,
+      },
+      createdBy: actorUserId,
+    });
+
+    return {
+      dryRun: false,
+      fileName: file.originalname,
+      summary: {
+        totalRows: evaluatedRows.length,
+        createdCount: createdIds.length,
+        updatedCount: updatedPreviousStates.length,
+        skippedCount: toSkip.length,
+        errorCount: errorRows.length,
+        categoriesCreated: createdCategoryNames,
+      },
+      rows: evaluatedRows.map(serializePreviewRow),
+    };
+  });
+}
+
+const MAX_EXPORT_ROWS = 10000;
+
+/**
+ * Exports merchant products (filtered, selected IDs, or full catalog) as .csv or .xlsx.
+ */
+export async function exportProductsToSpreadsheet(merchantId, options) {
+  const {
+    format = "xlsx",
+    delimiter = "comma",
+    scope = "filtered",
+    ids,
+    sortBy = "sequence",
+    sortDir = "asc",
+    includeInactive,
+  } = options;
+
+  let whereExpr;
+  if (scope === "selected" || (Array.isArray(ids) && ids.length > 0)) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new ApiError(400, "At least one product ID must be provided when scope is 'selected'.");
+    }
+    whereExpr = and(
+      eq(products.merchantId, merchantId),
+      isNull(products.deletedAt),
+      inArray(products.id, ids)
+    );
+  } else if (scope === "all") {
+    const conditions = [eq(products.merchantId, merchantId), isNull(products.deletedAt)];
+    if (!includeInactive) {
+      conditions.push(eq(products.isActive, true));
+    }
+    whereExpr = and(...conditions);
+  } else {
+    whereExpr = buildProductWhereExpr(merchantId, options);
+  }
+
+  const sortCol = getSortColumn(sortBy);
+  const orderExpr = sortDir === "desc" ? desc(sortCol) : asc(sortCol);
+
+  const rows = await db
+    .select({
+      product: products,
+      category: productCategories,
+      tax: taxes,
+      revenueAccount: revenueAccounts,
+      branch: branches,
+    })
+    .from(products)
+    .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+    .leftJoin(taxes, eq(products.taxId, taxes.id))
+    .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+    .leftJoin(branches, eq(products.branchId, branches.id))
+    .where(whereExpr)
+    .orderBy(orderExpr, asc(products.createdAt))
+    .limit(MAX_EXPORT_ROWS);
+
+  const serialized = rows.map((row) => ({
+    ...mapJoinedProduct(row),
+    branchName: row.branch?.name || "",
+  }));
+
+  return buildProductExportFile(serialized, { format, delimiter });
+}
