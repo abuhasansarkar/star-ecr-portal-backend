@@ -278,7 +278,7 @@ export const updateRegisterSchema = z.object({
     .object({
       name: z.string().trim().min(1).max(100).optional(),
       branchId: z.string().uuid().nullable().optional(),
-      status: z.enum(["online", "offline", "degraded"]).optional(),
+      status: z.enum(["online", "offline", "syncing"]).optional(),
       model: z.string().trim().max(80).nullable().optional(),
       serialNumber: z.string().trim().max(80).nullable().optional(),
     })
