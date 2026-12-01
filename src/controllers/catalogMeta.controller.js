@@ -13,7 +13,12 @@ import {
   deleteRevenueAccount,
 } from "../services/catalogMeta.service.js";
 import { listProductsByCategory, createProductsInCategory } from "../services/product.service.js";
-import { getRegisterSyncStatus, recordRegisterHeartbeat } from "../services/register.service.js";
+import {
+  getRegisterSyncStatus,
+  recordRegisterHeartbeat,
+  updateRegister,
+  deleteRegister,
+} from "../services/register.service.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 
 // Categories
@@ -170,6 +175,26 @@ export async function handleRegisterHeartbeat(req, res, next) {
   try {
     const register = await recordRegisterHeartbeat(req.user.id, req.body);
     return res.status(200).json(new ApiResponse(200, register, "Register heartbeat recorded"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleUpdateRegister(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const register = await updateRegister(req.user.id, id, req.body);
+    return res.status(200).json(new ApiResponse(200, register, "POS register updated successfully"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleDeleteRegister(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const result = await deleteRegister(req.user.id, id);
+    return res.status(200).json(new ApiResponse(200, result, "POS register deleted successfully"));
   } catch (error) {
     next(error);
   }

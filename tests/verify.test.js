@@ -150,6 +150,56 @@ async function runTests() {
     }).then((r) => r.json());
     assert(addWl.success && addWl.data.email === uniqueCryptoEmail, "Admin Adds New Email to Crypto Whitelist");
 
+    // Admin toggles whitelist entry inactive then active, and updates profile via PATCH /me
+    const patchWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist/${addWl.data.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ isActive: false, notes: "Temporarily paused" }),
+    }).then((r) => r.json());
+    assert(patchWl.success && patchWl.data.isActive === false, "Admin Updates Crypto Whitelist Entry (PATCH)");
+
+    await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist/${addWl.data.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ isActive: true }),
+    });
+
+    const patchMe = await fetch(`${BASE_URL}/api/v1/auth/me`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ mobileNo: "+45 11 22 33 44", countryCode: "dk" }),
+    }).then((r) => r.json());
+    assert(
+      patchMe.success && patchMe.data.user.mobileNo === "+45 11 22 33 44" && patchMe.data.user.countryCode === "DK",
+      "Merchant Updates Contact Info via PATCH /me"
+    );
+
+    const tempWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        email: `temp_delete_${ts}@starpay.com`,
+        merchantName: "Temp Delete Ltd",
+      }),
+    }).then((r) => r.json());
+    const delWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist/${tempWl.data.id}`, {
+      method: "DELETE",
+      headers: { Cookie: adminCookie },
+    }).then((r) => r.json());
+    assert(delWl.success && delWl.data.deleted === true, "Admin Deletes Crypto Whitelist Entry (DELETE)");
+
     // 8. Crypto signup rejection for non-whitelisted email
     const rejectSignup = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",

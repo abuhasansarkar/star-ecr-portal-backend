@@ -54,6 +54,7 @@ export async function addToWhitelist({ email, merchantName, notes = "" }) {
       id: cryptoWhitelist.id,
       email: cryptoWhitelist.email,
       merchantName: cryptoWhitelist.merchantName,
+      notes: cryptoWhitelist.notes,
       isActive: cryptoWhitelist.isActive,
       createdAt: cryptoWhitelist.createdAt,
     });
@@ -70,9 +71,47 @@ export async function getWhitelistedEmails() {
       id: cryptoWhitelist.id,
       email: cryptoWhitelist.email,
       merchantName: cryptoWhitelist.merchantName,
+      notes: cryptoWhitelist.notes,
       isActive: cryptoWhitelist.isActive,
       createdAt: cryptoWhitelist.createdAt,
     })
     .from(cryptoWhitelist)
     .orderBy(desc(cryptoWhitelist.createdAt));
+}
+
+/**
+ * Updates an existing crypto whitelist entry by ID.
+ */
+export async function updateWhitelistEntry(id, { isActive, merchantName, notes }) {
+  const patch = { updatedAt: new Date() };
+  if (typeof isActive === "boolean") patch.isActive = isActive;
+  if (typeof merchantName === "string") patch.merchantName = merchantName;
+  if (typeof notes === "string") patch.notes = notes;
+
+  const [updated] = await db
+    .update(cryptoWhitelist)
+    .set(patch)
+    .where(eq(cryptoWhitelist.id, id))
+    .returning({
+      id: cryptoWhitelist.id,
+      email: cryptoWhitelist.email,
+      merchantName: cryptoWhitelist.merchantName,
+      notes: cryptoWhitelist.notes,
+      isActive: cryptoWhitelist.isActive,
+      createdAt: cryptoWhitelist.createdAt,
+    });
+
+  return updated || null;
+}
+
+/**
+ * Deletes a crypto whitelist entry by ID.
+ */
+export async function deleteWhitelistEntry(id) {
+  const [deleted] = await db
+    .delete(cryptoWhitelist)
+    .where(eq(cryptoWhitelist.id, id))
+    .returning({ id: cryptoWhitelist.id });
+
+  return deleted || null;
 }

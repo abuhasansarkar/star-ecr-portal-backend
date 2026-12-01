@@ -8,9 +8,12 @@ import {
   checkCryptoWhitelist,
   addCryptoWhitelist,
   listCryptoWhitelist,
+  updateCryptoWhitelist,
+  deleteCryptoWhitelist,
   checkCvrRegistered,
   completeGoogleOnboarding,
   getMerchantProfile,
+  updateMerchantProfile,
 } from "../controllers/auth.controller.js";
 import { requireAuth, requireAdmin } from "../middlewares/auth.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
@@ -23,6 +26,9 @@ import {
   verifyOtpSchema,
   resetPasswordWithOtpSchema,
   addWhitelistSchema,
+  whitelistIdParamSchema,
+  updateWhitelistSchema,
+  updateMerchantProfileSchema,
 } from "../validations/auth.validation.js";
 
 const router = Router();
@@ -46,8 +52,11 @@ router.post("/password/reset-with-otp", validate(resetPasswordWithOtpSchema), re
 router.get("/crypto-whitelist/check", validate(checkWhitelistQuerySchema), checkCryptoWhitelist);
 router.get("/crypto-whitelist", requireAuth, requireAdmin, listCryptoWhitelist);
 router.post("/crypto-whitelist", requireAuth, requireAdmin, validate(addWhitelistSchema), addCryptoWhitelist);
+router.patch("/crypto-whitelist/:id", requireAuth, requireAdmin, validate(updateWhitelistSchema), updateCryptoWhitelist);
+router.delete("/crypto-whitelist/:id", requireAuth, requireAdmin, validate(whitelistIdParamSchema), deleteCryptoWhitelist);
 
-// Protected Merchant Profile Check
+// Protected Merchant Profile Check & Update
 router.get("/me", requireAuth, getMerchantProfile);
+router.patch("/me", requireAuth, validate(updateMerchantProfileSchema), updateMerchantProfile);
 
 export default router;

@@ -103,3 +103,42 @@ export async function recordRegisterHeartbeat(
 
   return created;
 }
+
+export async function updateRegister(merchantId, id, { name, branchId, status, model, serialNumber }) {
+  if (branchId) {
+    const [branchRow] = await db
+      .select({ id: branches.id })
+      .from(branches)
+      .where(and(eq(branches.id, branchId), eq(branches.merchantId, merchantId)))
+      .limit(1);
+    if (!branchRow) {
+      throw new ApiError(404, "Selected branch does not exist for this merchant.");
+    }
+  }
+
+  const patch = { updatedAt: new Date() };
+  if (name !== undefined) patch.name = name;
+  if (branchId !== undefined) patch.branchId = branchId || null;
+  if (status !== undefined) patch.status = status;
+  if (model !== undefined) patch.model = model || null;
+  if (serialNumber !== undefined) patch.serialNumber = serialNumber || null;
+
+  const [updated] = await db
+    .update(posRegisters)
+    .set(patch)
+    .where(and(eq(posRegisters.id, id), eq(posRegisters.merchantId, merchantId)))
+    .returning();
+
+  if (!updated) throw new ApiError(404, "POS register not found.");
+  return updated;
+}
+
+export async function deleteRegister(merchantId, id) {
+  const [deleted] = await db
+    .delete(posRegisters)
+    .where(and(eq(posRegisters.id, id), eq(posRegisters.merchantId, merchantId)))
+    .returning({ id: posRegisters.id });
+
+  if (!deleted) throw new ApiError(404, "POS register not found.");
+  return { deleted: true, id: deleted.id };
+}

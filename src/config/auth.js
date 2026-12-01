@@ -20,6 +20,19 @@ if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
   console.warn("Google OAuth is NOT configured — missing GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET.");
 }
 
+const isHttpsProduction =
+  env.NODE_ENV === "production" && env.BETTER_AUTH_URL.startsWith("https://");
+
+const isCrossOriginProd = (() => {
+  if (!isHttpsProduction) return false;
+  try {
+    const authOrigin = new URL(env.BETTER_AUTH_URL).origin;
+    return env.CLIENT_ORIGINS.some((o) => new URL(o).origin !== authOrigin);
+  } catch {
+    return false;
+  }
+})();
+
 export const auth = betterAuth({
   database: drizzleAdapter(db, {
     provider: "pg",
@@ -52,6 +65,17 @@ export const auth = betterAuth({
     },
   },
   socialProviders,
+  ...(isHttpsProduction && {
+    advanced: {
+      useSecureCookies: true,
+      ...(isCrossOriginProd && {
+        defaultCookieAttributes: {
+          sameSite: "none",
+          secure: true,
+        },
+      }),
+    },
+  }),
   plugins: [
     emailOTP({
       async sendVerificationOTP({ email, otp, type }) {

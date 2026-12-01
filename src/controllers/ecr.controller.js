@@ -11,6 +11,7 @@ import {
   updateStaffAccount,
   loginStaffSession,
   logoutStaffSession,
+  listStaffSessions,
   listPaymentMethods,
   createPaymentMethod,
   updatePaymentMethod,
@@ -147,6 +148,16 @@ export async function handleStaffLogout(req, res, next) {
   }
 }
 
+export async function handleListStaffSessions(req, res, next) {
+  try {
+    const activeOnly = req.query.activeOnly === "true";
+    const items = await listStaffSessions(req.user.id, { activeOnly });
+    return res.status(200).json(new ApiResponse(200, items, "POS staff sessions retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
+
 // Payment Methods
 export async function handleListPaymentMethods(req, res, next) {
   try {
@@ -265,7 +276,7 @@ export async function handleCreateSaftExport(req, res, next) {
 
 export async function handleListSaftExports(req, res, next) {
   try {
-    const items = await listSaftExports(req.user.id);
+    const items = await listSaftExports(req.user.id, req.validated?.query || req.query);
     return res.status(200).json(new ApiResponse(200, items, "SAF-T exports retrieved"));
   } catch (error) {
     next(error);
@@ -286,7 +297,7 @@ export async function handleDownloadSaftExport(req, res, next) {
 
 export async function handleListConfigAuditLogs(req, res, next) {
   try {
-    const items = await listConfigAuditLogs(req.user.id);
+    const items = await listConfigAuditLogs(req.user.id, req.validated?.query || req.query);
     return res.status(200).json(new ApiResponse(200, items, "Configuration audit logs retrieved"));
   } catch (error) {
     next(error);

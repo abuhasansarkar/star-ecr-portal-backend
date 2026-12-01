@@ -263,3 +263,39 @@ export const ackOutboundSyncSchema = z.object({
     syncIds: z.array(z.coerce.number().int().positive()).min(1).max(500),
   }),
 });
+
+export const registerIdParamSchema = z.object({
+  params: z.object({
+    id: z.string().uuid("Invalid register ID"),
+  }),
+});
+
+export const updateRegisterSchema = z.object({
+  params: z.object({
+    id: z.string().uuid("Invalid register ID"),
+  }),
+  body: z
+    .object({
+      name: z.string().trim().min(1).max(100).optional(),
+      branchId: z.string().uuid().nullable().optional(),
+      status: z.enum(["online", "offline", "degraded"]).optional(),
+      model: z.string().trim().max(80).nullable().optional(),
+      serialNumber: z.string().trim().max(80).nullable().optional(),
+    })
+    .refine(
+      (b) =>
+        b.name !== undefined ||
+        b.branchId !== undefined ||
+        b.status !== undefined ||
+        b.model !== undefined ||
+        b.serialNumber !== undefined,
+      { message: "Provide at least one register field to update" }
+    ),
+});
+
+export const complianceListQuerySchema = z.object({
+  query: z.object({
+    page: z.coerce.number().int().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(200).optional(),
+  }),
+});

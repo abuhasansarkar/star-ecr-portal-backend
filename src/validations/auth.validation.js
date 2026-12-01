@@ -123,3 +123,38 @@ export const addWhitelistSchema = z.object({
     notes: z.string().trim().optional(),
   }),
 });
+
+export const whitelistIdParamSchema = z.object({
+  params: z.object({
+    id: z.coerce.number().int().positive("Whitelist ID must be a positive integer"),
+  }),
+});
+
+export const updateWhitelistSchema = z.object({
+  params: z.object({
+    id: z.coerce.number().int().positive("Whitelist ID must be a positive integer"),
+  }),
+  body: z
+    .object({
+      isActive: z.boolean().optional(),
+      merchantName: z.string().trim().min(2, "Merchant name must be at least 2 characters").optional(),
+      notes: z.string().trim().max(500).optional(),
+    })
+    .refine(
+      (b) => b.isActive !== undefined || b.merchantName !== undefined || b.notes !== undefined,
+      { message: "Provide at least one field to update" }
+    ),
+});
+
+export const updateMerchantProfileSchema = z.object({
+  body: z
+    .object({
+      name: z.string().trim().min(2, "Contact name must be at least 2 characters").max(120).optional(),
+      mobileNo: z.string().trim().max(20).optional(),
+      countryCode: z.string().trim().max(2).toUpperCase().optional(),
+    })
+    .refine(
+      (b) => b.name !== undefined || b.mobileNo !== undefined || b.countryCode !== undefined,
+      { message: "Provide at least one profile field to update" }
+    ),
+});

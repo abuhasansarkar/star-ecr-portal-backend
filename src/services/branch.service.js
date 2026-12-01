@@ -374,6 +374,29 @@ export async function logoutStaffSession(merchantId, sessionId) {
   return updated;
 }
 
+export async function listStaffSessions(merchantId, { activeOnly = false } = {}) {
+  const whereClause = activeOnly
+    ? and(eq(posStaffSessions.merchantId, merchantId), isNull(posStaffSessions.logoutTime))
+    : eq(posStaffSessions.merchantId, merchantId);
+
+  return db
+    .select({
+      id: posStaffSessions.id,
+      merchantId: posStaffSessions.merchantId,
+      staffUserId: posStaffSessions.staffUserId,
+      deviceId: posStaffSessions.deviceId,
+      loginTime: posStaffSessions.loginTime,
+      logoutTime: posStaffSessions.logoutTime,
+      username: posStaffAccounts.username,
+      fullName: posStaffAccounts.fullName,
+    })
+    .from(posStaffSessions)
+    .leftJoin(posStaffAccounts, eq(posStaffSessions.staffUserId, posStaffAccounts.id))
+    .where(whereClause)
+    .orderBy(desc(posStaffSessions.loginTime))
+    .limit(100);
+}
+
 // ---------------- Payment Methods ----------------
 
 export async function ensureDefaultPaymentMethods(merchantId) {

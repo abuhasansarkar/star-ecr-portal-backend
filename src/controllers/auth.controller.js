@@ -1,5 +1,11 @@
 import { auth } from "../config/auth.js";
-import { isEmailWhitelisted, addToWhitelist, getWhitelistedEmails } from "../services/whitelist.service.js";
+import {
+  isEmailWhitelisted,
+  addToWhitelist,
+  getWhitelistedEmails,
+  updateWhitelistEntry,
+  deleteWhitelistEntry,
+} from "../services/whitelist.service.js";
 import { lookupCvr } from "../services/cvr.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -277,6 +283,38 @@ export async function listCryptoWhitelist(req, res, next) {
 }
 
 /**
+ * Updates an existing crypto whitelist entry (toggle active status or edit notes/name).
+ */
+export async function updateCryptoWhitelist(req, res, next) {
+  try {
+    const id = Number(req.validated?.params?.id ?? req.params.id);
+    const updated = await updateWhitelistEntry(id, req.body);
+    if (!updated) {
+      throw new ApiError(404, "Whitelist entry not found.");
+    }
+    return res.status(200).json(new ApiResponse(200, updated, "Crypto whitelist entry updated"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Deletes a crypto whitelist entry by ID.
+ */
+export async function deleteCryptoWhitelist(req, res, next) {
+  try {
+    const id = Number(req.validated?.params?.id ?? req.params.id);
+    const deleted = await deleteWhitelistEntry(id);
+    if (!deleted) {
+      throw new ApiError(404, "Whitelist entry not found.");
+    }
+    return res.status(200).json(new ApiResponse(200, { deleted: true, id: deleted.id }, "Crypto whitelist entry removed"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * Completes onboarding for Google OAuth users by attaching a CVR + company details.
  */
 export async function completeGoogleOnboarding(req, res, next) {
@@ -423,6 +461,40 @@ export async function getMerchantProfile(req, res, next) {
         },
         "Merchant profile retrieved successfully"
       )
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * Updates editable contact fields on the authenticated merchant profile.
+ */
+export async function updateMerchantProfile(req, res, next) {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      throw new ApiError(401, "Unauthorized");
+    }
+
+    const { name, mobileNo, countryCode } = req.body;
+    const patch = { updatedAt: new Date() };
+    if (name !== undefined) patch.name = name;
+    if (mobileNo !== undefined) patch.mobileNo = mobileNo || null;
+    if (countryCode !== undefined) patch.countryCode = countryCode || null;
+
+    const [updatedUser] = await db
+      .update(userTable)
+      .set(patch)
+      .where(eq(userTable.id, userId))
+      .returning();
+
+    if (!updatedUser) {
+      throw new ApiError(404, "User account not found.");
+    }
+
+    return res.status(200).json(
+      new ApiResponse(200, { user: updatedUser }, "Merchant profile updated successfully")
     );
   } catch (error) {
     next(error);

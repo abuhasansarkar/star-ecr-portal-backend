@@ -8,6 +8,7 @@ import {
   handleUpdateStaffAccount,
   handleStaffLogin,
   handleStaffLogout,
+  handleListStaffSessions,
 } from "../controllers/ecr.controller.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
@@ -31,6 +32,7 @@ router.get("/", handleListStaffAccounts);
 router.post("/", validate(createStaffAccountSchema), handleCreateStaffAccount);
 router.patch("/:id", validate(updateStaffAccountSchema), handleUpdateStaffAccount);
 
+router.get("/sessions", handleListStaffSessions);
 router.post("/sessions/login", validate(staffLoginSchema), handleStaffLogin);
 router.post("/sessions/logout", validate(staffLogoutSchema), handleStaffLogout);
 

@@ -8,15 +8,20 @@ import {
 } from "../controllers/ecr.controller.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
-import { ecrIdParamSchema, journalQuerySchema, createSaftExportSchema } from "../validations/ecr.validation.js";
+import {
+  ecrIdParamSchema,
+  journalQuerySchema,
+  createSaftExportSchema,
+  complianceListQuerySchema,
+} from "../validations/ecr.validation.js";
 
 const router = Router();
 router.use(requireAuth, requireCompletedMerchant);
 
 router.get("/journal", validate(journalQuerySchema), handleListJournalEvents);
-router.get("/saft-exports", handleListSaftExports);
+router.get("/saft-exports", validate(complianceListQuerySchema), handleListSaftExports);
 router.post("/saft-exports", validate(createSaftExportSchema), handleCreateSaftExport);
 router.get("/saft-exports/:id/download", validate(ecrIdParamSchema), handleDownloadSaftExport);
-router.get("/audit-logs", handleListConfigAuditLogs);
+router.get("/audit-logs", validate(complianceListQuerySchema), handleListConfigAuditLogs);
 
 export default router;
