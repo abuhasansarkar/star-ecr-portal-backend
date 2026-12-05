@@ -41,7 +41,7 @@ export async function sendCvrOwnershipCode(userId) {
   if (!merchant.cvr) throw new ApiError(400, "Link a CVR number to your account first.");
   if (merchant.cvrVerifiedAt) throw new ApiError(409, "Company ownership is already verified.");
   if (merchant.cvr === "00000000") {
-    throw new ApiError(400, "Crypto-only accounts are approved through the whitelist and have no CVR to verify.");
+    throw new ApiError(400, "Accounts without a Danish CVR are approved by StarPay and have no CVR to verify.");
   }
 
   const [recent] = await db

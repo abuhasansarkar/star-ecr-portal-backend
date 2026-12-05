@@ -8,6 +8,16 @@ const __dirname = dirname(__filename);
 dotenv.config({ path: resolve(__dirname, "../../.env") });
 dotenv.config();
 
+/** Monthly plan price in DKK excl. VAT ("149" or "149.50") as øre; a wrong value stops start-up. */
+function planPriceOre(name, fallbackOre) {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallbackOre;
+  if (!/^\d+([.,]\d{1,2})?$/.test(raw) || Number(raw.replace(",", ".")) <= 0) {
+    throw new Error(`FATAL: ${name} must be a monthly price in DKK excl. VAT, e.g. 149 or 149.50 (got "${raw}").`);
+  }
+  return Math.round(Number(raw.replace(",", ".")) * 100);
+}
+
 // Fail safe: an unset NODE_ENV is treated as production, so a forgotten variable never
 // silently enables development behaviour (mock CVR data, OTP logging, LAN CORS origins).
 const NODE_ENV = process.env.NODE_ENV?.trim() || "production";
@@ -114,6 +124,11 @@ export const env = {
     ? Math.max(0, Number(process.env.BILLING_TRIAL_DAYS))
     : 30,
   BILLING_PAYMENT_TERMS_DAYS: Number(process.env.BILLING_PAYMENT_TERMS_DAYS) || 14,
+  // Monthly plan prices, DKK excl. VAT. Changing them affects new invoices and renewals only.
+  BILLING_PRICE_STARTER_ORE: planPriceOre("BILLING_PRICE_STARTER", 14900),
+  BILLING_PRICE_BUSINESS_ORE: planPriceOre("BILLING_PRICE_BUSINESS", 34900),
+  BILLING_PRICE_PRO_ORE: planPriceOre("BILLING_PRICE_PRO", 79900),
+  BILLING_PRICES_CONFIGURED: ["BILLING_PRICE_STARTER", "BILLING_PRICE_BUSINESS", "BILLING_PRICE_PRO"].every((k) => process.env[k]?.trim()),
   // Seller details printed on subscription invoices (fill in the operating company's real details).
   BILLING_SELLER_NAME: process.env.BILLING_SELLER_NAME?.trim() || "StarPay",
   BILLING_SELLER_CVR: process.env.BILLING_SELLER_CVR?.trim() || "",
@@ -122,6 +137,17 @@ export const env = {
   BILLING_BANK_ACCOUNT: process.env.BILLING_BANK_ACCOUNT?.trim() || "",
   // Registers silent for this long are reported offline in notifications.
   REGISTER_OFFLINE_AFTER_MINUTES: Number(process.env.REGISTER_OFFLINE_AFTER_MINUTES) || 15,
+
+  // Background jobs (started by server.js): subscription renewals and overdue checks, offline
+  // registers, trial reminders and alert emails. Safe with several API instances (advisory lock).
+  JOBS_ENABLED: process.env.JOBS_ENABLED ? process.env.JOBS_ENABLED === "true" : NODE_ENV !== "test",
+  JOBS_INTERVAL_SECONDS: Math.max(30, Number(process.env.JOBS_INTERVAL_SECONDS) || 300),
+  // Email the account owner about critical alerts, offline registers, trial reminders and new invoices.
+  NOTIFICATION_EMAILS: process.env.NOTIFICATION_EMAILS ? process.env.NOTIFICATION_EMAILS === "true" : true,
+  // One log line per request (JSON in production). Query strings are never logged.
+  LOG_REQUESTS: process.env.LOG_REQUESTS ? process.env.LOG_REQUESTS === "true" : NODE_ENV !== "test",
+  // Refuse to start in production while required settings (email, invoice seller details, ...) are missing.
+  REQUIRE_COMPLETE_CONFIG: process.env.REQUIRE_COMPLETE_CONFIG === "true",
 
   // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
   // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients

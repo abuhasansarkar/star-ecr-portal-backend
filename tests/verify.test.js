@@ -159,10 +159,22 @@ async function runTests() {
       body: JSON.stringify({
         email: uniqueCryptoEmail,
         merchantName: "Automated Crypto Test Ltd",
+        country: "se",
+        registrationNumber: "556677-8899",
         notes: "Test seed",
       }),
     }).then((r) => r.json());
     assert(addWl.success && addWl.data.email === uniqueCryptoEmail, "Admin Adds New Email to Crypto Whitelist");
+    assert(
+      addWl.data.country === "SE" && addWl.data.registrationNumber === "556677-8899" && Boolean(addWl.data.approvedByUserId) && Boolean(addWl.data.approvedAt),
+      "Whitelist entry stores the business record and who approved it"
+    );
+    const noKyb = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({ email: `nokyb_${ts}@starpay.com`, merchantName: "No Record Ltd" }),
+    });
+    assert(noKyb.status === 400, "Whitelist approval without country and registration number is rejected (400)");
 
     // Admin toggles whitelist entry inactive then active, and updates profile via PATCH /me
     const patchWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist/${addWl.data.id}`, {
@@ -206,6 +218,8 @@ async function runTests() {
       body: JSON.stringify({
         email: `temp_delete_${ts}@starpay.com`,
         merchantName: "Temp Delete Ltd",
+        country: "DE",
+        registrationNumber: "HRB 12345",
       }),
     }).then((r) => r.json());
     const delWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist/${tempWl.data.id}`, {

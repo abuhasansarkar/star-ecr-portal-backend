@@ -9,12 +9,17 @@ import { auth } from "./config/auth.js";
 import apiRouter from "./routes/index.js";
 import { deviceAuth } from "./middlewares/device.middleware.js";
 import { errorHandler } from "./middlewares/error.middleware.js";
+import { requestLog } from "./middlewares/requestLog.middleware.js";
 import { ApiError } from "./utils/ApiError.js";
 
 const app = express();
 
 // Respect reverse proxy headers (Docker / Nginx / Load Balancers) for accurate IP rate limiting
 app.set("trust proxy", env.TRUST_PROXY);
+app.disable("x-powered-by");
+
+// 0. Request id + access log (first, so even rejected requests are traced)
+app.use(requestLog);
 
 // 1. Security & CORS configuration
 app.use(
@@ -33,7 +38,8 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "Cookie", "Idempotency-Key"],
+    allowedHeaders: ["Content-Type", "Authorization", "Cookie", "Idempotency-Key", "X-Request-Id"],
+    exposedHeaders: ["X-Request-Id", "Content-Disposition"],
   })
 );
 

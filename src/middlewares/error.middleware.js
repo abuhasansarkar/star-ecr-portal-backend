@@ -1,4 +1,5 @@
 import { env } from "../config/env.js";
+import { errorFields, log } from "../utils/logger.js";
 
 function getPgError(err) {
   const code = err?.code || err?.cause?.code;
@@ -77,14 +78,16 @@ export function errorHandler(err, req, res, next) {
   const errors = Array.isArray(err?.errors) ? err.errors : [];
 
   if (statusCode >= 500) {
-    console.error("Internal Server Error:", err);
+    log("error", "Unhandled error", { requestId: req.id, method: req.method, path: req.originalUrl?.split("?")[0], ...errorFields(err) });
   }
 
+  if (res.headersSent) return next(err);
   res.status(statusCode).json({
     success: false,
     statusCode,
     message,
     errors,
+    ...(req.id && { requestId: req.id }),
     ...(env.NODE_ENV === "development" && { stack: err?.stack }),
   });
 }

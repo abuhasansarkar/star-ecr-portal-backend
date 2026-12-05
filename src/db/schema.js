@@ -168,6 +168,11 @@ export const cryptoWhitelist = pgTable(
     merchantName: varchar("merchant_name", { length: 255 }),
     isActive: boolean("is_active").default(true),
     notes: text("notes"),
+    // Know-your-business record for merchants approved without a Danish CVR.
+    country: varchar("country", { length: 2 }), // ISO 3166-1 alpha-2
+    registrationNumber: varchar("registration_number", { length: 64 }),
+    approvedByUserId: text("approved_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    approvedAt: timestamp("approved_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).default(sql`CURRENT_TIMESTAMP`),
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).default(sql`CURRENT_TIMESTAMP`),
   },
@@ -1100,11 +1105,14 @@ export const notifications = pgTable(
     data: jsonb("data").default({}).notNull(),
     dedupeKey: varchar("dedupe_key", { length: 160 }),
     readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),
+    // Set when the background job has emailed the owner about it (or decided not to).
+    emailedAt: timestamp("emailed_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
   },
   (table) => [
+    index("notifications_email_pending_idx").on(table.createdAt).where(sql`${table.emailedAt} IS NULL`),
     index("notifications_merchant_created_idx").on(table.merchantId, table.createdAt),
     uniqueIndex("notifications_merchant_dedupe_idx")
       .on(table.merchantId, table.dedupeKey)

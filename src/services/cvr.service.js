@@ -196,7 +196,7 @@ export async function lookupCvr(cvr) {
       statusCode: "CRYPTO_WHITELIST",
       isActive: true,
       statusDescription: "Pre-approved crypto-only merchant bypass.",
-      message: "Crypto-only bypass active. Signup allowed for pre-approved emails.",
+      message: "No Danish CVR (00000000): signup is allowed only for businesses StarPay has approved.",
     };
   }
 

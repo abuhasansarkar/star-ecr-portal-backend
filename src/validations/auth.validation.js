@@ -119,8 +119,11 @@ export const resetPasswordWithOtpSchema = z.object({
 export const addWhitelistSchema = z.object({
   body: z.object({
     email: z.string().trim().email("Invalid email address"),
-    merchantName: z.string().trim().min(2, "Merchant name is required"),
-    notes: z.string().trim().optional(),
+    merchantName: z.string().trim().min(2, "Merchant name is required").max(255),
+    // Know-your-business record for a business without a Danish CVR.
+    country: z.string().trim().regex(/^[A-Za-z]{2}$/, "Country must be a 2-letter ISO code, e.g. SE or DE"),
+    registrationNumber: z.string().trim().min(2, "Enter the business's national registration number").max(64),
+    notes: z.string().trim().max(500, "Notes can be at most 500 characters").optional(),
   }),
 });
 
@@ -139,9 +142,11 @@ export const updateWhitelistSchema = z.object({
       isActive: z.boolean().optional(),
       merchantName: z.string().trim().min(2, "Merchant name must be at least 2 characters").optional(),
       notes: z.string().trim().max(500).optional(),
+      country: z.string().trim().regex(/^[A-Za-z]{2}$/, "Country must be a 2-letter ISO code").optional(),
+      registrationNumber: z.string().trim().min(2).max(64).optional(),
     })
     .refine(
-      (b) => b.isActive !== undefined || b.merchantName !== undefined || b.notes !== undefined,
+      (b) => Object.values(b).some((v) => v !== undefined),
       { message: "Provide at least one field to update" }
     ),
 });

@@ -77,7 +77,7 @@ export async function signupMerchant(req, res, next) {
       if (!allowed) {
         throw new ApiError(
           403,
-          "This email is not authorized for crypto-only registration (CVR 00000000). Please sign up with a valid Danish CVR number or contact StarPay support."
+          "This email is not approved for signup without a Danish CVR (00000000). Sign up with a valid Danish CVR number or contact StarPay support."
         );
       }
     } else {
@@ -288,9 +288,9 @@ export async function checkCryptoWhitelist(req, res, next) {
  */
 export async function addCryptoWhitelist(req, res, next) {
   try {
-    const { email, merchantName, notes } = req.body;
-    const entry = await addToWhitelist({ email, merchantName, notes });
-    return res.status(201).json(new ApiResponse(201, entry, "Email successfully added to crypto whitelist"));
+    const { email, merchantName, notes, country, registrationNumber } = req.body;
+    const entry = await addToWhitelist({ email, merchantName, notes, country, registrationNumber, approvedByUserId: req.user.id });
+    return res.status(201).json(new ApiResponse(201, entry, "Business approved for signup without a Danish CVR"));
   } catch (error) {
     next(error);
   }
@@ -302,7 +302,7 @@ export async function addCryptoWhitelist(req, res, next) {
 export async function listCryptoWhitelist(req, res, next) {
   try {
     const list = await getWhitelistedEmails();
-    return res.status(200).json(new ApiResponse(200, list, "Whitelisted crypto merchants fetched"));
+    return res.status(200).json(new ApiResponse(200, list, "Approved international merchants fetched"));
   } catch (error) {
     next(error);
   }
@@ -318,7 +318,7 @@ export async function updateCryptoWhitelist(req, res, next) {
     if (!updated) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
-    return res.status(200).json(new ApiResponse(200, updated, "Crypto whitelist entry updated"));
+    return res.status(200).json(new ApiResponse(200, updated, "Approved merchant entry updated"));
   } catch (error) {
     next(error);
   }
@@ -334,7 +334,7 @@ export async function deleteCryptoWhitelist(req, res, next) {
     if (!deleted) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
-    return res.status(200).json(new ApiResponse(200, { deleted: true, id: deleted.id }, "Crypto whitelist entry removed"));
+    return res.status(200).json(new ApiResponse(200, { deleted: true, id: deleted.id }, "Approved merchant entry removed"));
   } catch (error) {
     next(error);
   }
@@ -376,7 +376,7 @@ export async function completeGoogleOnboarding(req, res, next) {
       if (!allowed) {
         throw new ApiError(
           403,
-          "This email is not authorized for crypto-only registration (CVR 00000000). Please use a valid Danish CVR number or contact StarPay support."
+          "This email is not approved for signup without a Danish CVR (00000000). Use a valid Danish CVR number or contact StarPay support."
         );
       }
     } else {

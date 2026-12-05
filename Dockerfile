@@ -20,6 +20,8 @@ COPY drizzle.config.js ./
 COPY drizzle ./drizzle
 COPY server.js ./
 COPY src ./src
+COPY scripts ./scripts
+COPY compliance ./compliance
 
 # Writable, persistent storage for generated SAF-T exports (mounted as a volume in docker-compose).
 # The app runs as the non-root `node` user, so it must own this directory.
@@ -30,5 +32,9 @@ RUN mkdir -p /app/storage/saft-exports && chown -R node:node /app/storage
 USER node
 
 EXPOSE 5000
+
+# Container health = API up and database reachable (GET /api/v1/health checks PostgreSQL).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||5000)+'/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "server.js"]

@@ -1,218 +1,117 @@
 # StarPay Backend API
 
-StarPay Backend API built with **Express 5**, **Better Auth**, **PostgreSQL**, and the official Danish Business Authority (**Erhvervsstyrelsen Virk**) CVR API.
+Express 5 API behind the StarPay merchant portal and POS tills. It handles sign-in, the catalog, shop set-up, sales and refunds, fiscal compliance (hash-chained journal, Z-reports, SAF-T), reports, inventory, loyalty, notifications and subscription billing.
+
+Stack: Node 22, Express 5, Better Auth, PostgreSQL 16, Drizzle ORM and migrations, Zod.
+
+- Feature list and use cases: [`../docs/PRODUCTION_READINESS.md`](../docs/PRODUCTION_READINESS.md)
+- Deploying and running it: [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)
 
 ---
 
-## 🚀 Features
-
-- **Authentication via Better Auth**:
-  - Google OAuth sign-in (`/api/auth/sign-in/social`)
-  - Email & Password sign-in (`/api/auth/sign-in/email`)
-  - Email OTP Verification (`/api/auth/email-otp/verify-email` & `/api/v1/auth/otp/verify`)
-  - Forgot Password with OTP (`/api/auth/email-otp/reset-password` & `/api/v1/auth/password/reset-with-otp`)
-  - Session verification (`/api/auth/get-session` & `/api/v1/auth/me`)
-- **Official Danish CVR Lookup (`/api/v1/cvr/lookup`)**:
-  - Powered by official Erhvervsstyrelsen Virk API: `http://distribution.virk.dk/cvr-permanent/virksomhed/_search`
-  - Authenticated via official system-to-system credentials.
-  - Auto-fetches Company Name, Address Street, Number, Postal Code, and City.
-- **Crypto-Only Merchant Flow (CVR `00000000`)**:
-  - When CVR is `00000000`, the company registry lookup is bypassed.
-  - Only pre-approved emails on the `crypto_whitelist` table in PostgreSQL are permitted to register.
-  - Generates and dispatches a 6-digit OTP to the registrant's email.
-- **Email Delivery (Google Gmail SMTP)**:
-  - Native Gmail SMTP support with Google App Passwords.
-  - Dev console logging of OTP codes when running without email credentials.
-- **Database Engine**:
-  - Dedicated **PostgreSQL** database connection via `pg.Pool`.
-- **Security & Reliability**:
-  - Layered controller-service architecture.
-  - Strict CORS with credentials for Next.js frontend (`http://localhost:3000`).
-  - Request stream protection: Better Auth catch-all mounted before `express.json()`.
-  - Rate limiting on sensitive endpoints.
-  - Zod validation and centralized error handling.
-
----
-
-## 🛠️ Getting Started
-
-### 1. Requirements
-- Node.js 18+ (tested on Node 20+)
-- PostgreSQL 14+ (running locally on port 5432)
-
-### 2. Environment Variables
-Configure your `.env` file based on `.env.example`:
-
-```env
-PORT=5000
-NODE_ENV=development
-CLIENT_URL=http://localhost:3000
-
-# PostgreSQL Database Connection
-DATABASE_URL=postgresql://postgres:postgres@localhost:5432/starpay
-
-BETTER_AUTH_SECRET=your_32_character_secret_key
-BETTER_AUTH_URL=http://localhost:5000
-
-# Official Danish Virk CVR API
-CVR_API_BASE_URL=http://distribution.virk.dk
-CVR_API_USER=your_virk_username
-CVR_API_PASSWORD=your_virk_password
-CVR_API_TOKEN=
-
-# Google Gmail SMTP
-GMAIL_USER=your_gmail@gmail.com
-GMAIL_APP_PASSWORD=your_16_char_google_app_password
-EMAIL_FROM=noreply@starpay.com
-```
-
-### 3. Database Management & Drizzle Schema Migrations
-The database schema is fully managed via **Drizzle ORM** with PostgreSQL.
+## Quick start (development)
 
 ```bash
-# Push schema directly to database
-npm run db:push
-
-# Generate migration SQL files
-npm run db:generate
-
-# Launch Drizzle Studio web GUI
-npm run db:studio
-
-# Check schema sync status
-npm run db:introspect
+cp .env.example .env          # set DATABASE_URL; NODE_ENV=development
+npm ci
+npm run db:migrate            # apply every migration in ./drizzle
+npm run db:seed               # optional: demo merchant and catalog
+npm run dev                   # http://localhost:5000, restarts on change
 ```
 
-> **Migrations are required.** The API refuses to start until `npm run db:migrate` has applied
-> every migration (including `0006_audit_hardening`, which adds append-only triggers on fiscal
-> tables). Schema changes are no longer made at app startup.
+- Without SMTP settings in development, emails are not sent. Sign-in codes are printed in the console instead.
+- `ENABLE_MOCK_CVR=true` uses built-in test companies instead of the Virk register. This works only outside production.
 
-### 4. Start Development Server
-```bash
-npm run dev
+## Scripts
+
+| Command | What it does |
+|---|---|
+| `npm start` | Production server (`node server.js`) |
+| `npm run dev` | Development server with restart on change |
+| `npm test` | All 13 integration suites against a real PostgreSQL (set `DATABASE_URL` to a **test** database) |
+| `npm run test:<suite>` | One suite: `catalog`, `ecr`, `contract`, `phase2`, `devices`, `refunds`, `2fa`, `analytics`, `team`, `payments`, `saas`, `production` |
+| `npm run db:generate` | Create a migration from changes in `src/db/schema.js` |
+| `npm run db:migrate` | Apply pending migrations |
+| `npm run jobs:run` | Run one pass of the background jobs and print a summary |
+| `npm run db:backup` | `pg_dump` backup with verification and retention (`scripts/backup-db.sh`) |
+| `npm run saft:validate` | Check generated SAF-T files against the XSD in `compliance/saft/` |
+
+## Layout
+
+```
+server.js                start-up: config check, schema check, HTTP server, jobs, graceful shutdown
+src/app.js               middleware order: request id/log → helmet → CORS → rate limits → Better Auth → JSON → /api/v1
+src/config/              env (fail-safe defaults), db, auth (Better Auth), mailer, productionCheck
+src/routes/              one router per resource (130 endpoints under /api/v1)
+src/controllers/         HTTP in/out only
+src/services/            business rules (transactions, reports, billing, inventory, ...)
+src/services/payments/   card terminal providers (simulator today)
+src/services/billing/    subscription billing providers (manual bank transfer, simulator)
+src/jobs/scheduler.js    background jobs (renewals, overdue, offline registers, alert emails)
+src/middlewares/         auth, device tokens, validation, request log, errors
+drizzle/                 SQL migrations (0000–0014)
+tests/                   integration suites (each starts the app on its own port)
+scripts/                 backup, job runner, SAF-T validation
+compliance/saft/         put the official SAF-T Cash Register XSD here
 ```
 
-### 5. 🐳 Running with Docker (Recommended)
-You can start both PostgreSQL and the StarPay API in isolated containers with a single command:
+## How requests are authorised
 
-```bash
-# Build and start all services (PostgreSQL + StarPay API)
-npm run docker:up
+1. **Portal users** sign in through Better Auth (`/api/auth/*`, session cookie). The owner has full access.
+   - Team members are deny-by-default (`src/services/team.service.js`).
+   - **Managers** can do everything except owner-only actions (team, billing changes, account identity).
+   - **Accountants** can only read, except creating a SAF-T export.
+2. **POS devices** send `Authorization: Bearer <device token>` from pairing (`/api/v1/devices/pair`).
+   - A device can reach only an allow-list of till endpoints (`src/middlewares/device.middleware.js`).
+3. **StarPay admins** (`user.role = 'admin'`) also reach `/auth/admin/*`, `/auth/crypto-whitelist*` and `/billing/admin/*`.
+4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`). POS role permissions (`sale`, `refund`, `discount`, `shiftClose`) are deny-by-default.
 
-# Run Better Auth database migrations inside container
-npm run docker:migrate
+## Integrity rules
 
-# Follow API logs
-npm run docker:logs
+- **Money** is stored as whole øre (integers), and VAT rates as basis points. Danish cash rounding goes to the nearest 50 øre, and the difference is stored in `rounding`.
+- **Fiscal records are append-only.** Database triggers block UPDATE and DELETE on sales, lines, payments, the journal, stock movements and the loyalty ledger. A receipt may only change status: `completed → partially_refunded → refunded`.
+- **Hash-chained journal.** Every event stores `chain_seq`, `prev_hash` and a SHA-256 `hash`. Check it with `GET /api/v1/compliance/journal/verify`. Z-reports have their own chain (`GET /api/v1/reports/z/verify`).
+- **Idempotent sales.** A retry with the same `clientTransactionId` or `Idempotency-Key` returns the original sale.
+- **Catalog VAT is authoritative.** Lines that reference a product cannot override its VAT.
+- **Training receipts** have their own numbering and are left out of SAF-T and totals.
+- **Billing never blocks sales.** An expired trial or an overdue invoice only blocks adding registers, branches, staff or team members.
+- **GDPR.** No customer personal data is written to the journal. Erasing a customer removes the personal data and keeps the receipts.
+- **Merchant identity fields** (CVR, company, address) cannot be changed through `/api/auth/*`. Raw Better Auth sign-up is disabled; new merchants go through `POST /api/v1/auth/signup-merchant`.
+- **No Danish CVR (00000000)** is allowed only for businesses a StarPay admin has approved. The approval stores the country, registration number, approving admin and time.
 
-# Stop all containers
-npm run docker:down
-```
+## Operations built in
 
-### 6. Run Verification Tests
-```bash
-npm test
-```
+- **Request ids.** Every response has `X-Request-Id`; error bodies include `requestId`. A safe id from the load balancer is kept.
+- **Access log.** One line per request; JSON in production. Query strings are never logged, and health probes are skipped.
+- **Health.** `GET /api/v1/health` checks PostgreSQL (503 when it is down). Docker `HEALTHCHECK` uses it.
+- **Background jobs** run every `JOBS_INTERVAL_SECONDS` (default 300). A PostgreSQL advisory lock means only one instance works when several run. Each pass:
+  - brings subscriptions up to date (trial end, monthly renewal and invoice, overdue, cancel at period end);
+  - checks for offline registers and trials about to end;
+  - emails the owner about critical alerts, offline registers, trial reminders and new invoices.
+- **Start-up checks.**
+  - The server refuses to start if the database schema is behind the code.
+  - In production it lists every missing setting.
+  - With `REQUIRE_COMPLETE_CONFIG=true` it refuses to start while required settings are missing.
+- **Graceful shutdown.** On SIGTERM the server stops accepting requests, finishes a running job pass, then closes the database pool.
 
----
+## Environment
 
-## 📡 Key API Endpoints
+All settings are documented in [`.env.example`](.env.example). Required in production:
 
-### 1. CVR Lookup
-- **`GET /api/v1/cvr/lookup?cvr={8-digit-cvr}`**
-  - Standard CVR: Queries `http://distribution.virk.dk/cvr-permanent/virksomhed/_search` and returns:
-    ```json
-    {
-      "isCryptoOnly": false,
-      "cvr": "37990485",
-      "companyName": "Worksome ApS",
-      "addressStreet": "Dampfærgevej",
-      "addressNumber": "9",
-      "postCode": "2100",
-      "city": "København Ø",
-      "registeredEmail": "accounting@worksome.com"
-    }
-    ```
-  - Crypto CVR (`00000000`): Returns `{ isCryptoOnly: true, cvr: "00000000", message: "Crypto-only bypass active" }`
+| Setting | Why |
+|---|---|
+| `DATABASE_URL` (or `DB_*`), `BETTER_AUTH_SECRET` (32+ chars) | The server refuses to start without them |
+| `BETTER_AUTH_URL`, `CLIENT_URL` (https) | Session cookies are `SameSite=None; Secure` |
+| `GMAIL_*` or `SMTP_*`, `EMAIL_FROM` | Sign-up codes, password reset, receipts, alerts |
+| `CVR_API_USER`/`CVR_API_PASSWORD` or `CVR_API_TOKEN` | Company check against Virk |
+| `BILLING_SELLER_NAME`, `BILLING_SELLER_CVR`, `BILLING_SELLER_ADDRESS`, `BILLING_BANK_ACCOUNT` | Legal Danish invoices |
+| `BILLING_PRICE_STARTER`, `BILLING_PRICE_BUSINESS`, `BILLING_PRICE_PRO` | Monthly plan prices in DKK excl. VAT (defaults 149 / 349 / 799 are placeholders) |
+| `TRUST_PROXY` | Number of proxies in front of the API (per-IP rate limits) |
 
-### 2. Merchant Registration
-- **`POST /api/v1/auth/signup-merchant`**
-  - Body:
-    ```json
-    {
-      "email": "merchant@domain.com",
-      "password": "StrongPassword123!",
-      "name": "Contact Name",
-      "cvr": "37990485",
-      "companyName": "Worksome ApS",
-      "addressStreet": "Dampfærgevej",
-      "addressNumber": "9",
-      "postCode": "2100",
-      "city": "København Ø"
-    }
-    ```
-  - For Crypto-Only (`cvr: "00000000"`):
-    ```json
-    {
-      "email": "crypto@starpay.com",
-      "password": "StrongPassword123!",
-      "name": "Crypto Merchant Lead",
-      "cvr": "00000000"
-    }
-    ```
-    *(Email must exist in the PostgreSQL `crypto_whitelist` table, otherwise returns 403 Forbidden).*
+`NODE_ENV` defaults to **production** when unset. Development behaviour has to be switched on explicitly.
 
-### 3. OTP Verification & Password Reset
-- **`POST /api/v1/auth/otp/send`**
-  - Body: `{ "email": "user@example.com", "type": "email-verification" | "forget-password" | "sign-in" }`
-- **`POST /api/v1/auth/otp/verify`**
-  - Body: `{ "email": "user@example.com", "otp": "123456" }`
-- **`POST /api/v1/auth/password/reset-with-otp`**
-  - Body: `{ "email": "user@example.com", "otp": "123456", "password": "NewSecurePassword!" }`
+## Not included yet
 
-### 4. Crypto Whitelist Management
-- **`GET /api/v1/auth/crypto-whitelist/check?email={email}`**
-- **`GET /api/v1/auth/crypto-whitelist`**
-- **`POST /api/v1/auth/crypto-whitelist`**
-  - Body: `{ "email": "merchant@crypto.com", "merchantName": "Crypto Merchant Ltd", "notes": "Approved" }`
-
-### 5. Better Auth Native Routes
-All standard Better Auth endpoints are mounted at `/api/auth/*`:
-- `POST /api/auth/sign-in/email`
-- `POST /api/auth/sign-in/social`
-- `POST /api/auth/sign-out`
-- `GET /api/auth/get-session`
-
----
-
-## 🔒 Integrity & Security Rules
-
-- **Merchant identity fields are server-controlled.** `cvr`, company/address fields and `isCryptoOnly`
-  are `input: false` in Better Auth, so they can't be set or changed via `/api/auth/*`. Better Auth's raw
-  `POST /api/auth/sign-up/email` is disabled; use `POST /api/v1/auth/signup-merchant`.
-- **Idempotent sales.** Send a client-generated `clientTransactionId` (body) or `Idempotency-Key`
-  (header) with `POST /api/v1/transactions`. A retry with the same key returns the original sale with
-  HTTP 200 instead of creating a duplicate.
-- **Catalog VAT is authoritative.** Sale lines that reference a `productId` cannot override `vatRate` /
-  `isTaxInclusive`. Changing a tax record's rate updates every linked product (and syncs it to POS).
-- **Danish cash rounding.** All-cash sales are rounded to the nearest 50 øre; the difference is stored in
-  `rounding` and `amountDue = grossAmount + rounding`.
-- **Training receipts** have their own receipt sequence, separate from real receipts.
-- **POS staff permissions are deny-by-default.** A role must explicitly grant `sale`, `refund`,
-  `discount` or `shiftClose` (`true`). Staff without a role are refused. Failed-PIN lockout is stored in
-  the database (5 attempts → 15 minutes).
-- **Fiscal records are append-only.** Database triggers block UPDATE/DELETE on sales, lines, payments
-  and the electronic journal (only `completed → refunded` is allowed). Merchants, branches and registers
-  with fiscal history cannot be deleted; deactivate them instead.
-- **Hash-chained electronic journal.** Every event stores `chain_seq`, `prev_hash` and a SHA-256 `hash`.
-  Check integrity with `GET /api/v1/compliance/journal/verify`.
-- **Configuration audit log** covers products, categories, taxes, revenue accounts, branches, POS
-  roles, staff accounts, payment methods and registers (password hashes are never logged).
-
-### New environment variables
-| Variable | Default | Purpose |
-|---|---|---|
-| `NODE_ENV` | `production` when unset | Fail-safe: development behaviour must be opted into |
-| `TRUST_PROXY` | `0` | Reverse-proxy hops to trust for client IPs (set `1` behind one LB/Nginx) |
-| `SAFT_STORAGE_DIR` | `./storage/saft-exports` | Persistent, writable directory for SAF-T XML files |
-
+- **Real card payments:** `PAYMENT_PROVIDER` has only the simulator. In production it allows training card sales only.
+- **The official SAF-T Cash Register XSD:** add it to `compliance/saft/`.
+- **A till (POS) app:** it would use the device API.

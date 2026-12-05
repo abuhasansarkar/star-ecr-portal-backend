@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  handleAdminInvoiceHtml,
   handleAdminInvoices,
   handleBillingOverview,
   handleCancelSubscription,
@@ -19,6 +20,7 @@ router.use(requireAuth, rejectDevices);
 // StarPay administrators: reconcile bank transfers.
 router.get("/admin/invoices", requireAdmin, validate(adminInvoicesSchema), handleAdminInvoices);
 router.post("/admin/invoices/:id/mark-paid", requireAdmin, validate(invoiceIdSchema), handleMarkInvoicePaid);
+router.get("/admin/invoices/:id", requireAdmin, validate(invoiceIdSchema), handleAdminInvoiceHtml);
 
 // Merchant. Plan changes are owner-only (team members are blocked by their role rules).
 router.use(requireCompletedMerchant);
