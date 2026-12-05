@@ -1,6 +1,6 @@
 import { env, isAllowedOrigin } from "./env.js";
 import { betterAuth } from "better-auth";
-import { emailOTP } from "better-auth/plugins";
+import { emailOTP, twoFactor } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "./db.js";
 import * as schema from "../db/schema.js";
@@ -41,6 +41,7 @@ export const auth = betterAuth({
       session: schema.session,
       account: schema.account,
       verification: schema.verification,
+      twoFactor: schema.twoFactor,
     },
     usePlural: false,
   }),
@@ -84,6 +85,14 @@ export const auth = betterAuth({
       otpLength: 6,
       expiresIn: 900, // 15 minutes
       disableSignUp: true,
+    }),
+    // TOTP authenticator apps with one-time backup codes. Sign-in then needs a second step
+    // (POST /api/auth/two-factor/verify-totp or /verify-backup-code) before a session is issued.
+    twoFactor({
+      issuer: "StarPay",
+      // Google sign-in accounts have no password; their live session is the proof instead.
+      allowPasswordless: true,
+      backupCodeOptions: { amount: 10, length: 10 },
     }),
   ],
   user: {

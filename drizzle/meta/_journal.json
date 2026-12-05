@@ -57,6 +57,34 @@
       "when": 1796463127851,
       "tag": "0007_phase2_reports_receipts_cvr",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796465144455,
+      "tag": "0008_phase3_device_pairing",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796465422485,
+      "tag": "0009_phase3_partial_refunds",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796465671378,
+      "tag": "0010_phase3_two_factor",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796466378636,
+      "tag": "0011_phase3_team_accounts",
+      "breakpoints": true
     }
   ]
 }

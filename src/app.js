@@ -7,6 +7,7 @@ import { toNodeHandler } from "better-auth/node";
 import { env, isAllowedOrigin } from "./config/env.js";
 import { auth } from "./config/auth.js";
 import apiRouter from "./routes/index.js";
+import { deviceAuth } from "./middlewares/device.middleware.js";
 import { errorHandler } from "./middlewares/error.middleware.js";
 import { ApiError } from "./utils/ApiError.js";
 
@@ -110,6 +111,10 @@ app.use("/api/auth/email-otp", otpLimiter);
 app.use("/api/v1/auth/otp", otpLimiter);
 app.use("/api/v1/auth/password/reset-with-otp", otpLimiter);
 app.use("/api/v1/auth/cvr-verification", otpLimiter);
+app.use("/api/v1/devices/pair", otpLimiter);
+app.use("/api/v1/team/invitations/accept", otpLimiter);
+app.use("/api/v1/team/invitations/lookup", cvrLimiter);
+app.use("/api/v1/team/invitations", emailSendLimiter);
 app.use(/^\/api\/v1\/transactions\/[^/]+\/receipt\/email$/, emailSendLimiter);
 app.use("/api/v1/cvr", cvrLimiter);
 app.use("/api/v1/auth/check-cvr", cvrLimiter);
@@ -136,7 +141,8 @@ app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 app.use(cookieParser());
 
-// 5. API v1 Routes
+// 5. API v1 Routes (paired POS devices authenticate with a bearer token first)
+app.use("/api/v1", deviceAuth);
 app.use("/api/v1", apiRouter);
 
 // 6. Root Route

@@ -1,0 +1,36 @@
+import { Router } from "express";
+import {
+  handleAcceptInvitation,
+  handleCreateInvitation,
+  handleListTeam,
+  handleLookupInvitation,
+  handleRemoveMember,
+  handleRevokeInvitation,
+  handleUpdateMember,
+} from "../controllers/team.controller.js";
+import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
+import { rejectDevices } from "../middlewares/device.middleware.js";
+import { validate } from "../middlewares/validate.middleware.js";
+import {
+  acceptInvitationSchema,
+  createInvitationSchema,
+  invitationTokenQuerySchema,
+  teamIdParamSchema,
+  updateMemberSchema,
+} from "../validations/team.validation.js";
+
+const router = Router();
+
+// Public: the invited person opens the link (rate-limited in app.js).
+router.get("/invitations/lookup", validate(invitationTokenQuerySchema), handleLookupInvitation);
+router.post("/invitations/accept", validate(acceptInvitationSchema), handleAcceptInvitation);
+
+// Owner only: team members are blocked from /team by their role rules in requireAuth.
+router.use(requireAuth, rejectDevices, requireCompletedMerchant);
+router.get("/", handleListTeam);
+router.post("/invitations", validate(createInvitationSchema), handleCreateInvitation);
+router.post("/invitations/:id/revoke", validate(teamIdParamSchema), handleRevokeInvitation);
+router.patch("/members/:id", validate(updateMemberSchema), handleUpdateMember);
+router.post("/members/:id/remove", validate(teamIdParamSchema), handleRemoveMember);
+
+export default router;

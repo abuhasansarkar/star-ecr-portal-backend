@@ -1,0 +1,95 @@
+import { ApiError } from "../utils/ApiError.js";
+import { authenticateDeviceToken, DEVICE_TOKEN_PREFIX } from "../services/device.service.js";
+
+const UUID = "[0-9a-fA-F-]{36}";
+
+/**
+ * Endpoints a paired POS device may call (paths relative to /api/v1). Everything else, such as
+ * catalog edits, staff management, SAF-T export, settings or other registers' data, stays
+ * reserved for the signed-in merchant in the portal.
+ */
+const DEVICE_ALLOWLIST = [
+  ["GET", /^\/devices\/me$/],
+  ["GET", /^\/products$/],
+  ["GET", /^\/products\/sync$/],
+  ["GET", new RegExp(`^/products/${UUID}$`)],
+  ["GET", /^\/categories$/],
+  ["GET", /^\/taxes$/],
+  ["GET", /^\/payment-methods$/],
+  ["POST", /^\/registers\/heartbeat$/],
+  ["GET", /^\/staff$/],
+  ["GET", /^\/staff\/roles$/],
+  ["POST", /^\/staff\/sessions\/login$/],
+  ["POST", /^\/staff\/sessions\/logout$/],
+  ["GET", /^\/shifts$/],
+  ["POST", /^\/shifts\/open$/],
+  ["POST", new RegExp(`^/shifts/${UUID}/close$`)],
+  ["POST", /^\/transactions$/],
+  ["GET", new RegExp(`^/transactions/${UUID}$`)],
+  ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
+  ["GET", new RegExp(`^/transactions/${UUID}/receipt$`)],
+  ["POST", new RegExp(`^/transactions/${UUID}/receipt/email$`)],
+  ["GET", /^\/reports\/x$/],
+  ["POST", /^\/reports\/z$/],
+];
+
+function isAllowedForDevice(method, path) {
+  const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  return DEVICE_ALLOWLIST.some(([m, re]) => m === method && re.test(normalized));
+}
+
+function overrideQuery(req, values) {
+  // Express 5 exposes req.query as a getter; shadow it on the request object.
+  Object.defineProperty(req, "query", {
+    value: { ...req.query, ...values },
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+}
+
+/** Pins every device request to the device's own register, whatever the client sent. */
+function bindToRegister(req) {
+  const { registerId, terminalId } = req.device;
+  const path = req.path;
+  if (req.method === "POST" && req.body && typeof req.body === "object") {
+    if (/^\/registers\/heartbeat$/.test(path)) req.body.terminalId = terminalId;
+    if (/^\/(transactions(\/[^/]+\/refund)?|staff\/sessions\/login|shifts\/open|reports\/z)$/.test(path)) {
+      req.body.deviceId = registerId;
+    }
+  }
+  if (req.method === "GET" && /^\/reports\/x$/.test(path)) overrideQuery(req, { deviceId: registerId });
+}
+
+/**
+ * Authenticates `Authorization: Bearer spd_...` device tokens. Requests without one fall through to
+ * the normal cookie session checks unchanged.
+ */
+export async function deviceAuth(req, res, next) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string" || !header.startsWith("Bearer ")) return next();
+  const token = header.slice(7).trim();
+  if (!token.startsWith(DEVICE_TOKEN_PREFIX)) return next();
+
+  try {
+    const ctx = await authenticateDeviceToken(token, req.ip);
+    if (!ctx) return next(new ApiError(401, "Invalid or revoked device token. Pair the device again from the portal."));
+    if (!isAllowedForDevice(req.method, req.path)) {
+      return next(new ApiError(403, "This endpoint is not available to POS devices. Use the merchant portal."));
+    }
+    // A device acts for its merchant, but never with the merchant's admin rights.
+    req.user = { ...ctx.merchant, role: "pos_device" };
+    req.device = ctx.device;
+    req.session = null;
+    bindToRegister(req);
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/** For routes that must only ever be used from the portal (rejects device tokens explicitly). */
+export function rejectDevices(req, res, next) {
+  if (req.device) return next(new ApiError(403, "This endpoint is not available to POS devices."));
+  return next();
+}

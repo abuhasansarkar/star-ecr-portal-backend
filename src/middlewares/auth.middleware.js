@@ -1,26 +1,48 @@
 import { auth } from "../config/auth.js";
 import { ApiError } from "../utils/ApiError.js";
 import { isCvrVerified } from "../services/cvrVerification.service.js";
+import { isAllowedForTeamRole, resolveTeamMembership } from "../services/team.service.js";
+import { runWithRequestContext } from "../utils/requestContext.js";
 
 /**
  * Express middleware to authenticate requests using Better Auth session cookies/headers.
  */
 export async function requireAuth(req, res, next) {
+  // Already authenticated by a paired POS device token (see device.middleware.js).
+  if (req.device && req.user) return next();
+
+  let session;
+  let membership = null;
   try {
-    const session = await auth.api.getSession({
-      headers: req.headers,
-    });
-
-    if (!session || !session.user) {
-      return next(new ApiError(401, "Unauthorized. Please sign in to access this resource."));
-    }
-
-    req.user = session.user;
-    req.session = session.session;
-    next();
+    session = await auth.api.getSession({ headers: req.headers });
+    if (session?.user?.role === "team") membership = await resolveTeamMembership(session.user.id);
   } catch (error) {
-    next(new ApiError(401, error.message || "Invalid or expired session"));
+    return next(new ApiError(401, error.message || "Invalid or expired session"));
   }
+
+  if (!session || !session.user) {
+    return next(new ApiError(401, "Unauthorized. Please sign in to access this resource."));
+  }
+
+  if (session.user.role === "team") {
+    // A team member acts inside the merchant's account, limited by their role.
+    if (!membership) {
+      return next(new ApiError(403, "Your access to this company has been removed. Ask the account owner."));
+    }
+    const path = req.originalUrl.split("?")[0].replace(/^\/api\/v1/, "") || "/";
+    if (!isAllowedForTeamRole(membership.role, req.method, path)) {
+      return next(new ApiError(403, `Your role (${membership.role}) does not allow this. Ask the account owner.`));
+    }
+    req.actor = session.user;
+    req.teamRole = membership.role;
+    req.user = { ...membership.owner, role: `team_${membership.role}` };
+    req.session = session.session;
+    return runWithRequestContext({ actorUserId: session.user.id }, () => next());
+  }
+
+  req.user = session.user;
+  req.session = session.session;
+  return next();
 }
 
 /**

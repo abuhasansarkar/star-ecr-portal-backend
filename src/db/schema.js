@@ -49,6 +49,8 @@ export const user = pgTable(
     // admin review, crypto whitelist, or "legacy" for accounts created before the check existed).
     cvrVerifiedAt: timestamp("cvrVerifiedAt", { withTimezone: true, mode: "date" }),
     cvrVerificationMethod: varchar("cvrVerificationMethod", { length: 20 }),
+    // Better Auth two-factor plugin (TOTP authenticator app + backup codes).
+    twoFactorEnabled: boolean("twoFactorEnabled").default(false),
   },
   (table) => [
     unique("user_email_key").on(table.email),
@@ -116,6 +118,25 @@ export const account = pgTable(
 /**
  * Better Auth Verification Table (Email OTPs & tokens)
  */
+/**
+ * Better Auth two-factor table: encrypted TOTP secret and backup codes per user.
+ */
+export const twoFactor = pgTable(
+  "twoFactor",
+  {
+    id: text("id").primaryKey().notNull(),
+    secret: text("secret").notNull(),
+    backupCodes: text("backupCodes").notNull(),
+    userId: text("userId")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    verified: boolean("verified").default(true),
+    failedVerificationCount: integer("failedVerificationCount").default(0),
+    lockedUntil: timestamp("lockedUntil", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [index("twoFactor_secret_idx").on(table.secret), index("twoFactor_userId_idx").on(table.userId)]
+);
+
 export const verification = pgTable(
   "verification",
   {
@@ -535,7 +556,7 @@ export const posTransactions = pgTable(
     roundingOre: integer("rounding_ore").default(0).notNull(),
     // Client-generated idempotency key so POS retries never record the same sale twice.
     clientTransactionId: varchar("client_transaction_id", { length: 64 }),
-    status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | refunded | voided
+    status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | partially_refunded | refunded | voided
     originalTransactionId: uuid("original_transaction_id"),
     customerReference: varchar("customer_reference", { length: 64 }),
     isTraining: boolean("is_training").default(false).notNull(),
@@ -730,6 +751,110 @@ export const cvrVerifications = pgTable(
       .notNull(),
   },
   (table) => [index("cvr_verifications_user_idx").on(table.userId, table.createdAt)]
+);
+
+/** Portal users who work for a merchant (owner invites them). One merchant per member account. */
+export const teamMembers = pgTable(
+  "team_members",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    role: varchar("role", { length: 20 }).notNull(), // manager | accountant
+    invitedByUserId: text("invited_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    disabledAt: timestamp("disabled_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("team_members_user_idx").on(table.userId),
+    index("team_members_merchant_idx").on(table.merchantId),
+  ]
+);
+
+export const teamInvitations = pgTable(
+  "team_invitations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    role: varchar("role", { length: 20 }).notNull(),
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
+    invitedByUserId: text("invited_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("team_invitations_token_idx").on(table.tokenHash),
+    index("team_invitations_merchant_idx").on(table.merchantId, table.createdAt),
+  ]
+);
+
+/** Short-lived one-time codes shown in the portal and typed on a POS device to pair it. */
+export const posPairingCodes = pgTable(
+  "pos_pairing_codes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
+    registerName: varchar("register_name", { length: 100 }).notNull(),
+    codeHash: varchar("code_hash", { length: 64 }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true, mode: "date" }),
+    createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_pairing_codes_hash_idx").on(table.codeHash),
+    index("pos_pairing_codes_merchant_idx").on(table.merchantId, table.createdAt),
+  ]
+);
+
+/** Scoped API credentials for paired POS devices. Only a SHA-256 hash of the token is stored. */
+export const posDeviceTokens = pgTable(
+  "pos_device_tokens",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    registerId: uuid("register_id")
+      .notNull()
+      .references(() => posRegisters.id, { onDelete: "cascade" }),
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    tokenPrefix: varchar("token_prefix", { length: 16 }).notNull(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: "date" }),
+    lastUsedIp: varchar("last_used_ip", { length: 64 }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "date" }),
+    revokedByUserId: text("revoked_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("pos_device_tokens_hash_idx").on(table.tokenHash),
+    index("pos_device_tokens_merchant_idx").on(table.merchantId, table.createdAt),
+    index("pos_device_tokens_register_idx").on(table.registerId),
+  ]
 );
 
 export const configAuditLogs = pgTable(

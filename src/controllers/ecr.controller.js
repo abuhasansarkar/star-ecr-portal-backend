@@ -211,7 +211,7 @@ export async function handleOpenShift(req, res, next) {
 export async function handleCloseShift(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
-    const item = await closeShift(req.user.id, id, req.body);
+    const item = await closeShift(req.user.id, id, { ...req.body, deviceId: req.device?.registerId ?? null });
     return res.status(200).json(new ApiResponse(200, item, "Shift closed successfully"));
   } catch (error) {
     next(error);

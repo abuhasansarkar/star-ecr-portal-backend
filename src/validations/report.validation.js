@@ -45,3 +45,22 @@ export const verifyCvrCodeSchema = z.object({
 export const adminMerchantIdSchema = z.object({
   params: z.object({ id: z.string().trim().min(1).max(100) }),
 });
+
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
+
+export const salesAnalyticsQuerySchema = z.object({
+  query: z.object({
+    from: isoDate,
+    to: isoDate,
+    groupBy: z.enum(["product", "category", "day", "hour", "staff", "branch", "payment"]).default("product"),
+    format: z.enum(["json", "csv"]).default("json"),
+  }),
+});
+
+export const vatReportQuerySchema = z.object({
+  query: z.object({
+    from: isoDate,
+    to: isoDate,
+    format: z.enum(["json", "csv"]).default("json"),
+  }),
+});

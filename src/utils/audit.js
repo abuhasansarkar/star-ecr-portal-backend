@@ -1,4 +1,5 @@
 import { configAuditLogs } from "../db/schema.js";
+import { getRequestActorId } from "./requestContext.js";
 
 const SECRET_KEYS = new Set(["passwordHash", "password"]);
 
@@ -13,12 +14,15 @@ function scrub(value) {
 
 /**
  * Writes a configuration change to config_audit_logs (never includes password hashes).
- * `actorUserId` defaults to the merchant account, since the merchant user is the tenant owner.
+ * The actor is the signed-in person: a team member acting for the merchant is recorded as
+ * themselves (from the request context), otherwise the given actor or the merchant account.
  */
 export async function recordConfigAudit(
   executor,
-  { merchantId, actorUserId = merchantId, entityType, entityId, action, oldValues = null, newValues = null }
+  { merchantId, actorUserId: givenActor, entityType, entityId, action, oldValues = null, newValues = null }
 ) {
+  const contextActor = getRequestActorId();
+  const actorUserId = givenActor && givenActor !== merchantId ? givenActor : contextActor || givenActor || merchantId;
   await executor.insert(configAuditLogs).values({
     merchantId,
     actorUserId,

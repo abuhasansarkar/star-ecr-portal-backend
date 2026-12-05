@@ -469,7 +469,32 @@ export async function getMerchantProfile(req, res, next) {
       .where(eq(userTable.id, userId))
       .limit(1);
 
-    const userProfile = records[0] || req.user;
+    let userProfile = records[0] || req.user;
+    if (req.actor) {
+      // Team member: their own identity, plus the company they work for.
+      const owner = userProfile;
+      userProfile = {
+        id: req.actor.id,
+        email: req.actor.email,
+        name: req.actor.name,
+        image: req.actor.image ?? null,
+        emailVerified: req.actor.emailVerified,
+        twoFactorEnabled: req.actor.twoFactorEnabled ?? false,
+        role: "team",
+        teamRole: req.teamRole,
+        merchantId: owner.id,
+        cvr: owner.cvr,
+        companyName: owner.companyName,
+        addressStreet: owner.addressStreet,
+        addressNumber: owner.addressNumber,
+        postCode: owner.postCode,
+        city: owner.city,
+        isCryptoOnly: owner.isCryptoOnly,
+        cvrVerifiedAt: owner.cvrVerifiedAt,
+        cvrVerificationMethod: owner.cvrVerificationMethod,
+        createdAt: req.actor.createdAt,
+      };
+    }
     const safeSession = req.session
       ? {
           id: req.session.id,

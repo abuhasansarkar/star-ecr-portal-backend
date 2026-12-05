@@ -445,18 +445,56 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
     if (!orig) throw new ApiError(404, "Original transaction not found.");
     if (orig.originalTransactionId) throw new ApiError(400, "Cannot refund a refund transaction.");
     if (orig.status === "refunded") throw new ApiError(409, "Transaction has already been refunded.");
-    if (orig.status !== "completed") {
+    if (orig.status !== "completed" && orig.status !== "partially_refunded") {
       throw new ApiError(400, `Cannot refund transaction with status '${orig.status}'.`);
     }
 
     const origLines = await tx
       .select()
       .from(transactionLines)
-      .where(eq(transactionLines.transactionId, orig.id));
+      .where(eq(transactionLines.transactionId, orig.id))
+      .orderBy(asc(transactionLines.sequenceNo));
     const origPayments = await tx
       .select()
       .from(transactionPayments)
       .where(eq(transactionPayments.transactionId, orig.id));
+
+    const priorRefunds = await tx
+      .select({ id: posTransactions.id })
+      .from(posTransactions)
+      .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.originalTransactionId, orig.id)));
+
+    const requestedLines = Array.isArray(payload.lines) ? payload.lines : [];
+    const isFullMirror = requestedLines.length === 0 && priorRefunds.length === 0 && !payload.refundPaymentMethodCode;
+
+    let plan;
+    if (isFullMirror) {
+      // Whole receipt, first refund: mirror every line and payment exactly (incl. change and rounding).
+      plan = {
+        netOre: -orig.netAmountOre,
+        vatOre: -orig.totalVatAmountOre,
+        grossOre: -orig.grossAmountOre,
+        roundingOre: -(orig.roundingOre || 0),
+        lines: origLines.map((l) => ({
+          source: l,
+          quantityMilli: -l.quantityMilli,
+          lineDiscountOre: -l.lineDiscountOre,
+          lineNetOre: -l.lineNetOre,
+          lineVatOre: -l.lineVatOre,
+          lineGrossOre: -l.lineGrossOre,
+        })),
+        payments: origPayments.map((p) => ({
+          paymentMethodId: p.paymentMethodId,
+          amountOre: -p.amountOre,
+          currency: p.currency,
+          externalReference: p.externalReference,
+          isChange: p.isChange,
+        })),
+        fullyRefunded: true,
+      };
+    } else {
+      plan = await planPartialRefund(tx, merchantId, { orig, origLines, origPayments, priorRefunds, requestedLines, payload });
+    }
 
     const receiptNumber = await nextReceiptNumber(tx, merchantId, orig.isTraining);
 
@@ -470,10 +508,10 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         shiftId: payload.shiftId ?? orig.shiftId,
         staffSessionId: payload.staffSessionId ?? orig.staffSessionId,
         receiptNumber,
-        netAmountOre: -orig.netAmountOre,
-        totalVatAmountOre: -orig.totalVatAmountOre,
-        grossAmountOre: -orig.grossAmountOre,
-        roundingOre: -(orig.roundingOre || 0),
+        netAmountOre: plan.netOre,
+        totalVatAmountOre: plan.vatOre,
+        grossAmountOre: plan.grossOre,
+        roundingOre: plan.roundingOre,
         status: "completed",
         originalTransactionId: orig.id,
         customerReference: orig.customerReference,
@@ -481,41 +519,31 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       })
       .returning();
 
-    await tx.update(posTransactions).set({ status: "refunded" }).where(eq(posTransactions.id, orig.id));
+    const newStatus = plan.fullyRefunded ? "refunded" : "partially_refunded";
+    if (newStatus !== orig.status) {
+      await tx.update(posTransactions).set({ status: newStatus }).where(eq(posTransactions.id, orig.id));
+    }
 
     const refundLines = await tx
       .insert(transactionLines)
       .values(
-        origLines.map((l) => ({
+        plan.lines.map(({ source: l, ...amounts }) => ({
           merchantId,
           transactionId: refundTx.id,
           sequenceNo: l.sequenceNo,
           productId: l.productId,
           productCode: l.productCode,
           productName: l.productName,
-          quantityMilli: -l.quantityMilli,
           unitPriceExVatOre: l.unitPriceExVatOre,
-          lineDiscountOre: -l.lineDiscountOre,
-          lineNetOre: -l.lineNetOre,
           lineVatRateBps: l.lineVatRateBps,
-          lineVatOre: -l.lineVatOre,
-          lineGrossOre: -l.lineGrossOre,
+          ...amounts,
         }))
       )
       .returning();
 
     const refundPayments = await tx
       .insert(transactionPayments)
-      .values(
-        origPayments.map((p) => ({
-          transactionId: refundTx.id,
-          paymentMethodId: p.paymentMethodId,
-          amountOre: -p.amountOre,
-          currency: p.currency,
-          externalReference: p.externalReference,
-          isChange: p.isChange,
-        }))
-      )
+      .values(plan.payments.map((p) => ({ transactionId: refundTx.id, ...p })))
       .returning();
 
     await appendJournalEvent(tx, {
@@ -530,12 +558,136 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         originalTransactionId: orig.id,
         originalReceiptNumber: orig.receiptNumber,
         refundReceiptNumber: receiptNumber,
+        partial: !plan.fullyRefunded || priorRefunds.length > 0 || requestedLines.length > 0,
+        lines: plan.lines.map((l) => ({ sequenceNo: l.source.sequenceNo, quantity: -l.quantityMilli / 1000, gross: oreToDkk(-l.lineGrossOre) })),
+        amount: oreToDkk(plan.grossOre + plan.roundingOre),
         reason: payload.reason || null,
       },
     });
 
     return serializeTransaction(refundTx, refundLines, refundPayments);
   });
+}
+
+/**
+ * Works out a refund of selected lines/quantities (or "everything still refundable" after earlier
+ * partial refunds). Amounts are pro-rated in øre; the last unit of a line takes exactly what is
+ * left, so a line is never refunded for more or less than it was sold for in total.
+ */
+async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments, priorRefunds, requestedLines, payload }) {
+  const refunded = new Map(); // sequenceNo -> positive totals already refunded
+  if (priorRefunds.length) {
+    const priorLines = await tx
+      .select()
+      .from(transactionLines)
+      .where(inArray(transactionLines.transactionId, priorRefunds.map((r) => r.id)));
+    for (const l of priorLines) {
+      const acc = refunded.get(l.sequenceNo) || { qty: 0, net: 0, vat: 0, gross: 0, discount: 0 };
+      acc.qty += -l.quantityMilli;
+      acc.net += -l.lineNetOre;
+      acc.vat += -l.lineVatOre;
+      acc.gross += -l.lineGrossOre;
+      acc.discount += -l.lineDiscountOre;
+      refunded.set(l.sequenceNo, acc);
+    }
+  }
+  const already = (l) => refunded.get(l.sequenceNo) || { qty: 0, net: 0, vat: 0, gross: 0, discount: 0 };
+  const remainingMilli = (l) => l.quantityMilli - already(l).qty;
+
+  let requests;
+  if (requestedLines.length) {
+    const seen = new Set();
+    requests = requestedLines.map((r) => {
+      if (seen.has(r.lineId)) throw new ApiError(400, "Each receipt line can appear only once in a refund.");
+      seen.add(r.lineId);
+      const line = origLines.find((l) => l.id === r.lineId);
+      if (!line) throw new ApiError(400, "One of the selected lines is not on this receipt.");
+      const qtyMilli = Math.round(Number(r.quantity) * 1000);
+      if (!(qtyMilli > 0)) throw new ApiError(400, `Refund quantity for ${line.productName} must be greater than zero.`);
+      const left = remainingMilli(line);
+      if (qtyMilli > left) {
+        throw new ApiError(
+          400,
+          left > 0
+            ? `Only ${left / 1000} of ${line.productName} can still be refunded.`
+            : `${line.productName} has already been fully refunded.`
+        );
+      }
+      return { line, qtyMilli };
+    });
+  } else {
+    requests = origLines.filter((l) => remainingMilli(l) > 0).map((l) => ({ line: l, qtyMilli: remainingMilli(l) }));
+    if (requests.length === 0) throw new ApiError(409, "Transaction has already been refunded.");
+  }
+
+  const lines = requests.map(({ line, qtyMilli }) => {
+    const prev = already(line);
+    let gross;
+    let vat;
+    let discount;
+    if (qtyMilli === remainingMilli(line)) {
+      gross = line.lineGrossOre - prev.gross;
+      vat = line.lineVatOre - prev.vat;
+      discount = line.lineDiscountOre - prev.discount;
+    } else {
+      const share = qtyMilli / line.quantityMilli;
+      gross = Math.round(line.lineGrossOre * share);
+      vat = Math.round(line.lineVatOre * share);
+      discount = Math.round(line.lineDiscountOre * share);
+    }
+    return {
+      source: line,
+      quantityMilli: -qtyMilli,
+      lineDiscountOre: -discount,
+      lineNetOre: -(gross - vat),
+      lineVatOre: -vat,
+      lineGrossOre: -gross,
+    };
+  });
+
+  const grossOre = lines.reduce((sum, l) => sum + l.lineGrossOre, 0);
+  const vatOre = lines.reduce((sum, l) => sum + l.lineVatOre, 0);
+
+  // Money goes back by the requested method, else the main method the customer paid with.
+  const methods = await tx
+    .select()
+    .from(paymentMethods)
+    .where(and(eq(paymentMethods.merchantId, merchantId), eq(paymentMethods.isActive, true)));
+  let method;
+  if (payload.refundPaymentMethodCode) {
+    method = methods.find((m) => m.code === payload.refundPaymentMethodCode.trim().toUpperCase());
+    if (!method) throw new ApiError(400, `Payment method '${payload.refundPaymentMethodCode}' is not active for this merchant.`);
+  } else {
+    const primary = origPayments
+      .filter((p) => !p.isChange && p.amountOre > 0)
+      .sort((a, b) => b.amountOre - a.amountOre)[0];
+    method = methods.find((m) => m.id === primary?.paymentMethodId) || methods.find((m) => m.code === "CASH") || methods[0];
+    if (!method) throw new ApiError(400, "No active payment method is available to pay the refund.");
+  }
+
+  const roundingOre = method.isDigital === false ? roundToCashOre(grossOre) - grossOre : 0;
+  const fullyRefunded = origLines.every((l) => {
+    const req = requests.find((r) => r.line.id === l.id);
+    return remainingMilli(l) - (req?.qtyMilli || 0) === 0;
+  });
+
+  return {
+    netOre: grossOre - vatOre,
+    vatOre,
+    grossOre,
+    roundingOre,
+    lines,
+    payments: [
+      {
+        paymentMethodId: method.id,
+        amountOre: grossOre + roundingOre,
+        currency: env.DEFAULT_CURRENCY,
+        externalReference: null,
+        isChange: false,
+      },
+    ],
+    fullyRefunded,
+  };
 }
 
 export async function listPosTransactions(merchantId, filters) {
@@ -598,7 +750,35 @@ export async function getPosTransactionById(merchantId, transactionId) {
 
   if (!txRow) throw new ApiError(404, "Transaction not found.");
 
-  return loadTransactionDetail(db, txRow);
+  const detail = await loadTransactionDetail(db, txRow);
+  if (txRow.originalTransactionId) return detail;
+
+  // For sales: which refunds exist and how much of each line can still be refunded.
+  const refunds = await db
+    .select()
+    .from(posTransactions)
+    .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.originalTransactionId, txRow.id)))
+    .orderBy(asc(posTransactions.receiptNumber));
+  const refundedMilli = new Map();
+  if (refunds.length) {
+    const refundLines = await db
+      .select({ sequenceNo: transactionLines.sequenceNo, quantityMilli: transactionLines.quantityMilli })
+      .from(transactionLines)
+      .where(inArray(transactionLines.transactionId, refunds.map((r) => r.id)));
+    for (const l of refundLines) refundedMilli.set(l.sequenceNo, (refundedMilli.get(l.sequenceNo) || 0) - l.quantityMilli);
+  }
+  detail.lines = detail.lines.map((l) => {
+    const refundedQuantity = (refundedMilli.get(l.sequenceNo) || 0) / 1000;
+    return { ...l, refundedQuantity, refundableQuantity: Math.max(0, Math.round((l.quantity - refundedQuantity) * 1000) / 1000) };
+  });
+  detail.refunds = refunds.map((r) => ({
+    id: r.id,
+    receiptNumber: r.receiptNumber,
+    transactionDatetime: r.transactionDatetime,
+    grossAmount: oreToDkk(r.grossAmountOre),
+    amountDue: oreToDkk(r.grossAmountOre + (r.roundingOre || 0)),
+  }));
+  return detail;
 }
 
 // ---------------- Compliance & Outbound Sync ----------------

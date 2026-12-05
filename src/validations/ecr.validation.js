@@ -212,6 +212,18 @@ export const refundTransactionSchema = z.object({
       shiftId: z.string().uuid().nullable().optional(),
       staffSessionId: z.string().uuid().nullable().optional(),
       reason: z.string().trim().max(250).optional(),
+      /** Partial refund: lines of the original receipt and how many units of each. Omit to refund everything left. */
+      lines: z
+        .array(
+          z.object({
+            lineId: z.string().uuid("Invalid lineId"),
+            quantity: z.coerce.number().positive("Quantity must be greater than zero").max(100000),
+          })
+        )
+        .max(200)
+        .optional(),
+      /** How the money is returned (e.g. CASH, CARD). Defaults to how the customer paid. */
+      refundPaymentMethodCode: z.string().trim().min(1).max(20).optional(),
     })
     .optional()
     .default({}),
@@ -220,7 +232,7 @@ export const refundTransactionSchema = z.object({
 export const listTransactionsQuerySchema = z.object({
   query: z.object({
     branchId: z.string().uuid().optional(),
-    status: z.enum(["completed", "refunded", "voided"]).optional(),
+    status: z.enum(["completed", "partially_refunded", "refunded", "voided"]).optional(),
     isTraining: z
       .enum(["true", "false"])
       .transform((v) => v === "true")

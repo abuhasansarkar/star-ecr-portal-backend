@@ -601,7 +601,7 @@ export async function openShift(merchantId, payload) {
   });
 }
 
-export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
+export async function closeShift(merchantId, shiftId, { closingCashCounted, deviceId = null }) {
   return db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
@@ -612,6 +612,10 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
 
     if (!existing) throw new ApiError(404, "Shift not found.");
     if (existing.endTime) throw new ApiError(409, "Shift is already closed.");
+    // A paired POS device may only close shifts opened on its own register.
+    if (deviceId && existing.deviceId !== deviceId) {
+      throw new ApiError(403, "This shift belongs to another register.");
+    }
 
     await assertStaffRolePermission(tx, merchantId, existing.staffUserId, "shiftClose");
 

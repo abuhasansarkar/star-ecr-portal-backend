@@ -1,0 +1,245 @@
+import crypto from "crypto";
+import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { db } from "../config/db.js";
+import { env } from "../config/env.js";
+import { branches, posDeviceTokens, posPairingCodes, posRegisters, user } from "../db/schema.js";
+import { ApiError } from "../utils/ApiError.js";
+import { recordConfigAudit } from "../utils/audit.js";
+
+export const DEVICE_TOKEN_PREFIX = "spd_";
+const PAIRING_CODE_TTL_MINUTES = 10;
+// No 0/O, 1/I/L: codes are read off a screen and typed on a POS keypad.
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const LAST_USED_WRITE_INTERVAL_MS = 60_000;
+
+function hmac(value) {
+  return crypto.createHmac("sha256", env.BETTER_AUTH_SECRET).update(value).digest("hex");
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+/** Normalises user input like "abcd 2345" or "ABCD-2345" to "ABCD2345". */
+export function normalizePairingCode(code) {
+  return String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function generatePairingCode() {
+  let out = "";
+  for (let i = 0; i < 8; i++) out += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  return out;
+}
+
+/** Portal: create a one-time pairing code for a new or replacement POS device. */
+export async function createPairingCode(merchantId, { name, branchId = null }, actorUserId = merchantId) {
+  if (branchId) {
+    const [branch] = await db
+      .select({ id: branches.id })
+      .from(branches)
+      .where(and(eq(branches.id, branchId), eq(branches.merchantId, merchantId)))
+      .limit(1);
+    if (!branch) throw new ApiError(404, "Selected branch does not exist for this merchant.");
+  }
+  const code = generatePairingCode();
+  const expiresAt = new Date(Date.now() + PAIRING_CODE_TTL_MINUTES * 60 * 1000);
+  const [row] = await db
+    .insert(posPairingCodes)
+    .values({ merchantId, branchId, registerName: name, codeHash: hmac(code), expiresAt, createdByUserId: actorUserId })
+    .returning({ id: posPairingCodes.id });
+  return {
+    id: row.id,
+    code: `${code.slice(0, 4)}-${code.slice(4)}`,
+    expiresAt,
+    expiresInMinutes: PAIRING_CODE_TTL_MINUTES,
+    name,
+    branchId,
+  };
+}
+
+/**
+ * Device: exchange a pairing code for a long-lived device token. The register is created (or
+ * re-used for the same terminal id) and any earlier token for that register is revoked.
+ */
+export async function pairDevice({ code, terminalId, serialNumber = null, model = null }, ipAddress = null) {
+  const normalized = normalizePairingCode(code);
+  if (normalized.length !== 8) throw new ApiError(400, "Enter the 8-character pairing code shown in the portal.");
+
+  return db.transaction(async (tx) => {
+    // Consume atomically so two devices racing with the same code cannot both pair.
+    const [pairing] = await tx
+      .update(posPairingCodes)
+      .set({ consumedAt: new Date() })
+      .where(
+        and(
+          eq(posPairingCodes.codeHash, hmac(normalized)),
+          isNull(posPairingCodes.consumedAt),
+          gt(posPairingCodes.expiresAt, new Date())
+        )
+      )
+      .returning();
+    if (!pairing) throw new ApiError(400, "This pairing code is invalid, expired or already used. Create a new one in the portal.");
+
+    const now = new Date();
+    const [register] = await tx
+      .insert(posRegisters)
+      .values({
+        merchantId: pairing.merchantId,
+        branchId: pairing.branchId,
+        name: pairing.registerName,
+        terminalId,
+        serialNumber,
+        model,
+        saftVersion: env.SAFT_VERSION,
+        status: "online",
+        lastHeartbeatAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [posRegisters.merchantId, posRegisters.terminalId],
+        set: {
+          name: pairing.registerName,
+          branchId: pairing.branchId,
+          serialNumber,
+          model,
+          status: "online",
+          lastHeartbeatAt: now,
+          updatedAt: now,
+        },
+      })
+      .returning();
+
+    await tx
+      .update(posDeviceTokens)
+      .set({ revokedAt: now, revokedByUserId: pairing.createdByUserId })
+      .where(and(eq(posDeviceTokens.registerId, register.id), isNull(posDeviceTokens.revokedAt)));
+
+    const token = `${DEVICE_TOKEN_PREFIX}${crypto.randomBytes(32).toString("base64url")}`;
+    const [tokenRow] = await tx
+      .insert(posDeviceTokens)
+      .values({
+        merchantId: pairing.merchantId,
+        registerId: register.id,
+        tokenHash: sha256(token),
+        tokenPrefix: token.slice(0, 12),
+        lastUsedAt: now,
+        lastUsedIp: ipAddress,
+        createdByUserId: pairing.createdByUserId,
+      })
+      .returning({ id: posDeviceTokens.id });
+
+    await recordConfigAudit(tx, {
+      merchantId: pairing.merchantId,
+      actorUserId: pairing.createdByUserId ?? pairing.merchantId,
+      entityType: "pos_device",
+      entityId: tokenRow.id,
+      action: "pair",
+      newValues: { registerId: register.id, terminalId, name: register.name },
+    });
+
+    const [merchant] = await tx
+      .select({ companyName: user.companyName, cvr: user.cvr })
+      .from(user)
+      .where(eq(user.id, pairing.merchantId))
+      .limit(1);
+
+    return {
+      token,
+      deviceId: tokenRow.id,
+      register: {
+        id: register.id,
+        name: register.name,
+        terminalId: register.terminalId,
+        branchId: register.branchId,
+      },
+      merchant: { companyName: merchant?.companyName ?? null, cvr: merchant?.cvr ?? null },
+    };
+  });
+}
+
+/** Resolves a bearer token to its merchant and register, or null when unknown/revoked. */
+export async function authenticateDeviceToken(token, ipAddress = null) {
+  if (!token?.startsWith(DEVICE_TOKEN_PREFIX) || token.length > 128) return null;
+  const [row] = await db
+    .select({
+      tokenId: posDeviceTokens.id,
+      registerId: posDeviceTokens.registerId,
+      lastUsedAt: posDeviceTokens.lastUsedAt,
+      terminalId: posRegisters.terminalId,
+      registerName: posRegisters.name,
+      branchId: posRegisters.branchId,
+      merchant: user,
+    })
+    .from(posDeviceTokens)
+    .innerJoin(posRegisters, eq(posRegisters.id, posDeviceTokens.registerId))
+    .innerJoin(user, eq(user.id, posDeviceTokens.merchantId))
+    .where(and(eq(posDeviceTokens.tokenHash, sha256(token)), isNull(posDeviceTokens.revokedAt)))
+    .limit(1);
+  if (!row) return null;
+
+  if (!row.lastUsedAt || Date.now() - new Date(row.lastUsedAt).getTime() > LAST_USED_WRITE_INTERVAL_MS) {
+    await db
+      .update(posDeviceTokens)
+      .set({ lastUsedAt: new Date(), lastUsedIp: ipAddress })
+      .where(eq(posDeviceTokens.id, row.tokenId));
+  }
+
+  return {
+    merchant: row.merchant,
+    device: {
+      tokenId: row.tokenId,
+      registerId: row.registerId,
+      terminalId: row.terminalId,
+      registerName: row.registerName,
+      branchId: row.branchId,
+    },
+  };
+}
+
+/** Portal: paired devices, newest first (revoked ones are kept for the audit trail). */
+export async function listDevices(merchantId) {
+  const rows = await db
+    .select({
+      id: posDeviceTokens.id,
+      registerId: posDeviceTokens.registerId,
+      tokenPrefix: posDeviceTokens.tokenPrefix,
+      lastUsedAt: posDeviceTokens.lastUsedAt,
+      lastUsedIp: posDeviceTokens.lastUsedIp,
+      revokedAt: posDeviceTokens.revokedAt,
+      createdAt: posDeviceTokens.createdAt,
+      registerName: posRegisters.name,
+      terminalId: posRegisters.terminalId,
+      branchId: posRegisters.branchId,
+      registerStatus: posRegisters.status,
+    })
+    .from(posDeviceTokens)
+    .innerJoin(posRegisters, eq(posRegisters.id, posDeviceTokens.registerId))
+    .where(eq(posDeviceTokens.merchantId, merchantId))
+    .orderBy(sql`${posDeviceTokens.revokedAt} IS NOT NULL`, desc(posDeviceTokens.createdAt))
+    .limit(200);
+  return rows.map((r) => ({ ...r, active: !r.revokedAt }));
+}
+
+export async function revokeDevice(merchantId, tokenId, actorUserId = merchantId) {
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ id: posDeviceTokens.id, revokedAt: posDeviceTokens.revokedAt, registerId: posDeviceTokens.registerId })
+      .from(posDeviceTokens)
+      .where(and(eq(posDeviceTokens.id, tokenId), eq(posDeviceTokens.merchantId, merchantId)))
+      .limit(1);
+    if (!row) throw new ApiError(404, "Device not found.");
+    if (row.revokedAt) return { revoked: true, alreadyRevoked: true, id: row.id };
+    await tx
+      .update(posDeviceTokens)
+      .set({ revokedAt: new Date(), revokedByUserId: actorUserId })
+      .where(eq(posDeviceTokens.id, tokenId));
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "pos_device",
+      entityId: tokenId,
+      action: "revoke",
+      newValues: { registerId: row.registerId },
+    });
+    return { revoked: true, id: row.id };
+  });
+}

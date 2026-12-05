@@ -1,6 +1,7 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { createZReport, getXReport, getZReport, listZReports, verifyZReportChains } from "../services/report.service.js";
 import { renderReportHtml } from "../services/receipt.service.js";
+import { getSalesAnalytics, getVatReport, salesAnalyticsCsv, vatReportCsv } from "../services/analytics.service.js";
 
 const params = (req) => req.validated?.params || req.params;
 const query = (req) => req.validated?.query || req.query;
@@ -55,6 +56,35 @@ export async function handleVerifyZReports(req, res, next) {
   try {
     const result = await verifyZReportChains(req.user.id);
     return res.status(200).json(new ApiResponse(200, result, result.valid ? "Z-report chain is intact" : "Z-report chain is BROKEN"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+function sendCsv(res, csv, filename) {
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  res.setHeader("Cache-Control", "no-store");
+  return res.status(200).send(csv);
+}
+
+export async function handleSalesAnalytics(req, res, next) {
+  try {
+    const q = query(req);
+    const report = await getSalesAnalytics(req.user.id, q);
+    if (q.format === "csv") return sendCsv(res, salesAnalyticsCsv(report), `salg-${q.groupBy}-${q.from}-${q.to}.csv`);
+    return res.status(200).json(new ApiResponse(200, report, "Sales analytics"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleVatReport(req, res, next) {
+  try {
+    const q = query(req);
+    const report = await getVatReport(req.user.id, q);
+    if (q.format === "csv") return sendCsv(res, vatReportCsv(report), `moms-${q.from}-${q.to}.csv`);
+    return res.status(200).json(new ApiResponse(200, report, "VAT report"));
   } catch (error) {
     next(error);
   }
