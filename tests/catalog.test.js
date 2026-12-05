@@ -6,21 +6,26 @@ import { auth } from "../src/config/auth.js";
 const PORT = 5056;
 let server;
 
+// Company fields are server-controlled (input: false), so tests set them directly in the DB,
+// exactly as the signup controller does after CVR verification.
+async function setMerchantCompany(email, { cvr, companyName, addressStreet, addressNumber, postCode, city }) {
+  await executeQuery(
+    `UPDATE "user" SET cvr = $1, "companyName" = $2, "addressStreet" = $3, "addressNumber" = $4,
+       "postCode" = $5, city = $6, "isCryptoOnly" = $7 WHERE LOWER(email) = $8;`,
+    [cvr ?? null, companyName ?? null, addressStreet ?? null, addressNumber ?? null, postCode ?? null, city ?? null,
+     cvr === "00000000", email.toLowerCase()]
+  );
+}
+
 async function createVerifiedMerchant({ email, password, name, cvr }) {
-  await auth.api.signUpEmail({
+  const result = await auth.api.signUpEmail({
     body: {
       email,
       password,
       name,
-      cvr,
-      companyName: cvr ? "Test Cafe ApS" : undefined,
-      addressStreet: cvr ? "Vestergade" : undefined,
-      addressNumber: cvr ? "10" : undefined,
-      postCode: cvr ? "1456" : undefined,
-      city: cvr ? "København K" : undefined,
-      isCryptoOnly: cvr === "00000000",
     },
   });
+  await setMerchantCompany(email, { cvr, companyName: cvr ? "Test Cafe ApS" : undefined, addressStreet: cvr ? "Vestergade" : undefined, addressNumber: cvr ? "10" : undefined, postCode: cvr ? "1456" : undefined, city: cvr ? "København K" : undefined });
 
   await executeQuery('UPDATE "user" SET "emailVerified" = true WHERE LOWER(email) = $1;', [
     email.toLowerCase(),

@@ -18,6 +18,8 @@ import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
 import { dkkToOre, oreToDkk } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
+import { appendJournalEvent } from "../utils/journal.js";
+import { recordConfigAudit } from "../utils/audit.js";
 
 function hashStaffPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -87,6 +89,7 @@ export async function createBranch(merchantId, payload) {
       active: payload.active ?? true,
     })
     .returning();
+  await recordConfigAudit(db, { merchantId, entityType: "branch", entityId: created.id, action: "create", newValues: created });
   return created;
 }
 
@@ -107,16 +110,41 @@ export async function updateBranch(merchantId, branchId, patch) {
     .returning();
 
   if (!updated) throw new ApiError(404, "Branch not found.");
+  await recordConfigAudit(db, { merchantId, entityType: "branch", entityId: branchId, action: "update", newValues: updated });
   return updated;
 }
 
+async function hasFiscalHistory(merchantId, column, journalColumn, id) {
+  const [tx] = await db
+    .select({ id: posTransactions.id })
+    .from(posTransactions)
+    .where(and(eq(posTransactions.merchantId, merchantId), eq(column, id)))
+    .limit(1);
+  if (tx) return true;
+  const [ej] = await db
+    .select({ id: electronicJournalEvents.id })
+    .from(electronicJournalEvents)
+    .where(and(eq(electronicJournalEvents.merchantId, merchantId), eq(journalColumn, id)))
+    .limit(1);
+  return Boolean(ej);
+}
+
+export { hasFiscalHistory };
+
 export async function deleteBranch(merchantId, branchId) {
+  if (await hasFiscalHistory(merchantId, posTransactions.branchId, electronicJournalEvents.branchId, branchId)) {
+    throw new ApiError(
+      409,
+      "This branch has sales or journal history and must be kept for compliance. Deactivate it instead (set active to false)."
+    );
+  }
   const [deleted] = await db
     .delete(branches)
     .where(and(eq(branches.id, branchId), eq(branches.merchantId, merchantId)))
     .returning({ id: branches.id });
 
   if (!deleted) throw new ApiError(404, "Branch not found.");
+  await recordConfigAudit(db, { merchantId, entityType: "branch", entityId: branchId, action: "delete" });
   return { deleted: true, id: branchId };
 }
 
@@ -157,6 +185,7 @@ export async function createPosRole(merchantId, { name, permissionsBlob = "{}" }
     .insert(posRoles)
     .values({ merchantId, name: name.trim(), permissionsBlob })
     .returning();
+  await recordConfigAudit(db, { merchantId, entityType: "pos_role", entityId: created.id, action: "create", newValues: created });
   return created;
 }
 
@@ -171,11 +200,12 @@ export async function updatePosRole(merchantId, roleId, patch) {
     .where(and(eq(posRoles.id, roleId), eq(posRoles.merchantId, merchantId)))
     .returning();
   if (!updated) throw new ApiError(404, "POS role not found.");
+  await recordConfigAudit(db, { merchantId, entityType: "pos_role", entityId: roleId, action: "update", newValues: updated });
   return updated;
 }
 
 function sanitizeStaff(row) {
-  const { passwordHash, ...safe } = row;
+  const { passwordHash, failedLoginCount, ...safe } = row;
   return safe;
 }
 
@@ -206,6 +236,7 @@ export async function createStaffAccount(merchantId, payload) {
     })
     .returning();
 
+  await recordConfigAudit(db, { merchantId, entityType: "pos_staff_account", entityId: created.id, action: "create", newValues: created });
   return sanitizeStaff(created);
 }
 
@@ -219,7 +250,12 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
   if (patch.branchId !== undefined) updates.branchId = patch.branchId;
   if (patch.roleId !== undefined) updates.roleId = patch.roleId;
   if (patch.username !== undefined) updates.username = patch.username.trim().toLowerCase();
-  if (patch.password !== undefined) updates.passwordHash = hashStaffPassword(patch.password);
+  if (patch.password !== undefined) {
+    updates.passwordHash = hashStaffPassword(patch.password);
+    // A PIN reset by the merchant also clears any lockout.
+    updates.failedLoginCount = 0;
+    updates.lockedUntil = null;
+  }
   if (patch.active !== undefined) updates.active = patch.active;
 
   const [updated] = await db
@@ -229,45 +265,26 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
     .returning();
 
   if (!updated) throw new ApiError(404, "Staff account not found.");
+  await recordConfigAudit(db, {
+    merchantId,
+    entityType: "pos_staff_account",
+    entityId: staffId,
+    action: "update",
+    newValues: { ...updated, passwordChanged: patch.password !== undefined },
+  });
   return sanitizeStaff(updated);
 }
 
 const STAFF_MAX_FAILED_ATTEMPTS = 5;
-const STAFF_LOCKOUT_MS = 15 * 60 * 1000;
-const staffFailedLogins = new Map();
+// Lockout duration is 15 minutes (see the INTERVAL literal in loginStaffSession).
 
-function getStaffLockoutKey(merchantId, username) {
-  return `${merchantId}:${username}`;
-}
-
-function assertStaffNotLockedOut(merchantId, username) {
-  const key = getStaffLockoutKey(merchantId, username);
-  const state = staffFailedLogins.get(key);
-  if (!state) return;
-  if (state.lockedUntil && Date.now() < state.lockedUntil) {
-    throw new ApiError(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.");
-  }
-  if (state.lockedUntil && Date.now() >= state.lockedUntil) {
-    staffFailedLogins.delete(key);
-  }
-}
-
-function recordFailedStaffLogin(merchantId, username) {
-  const key = getStaffLockoutKey(merchantId, username);
-  const current = staffFailedLogins.get(key) || { count: 0, lockedUntil: 0 };
-  const nextCount = current.count + 1;
-  staffFailedLogins.set(key, {
-    count: nextCount,
-    lockedUntil: nextCount >= STAFF_MAX_FAILED_ATTEMPTS ? Date.now() + STAFF_LOCKOUT_MS : 0,
-  });
-}
-
-function clearFailedStaffLogin(merchantId, username) {
-  staffFailedLogins.delete(getStaffLockoutKey(merchantId, username));
-}
+export const POS_PERMISSION_KEYS = ["sale", "refund", "discount", "shiftClose"];
 
 /**
- * Enforces a POS role permission flag when an explicit staffUserId is attached to an operation.
+ * Enforces a POS role permission when a staffUserId is attached to an operation.
+ * Deny by default: the role must explicitly grant the permission (`"key": true`).
+ * A staff account without a role, with an unreadable permissions blob, or with the key
+ * missing is refused. Operations without a staffUserId run with the merchant owner's authority.
  */
 export async function assertStaffRolePermission(executor, merchantId, staffUserId, permissionKey) {
   if (!staffUserId) return;
@@ -275,6 +292,7 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
   const [row] = await executor
     .select({
       active: posStaffAccounts.active,
+      roleId: posStaffAccounts.roleId,
       permissionsBlob: posRoles.permissionsBlob,
     })
     .from(posStaffAccounts)
@@ -285,23 +303,24 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
   if (!row || !row.active) {
     throw new ApiError(403, "POS staff account is inactive or unavailable.");
   }
-  if (!row.permissionsBlob) return;
+  if (!row.roleId || !row.permissionsBlob) {
+    throw new ApiError(403, `POS staff account has no role assigned, so '${permissionKey}' is not permitted.`);
+  }
 
-  let perms = {};
+  let perms;
   try {
     perms = JSON.parse(row.permissionsBlob);
   } catch {
-    return;
+    throw new ApiError(403, `POS staff role permissions are unreadable, so '${permissionKey}' is not permitted.`);
   }
 
-  if (perms[permissionKey] === false) {
+  if (!perms || perms[permissionKey] !== true) {
     throw new ApiError(403, `POS staff role lacks '${permissionKey}' permission.`);
   }
 }
 
 export async function loginStaffSession(merchantId, { username, password, deviceId = null }) {
   const cleanUser = username.trim().toLowerCase();
-  assertStaffNotLockedOut(merchantId, cleanUser);
 
   const [staff] = await db
     .select()
@@ -309,12 +328,23 @@ export async function loginStaffSession(merchantId, { username, password, device
     .where(and(eq(posStaffAccounts.merchantId, merchantId), eq(posStaffAccounts.username, cleanUser)))
     .limit(1);
 
-  if (!staff || !staff.active || !verifyStaffPassword(password, staff.passwordHash)) {
-    recordFailedStaffLogin(merchantId, cleanUser);
-    throw new ApiError(401, "Invalid POS staff credentials or inactive account.");
+  // Lockout state lives in the database so it survives restarts and applies across instances.
+  if (staff?.lockedUntil && staff.lockedUntil.getTime() > Date.now()) {
+    throw new ApiError(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.");
   }
 
-  clearFailedStaffLogin(merchantId, cleanUser);
+  if (!staff || !staff.active || !verifyStaffPassword(password, staff.passwordHash)) {
+    if (staff) {
+      await db
+        .update(posStaffAccounts)
+        .set({
+          failedLoginCount: sql`CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL AND ${posStaffAccounts.lockedUntil} <= NOW() THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END`,
+          lockedUntil: sql`CASE WHEN (CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL AND ${posStaffAccounts.lockedUntil} <= NOW() THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END) >= ${STAFF_MAX_FAILED_ATTEMPTS} THEN NOW() + INTERVAL '15 minutes' ELSE NULL END`,
+        })
+        .where(eq(posStaffAccounts.id, staff.id));
+    }
+    throw new ApiError(401, "Invalid POS staff credentials or inactive account.");
+  }
 
   if (deviceId) {
     const [dev] = await db
@@ -325,53 +355,60 @@ export async function loginStaffSession(merchantId, { username, password, device
     if (!dev) throw new ApiError(404, "Selected POS register does not exist for this merchant.");
   }
 
-  const [sessionRow] = await db
-    .insert(posStaffSessions)
-    .values({
+  return db.transaction(async (tx) => {
+    if (staff.failedLoginCount > 0 || staff.lockedUntil) {
+      await tx
+        .update(posStaffAccounts)
+        .set({ failedLoginCount: 0, lockedUntil: null })
+        .where(eq(posStaffAccounts.id, staff.id));
+    }
+
+    const [sessionRow] = await tx
+      .insert(posStaffSessions)
+      .values({ merchantId, staffUserId: staff.id, deviceId })
+      .returning();
+
+    await appendJournalEvent(tx, {
       merchantId,
-      staffUserId: staff.id,
+      branchId: staff.branchId,
       deviceId,
-    })
-    .returning();
+      staffUserId: staff.id,
+      staffSessionId: sessionRow.id,
+      eventType: "STAFF_LOGIN",
+      data: { username: staff.username },
+    });
 
-  await db.insert(electronicJournalEvents).values({
-    merchantId,
-    branchId: staff.branchId,
-    deviceId,
-    staffUserId: staff.id,
-    staffSessionId: sessionRow.id,
-    eventType: "STAFF_LOGIN",
-    data: JSON.stringify({ username: staff.username }),
+    return { session: sessionRow, staff: sanitizeStaff(staff) };
   });
-
-  return { session: sessionRow, staff: sanitizeStaff(staff) };
 }
 
 export async function logoutStaffSession(merchantId, sessionId) {
-  const [updated] = await db
-    .update(posStaffSessions)
-    .set({ logoutTime: new Date() })
-    .where(
-      and(
-        eq(posStaffSessions.id, sessionId),
-        eq(posStaffSessions.merchantId, merchantId),
-        isNull(posStaffSessions.logoutTime)
+  return db.transaction(async (tx) => {
+    const [updated] = await tx
+      .update(posStaffSessions)
+      .set({ logoutTime: new Date() })
+      .where(
+        and(
+          eq(posStaffSessions.id, sessionId),
+          eq(posStaffSessions.merchantId, merchantId),
+          isNull(posStaffSessions.logoutTime)
+        )
       )
-    )
-    .returning();
+      .returning();
 
-  if (!updated) throw new ApiError(404, "Active staff session not found.");
+    if (!updated) throw new ApiError(404, "Active staff session not found.");
 
-  await db.insert(electronicJournalEvents).values({
-    merchantId,
-    deviceId: updated.deviceId,
-    staffUserId: updated.staffUserId,
-    staffSessionId: updated.id,
-    eventType: "STAFF_LOGOUT",
-    data: JSON.stringify({ sessionId: updated.id }),
+    await appendJournalEvent(tx, {
+      merchantId,
+      deviceId: updated.deviceId,
+      staffUserId: updated.staffUserId,
+      staffSessionId: updated.id,
+      eventType: "STAFF_LOGOUT",
+      data: { sessionId: updated.id },
+    });
+
+    return updated;
   });
-
-  return updated;
 }
 
 export async function listStaffSessions(merchantId, { activeOnly = false } = {}) {
@@ -388,7 +425,6 @@ export async function listStaffSessions(merchantId, { activeOnly = false } = {})
       loginTime: posStaffSessions.loginTime,
       logoutTime: posStaffSessions.logoutTime,
       username: posStaffAccounts.username,
-      fullName: posStaffAccounts.fullName,
     })
     .from(posStaffSessions)
     .leftJoin(posStaffAccounts, eq(posStaffSessions.staffUserId, posStaffAccounts.id))
@@ -439,10 +475,36 @@ export async function createPaymentMethod(merchantId, payload) {
       isActive: payload.isActive ?? true,
     })
     .returning();
+  await recordConfigAudit(db, { merchantId, entityType: "payment_method", entityId: created.id, action: "create", newValues: created });
   return created;
 }
 
 export async function updatePaymentMethod(merchantId, methodId, patch) {
+  const [existing] = await db
+    .select()
+    .from(paymentMethods)
+    .where(and(eq(paymentMethods.id, methodId), eq(paymentMethods.merchantId, merchantId)))
+    .limit(1);
+  if (!existing) throw new ApiError(404, "Payment method not found.");
+
+  const changesMeaning =
+    (patch.isDigital !== undefined && patch.isDigital !== existing.isDigital) ||
+    (patch.code !== undefined && patch.code.trim().toUpperCase() !== existing.code);
+  if (changesMeaning) {
+    const [used] = await db
+      .select({ id: transactionPayments.id })
+      .from(transactionPayments)
+      .where(eq(transactionPayments.paymentMethodId, methodId))
+      .limit(1);
+    if (used) {
+      // Cash-drawer reconciliation and SAF-T exports read these fields from historical payments.
+      throw new ApiError(
+        409,
+        "This payment method has been used in sales, so its code and cash/digital type can no longer change. Deactivate it and create a new one instead."
+      );
+    }
+  }
+
   const updates = { updatedAt: new Date() };
   if (patch.code !== undefined) updates.code = patch.code.trim().toUpperCase();
   if (patch.description !== undefined) updates.description = patch.description.trim();
@@ -455,6 +517,14 @@ export async function updatePaymentMethod(merchantId, methodId, patch) {
     .where(and(eq(paymentMethods.id, methodId), eq(paymentMethods.merchantId, merchantId)))
     .returning();
   if (!updated) throw new ApiError(404, "Payment method not found.");
+  await recordConfigAudit(db, {
+    merchantId,
+    entityType: "payment_method",
+    entityId: methodId,
+    action: "update",
+    oldValues: existing,
+    newValues: updated,
+  });
   return updated;
 }
 
@@ -492,27 +562,43 @@ export async function openShift(merchantId, payload) {
   });
 
   const openingFloatOre = dkkToOre(payload.openingFloat ?? 0);
-  const [created] = await db
-    .insert(shifts)
-    .values({
+
+  return db.transaction(async (tx) => {
+    if (payload.deviceId) {
+      // One open cash drawer per register, otherwise cash reconciliation is ambiguous.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('shift:' || ${payload.deviceId}))`);
+      const [openOnDevice] = await tx
+        .select({ id: shifts.id })
+        .from(shifts)
+        .where(and(eq(shifts.merchantId, merchantId), eq(shifts.deviceId, payload.deviceId), isNull(shifts.endTime)))
+        .limit(1);
+      if (openOnDevice) {
+        throw new ApiError(409, "This POS register already has an open shift. Close it before opening a new one.");
+      }
+    }
+
+    const [created] = await tx
+      .insert(shifts)
+      .values({
+        merchantId,
+        branchId: payload.branchId ?? null,
+        staffUserId: payload.staffUserId ?? null,
+        deviceId: payload.deviceId ?? null,
+        openingFloatOre,
+      })
+      .returning();
+
+    await appendJournalEvent(tx, {
       merchantId,
-      branchId: payload.branchId ?? null,
-      staffUserId: payload.staffUserId ?? null,
-      deviceId: payload.deviceId ?? null,
-      openingFloatOre,
-    })
-    .returning();
+      branchId: created.branchId,
+      deviceId: created.deviceId,
+      staffUserId: created.staffUserId,
+      eventType: "SHIFT_OPEN",
+      data: { shiftId: created.id, openingFloat: oreToDkk(openingFloatOre) },
+    });
 
-  await db.insert(electronicJournalEvents).values({
-    merchantId,
-    branchId: created.branchId,
-    deviceId: created.deviceId,
-    staffUserId: created.staffUserId,
-    eventType: "SHIFT_OPEN",
-    data: JSON.stringify({ shiftId: created.id, openingFloat: oreToDkk(openingFloatOre) }),
+    return serializeShift(created);
   });
-
-  return serializeShift(created);
 }
 
 export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
@@ -531,7 +617,7 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
 
     const cashRow = await tx
       .select({
-        cashNetOre: sql`COALESCE(SUM(${transactionPayments.amountOre}), 0)::int`,
+        cashNetOre: sql`COALESCE(SUM(${transactionPayments.amountOre}), 0)::bigint`,
       })
       .from(transactionPayments)
       .innerJoin(posTransactions, eq(transactionPayments.transactionId, posTransactions.id))
@@ -546,7 +632,7 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
         )
       );
 
-    const expectedCashOre = existing.openingFloatOre + (cashRow[0]?.cashNetOre || 0);
+    const expectedCashOre = existing.openingFloatOre + Number(cashRow[0]?.cashNetOre || 0);
     const closingCashCountedOre = dkkToOre(closingCashCounted);
     const cashDifferenceOre = closingCashCountedOre - expectedCashOre;
 
@@ -562,18 +648,18 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted }) {
 
     if (!closed) throw new ApiError(409, "Shift is already closed.");
 
-    await tx.insert(electronicJournalEvents).values({
+    await appendJournalEvent(tx, {
       merchantId,
       branchId: closed.branchId,
       deviceId: closed.deviceId,
       staffUserId: closed.staffUserId,
       eventType: "SHIFT_CLOSE",
-      data: JSON.stringify({
+      data: {
         shiftId: closed.id,
         expectedCash: oreToDkk(expectedCashOre),
         closingCashCounted,
         cashDifference: oreToDkk(cashDifferenceOre),
-      }),
+      },
     });
 
     return serializeShift(closed);

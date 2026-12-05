@@ -6,21 +6,27 @@ import { auth } from "../src/config/auth.js";
 const PORT = 5055;
 let server;
 
+// Company fields are server-controlled (input: false), so tests set them directly in the DB,
+// exactly as the signup controller does after CVR verification.
+async function setMerchantCompany(email, { cvr, companyName, addressStreet, addressNumber, postCode, city }) {
+  await executeQuery(
+    `UPDATE "user" SET cvr = $1, "companyName" = $2, "addressStreet" = $3, "addressNumber" = $4,
+       "postCode" = $5, city = $6, "isCryptoOnly" = $7 WHERE LOWER(email) = $8;`,
+    [cvr ?? null, companyName ?? null, addressStreet ?? null, addressNumber ?? null, postCode ?? null, city ?? null,
+     cvr === "00000000", email.toLowerCase()]
+  );
+}
+
 async function signUpTestUser({ email, password, name, cvr }) {
-  return auth.api.signUpEmail({
+  const result = await auth.api.signUpEmail({
     body: {
       email,
       password,
       name,
-      cvr,
-      companyName: "Test Admin Co",
-      addressStreet: "Testvej",
-      addressNumber: "1",
-      postCode: "2100",
-      city: "København Ø",
-      isCryptoOnly: cvr === "00000000",
     },
   });
+  await setMerchantCompany(email, { cvr, companyName: "Test Admin Co", addressStreet: "Testvej", addressNumber: "1", postCode: "2100", city: "København Ø" });
+  return result;
 }
 
 async function runTests() {

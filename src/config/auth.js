@@ -87,50 +87,20 @@ export const auth = betterAuth({
     }),
   ],
   user: {
+    // Company identity fields are server-controlled (input: false): Better Auth's own endpoints
+    // (sign-up, update-user) must never let a client set or change a CVR, company details or the
+    // crypto-only exemption. They are written only by our controllers after CVR/whitelist checks.
     additionalFields: {
-      cvr: {
-        type: "string",
-        required: false,
-      },
-      companyName: {
-        type: "string",
-        required: false,
-      },
-      addressStreet: {
-        type: "string",
-        required: false,
-      },
-      addressNumber: {
-        type: "string",
-        required: false,
-      },
-      postCode: {
-        type: "string",
-        required: false,
-      },
-      city: {
-        type: "string",
-        required: false,
-      },
-      mobileNo: {
-        type: "string",
-        required: false,
-      },
-      countryCode: {
-        type: "string",
-        required: false,
-      },
-      isCryptoOnly: {
-        type: "boolean",
-        defaultValue: false,
-        required: false,
-      },
-      role: {
-        type: "string",
-        defaultValue: "merchant",
-        required: false,
-        input: false,
-      },
+      cvr: { type: "string", required: false, input: false },
+      companyName: { type: "string", required: false, input: false },
+      addressStreet: { type: "string", required: false, input: false },
+      addressNumber: { type: "string", required: false, input: false },
+      postCode: { type: "string", required: false, input: false },
+      city: { type: "string", required: false, input: false },
+      mobileNo: { type: "string", required: false },
+      countryCode: { type: "string", required: false },
+      isCryptoOnly: { type: "boolean", defaultValue: false, required: false, input: false },
+      role: { type: "string", defaultValue: "merchant", required: false, input: false },
     },
   },
 });

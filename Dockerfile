@@ -21,6 +21,11 @@ COPY drizzle ./drizzle
 COPY server.js ./
 COPY src ./src
 
+# Writable, persistent storage for generated SAF-T exports (mounted as a volume in docker-compose).
+# The app runs as the non-root `node` user, so it must own this directory.
+ENV SAFT_STORAGE_DIR=/app/storage/saft-exports
+RUN mkdir -p /app/storage/saft-exports && chown -R node:node /app/storage
+
 # Use non-root user for security
 USER node
 

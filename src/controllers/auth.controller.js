@@ -84,18 +84,35 @@ export async function signupMerchant(req, res, next) {
         email: cleanEmail,
         password,
         name: name.trim(),
-        cvr,
-        companyName: isCrypto ? companyName || "Crypto Merchant" : resolvedCompanyName,
-        addressStreet: isCrypto ? addressStreet || "N/A" : addressStreet,
-        addressNumber: isCrypto ? addressNumber || "N/A" : addressNumber,
-        postCode: isCrypto ? postCode || "0000" : postCode,
-        city: isCrypto ? city || "Global" : city,
         mobileNo: mobileNo?.trim() || undefined,
         countryCode: countryCode?.trim().toUpperCase() || undefined,
-        isCryptoOnly: isCrypto,
       },
       headers: req.headers,
     });
+
+    // Company fields are server-controlled (input: false in Better Auth), so write them here,
+    // only after the CVR / whitelist checks above have passed.
+    let merchantUser;
+    try {
+      [merchantUser] = await db
+        .update(userTable)
+        .set({
+          cvr,
+          companyName: isCrypto ? companyName || "Crypto Merchant" : resolvedCompanyName,
+          addressStreet: isCrypto ? addressStreet || "N/A" : addressStreet,
+          addressNumber: isCrypto ? addressNumber || "N/A" : addressNumber,
+          postCode: isCrypto ? postCode || "0000" : postCode,
+          city: isCrypto ? city || "Global" : city,
+          isCryptoOnly: isCrypto,
+          updatedAt: new Date(),
+        })
+        .where(eq(userTable.id, userResult.user.id))
+        .returning();
+    } catch (linkErr) {
+      // e.g. a concurrent signup claimed the same CVR first: don't leave a half-created account behind.
+      await db.delete(userTable).where(eq(userTable.id, userResult.user.id)).catch(() => {});
+      throw linkErr;
+    }
 
     let otpSent = true;
     try {
@@ -119,7 +136,7 @@ export async function signupMerchant(req, res, next) {
       new ApiResponse(
         201,
         {
-          user: userResult.user,
+          user: merchantUser,
           requiresEmailOtpVerification: true,
           otpSent,
           isCryptoOnly: isCrypto,

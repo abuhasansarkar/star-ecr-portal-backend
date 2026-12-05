@@ -13,7 +13,7 @@ import { ApiError } from "./utils/ApiError.js";
 const app = express();
 
 // Respect reverse proxy headers (Docker / Nginx / Load Balancers) for accurate IP rate limiting
-app.set("trust proxy", 1);
+app.set("trust proxy", env.TRUST_PROXY);
 
 // 1. Security & CORS configuration
 app.use(
@@ -32,7 +32,7 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "Cookie"],
+    allowedHeaders: ["Content-Type", "Authorization", "Cookie", "Idempotency-Key"],
   })
 );
 
@@ -42,6 +42,8 @@ const authLimiter = rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
+  // Session checks run on every dashboard page load; they are not a brute-force target.
+  skip: (req) => req.method === "GET" && /^\/(get-session|me)\/?$/.test(req.path),
   message: {
     success: false,
     message: "Too many authentication requests, please try again later.",
@@ -97,6 +99,7 @@ app.use("/api/v1/auth/otp", otpLimiter);
 app.use("/api/v1/auth/password/reset-with-otp", otpLimiter);
 app.use("/api/v1/cvr", cvrLimiter);
 app.use("/api/v1/auth/check-cvr", cvrLimiter);
+app.use("/api/v1/auth/crypto-whitelist/check", cvrLimiter);
 app.use("/api/v1/staff/sessions/login", staffLoginLimiter);
 app.use("/api/v1/products", catalogWriteLimiter);
 app.use("/api/v1/categories", catalogWriteLimiter);
@@ -106,6 +109,12 @@ app.use("/api/auth", authLimiter);
 app.use("/api/v1/auth", authLimiter);
 
 // 3. Better Auth catch-all MUST be mounted BEFORE express.json()
+// Merchant accounts are created only through POST /api/v1/auth/signup-merchant, which verifies
+// the CVR (or crypto whitelist) server-side. Block Better Auth's raw email sign-up so it can't be
+// used to skip those checks. (Google OAuth users are onboarded via /complete-google-onboarding.)
+app.post("/api/auth/sign-up/email", (req, res, next) => {
+  next(new ApiError(404, "Use POST /api/v1/auth/signup-merchant to create a merchant account."));
+});
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
 // 4. Body parsers (only after Better Auth handler)

@@ -1,8 +1,10 @@
 import { db } from "../config/db.js";
-import { posRegisters, products, branches } from "../db/schema.js";
+import { posRegisters, products, branches, posTransactions, electronicJournalEvents } from "../db/schema.js";
 import { eq, and, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
+import { recordConfigAudit } from "../utils/audit.js";
+import { hasFiscalHistory } from "./branch.service.js";
 
 export async function getRegisterSyncStatus(merchantId) {
   const [registers, versionRow] = await Promise.all([
@@ -101,6 +103,14 @@ export async function recordRegisterHeartbeat(
     })
     .returning();
 
+  await recordConfigAudit(db, {
+    merchantId,
+    entityType: "pos_register",
+    entityId: created.id,
+    action: "create",
+    newValues: created,
+  });
+
   return created;
 }
 
@@ -130,15 +140,23 @@ export async function updateRegister(merchantId, id, { name, branchId, status, m
     .returning();
 
   if (!updated) throw new ApiError(404, "POS register not found.");
+  await recordConfigAudit(db, { merchantId, entityType: "pos_register", entityId: id, action: "update", newValues: updated });
   return updated;
 }
 
 export async function deleteRegister(merchantId, id) {
+  if (await hasFiscalHistory(merchantId, posTransactions.deviceId, electronicJournalEvents.deviceId, id)) {
+    throw new ApiError(
+      409,
+      "This POS register has sales or journal history and must be kept for compliance. Set its status to offline instead."
+    );
+  }
   const [deleted] = await db
     .delete(posRegisters)
     .where(and(eq(posRegisters.id, id), eq(posRegisters.merchantId, merchantId)))
     .returning({ id: posRegisters.id });
 
   if (!deleted) throw new ApiError(404, "POS register not found.");
+  await recordConfigAudit(db, { merchantId, entityType: "pos_register", entityId: id, action: "delete" });
   return { deleted: true, id: deleted.id };
 }

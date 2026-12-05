@@ -33,6 +33,8 @@ import {
   ackOutboundSync,
 } from "../services/transaction.service.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
+import { ApiError } from "../utils/ApiError.js";
+import { verifyJournalChain } from "../utils/journal.js";
 
 // Branches
 export async function handleListBranches(req, res, next) {
@@ -238,7 +240,20 @@ export async function handleGetTransaction(req, res, next) {
 
 export async function handleCreateTransaction(req, res, next) {
   try {
-    const item = await createPosTransaction(req.user.id, req.body);
+    const headerKey = req.get("Idempotency-Key")?.trim();
+    if (headerKey && headerKey.length > 64) {
+      throw new ApiError(400, "Idempotency-Key must be at most 64 characters.");
+    }
+    if (headerKey && req.body.clientTransactionId && headerKey !== req.body.clientTransactionId) {
+      throw new ApiError(400, "Idempotency-Key header and clientTransactionId must match when both are sent.");
+    }
+    const payload = { ...req.body, clientTransactionId: req.body.clientTransactionId || headerKey || undefined };
+    const { idempotentReplay, ...item } = await createPosTransaction(req.user.id, payload);
+    if (idempotentReplay) {
+      return res
+        .status(200)
+        .json(new ApiResponse(200, item, "Transaction already recorded for this idempotency key (no duplicate created)"));
+    }
     return res.status(201).json(new ApiResponse(201, item, "Transaction recorded successfully"));
   } catch (error) {
     next(error);
@@ -260,6 +275,17 @@ export async function handleListJournalEvents(req, res, next) {
   try {
     const items = await listElectronicJournalEvents(req.user.id, req.validated?.query || req.query);
     return res.status(200).json(new ApiResponse(200, items, "Electronic journal events retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleVerifyJournal(req, res, next) {
+  try {
+    const result = await verifyJournalChain(req.user.id);
+    return res
+      .status(200)
+      .json(new ApiResponse(200, result, result.valid ? "Electronic journal chain is intact" : "Electronic journal chain is BROKEN"));
   } catch (error) {
     next(error);
   }

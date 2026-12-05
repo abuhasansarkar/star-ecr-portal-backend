@@ -8,7 +8,9 @@ const __dirname = dirname(__filename);
 dotenv.config({ path: resolve(__dirname, "../../.env") });
 dotenv.config();
 
-const NODE_ENV = process.env.NODE_ENV || "development";
+// Fail safe: an unset NODE_ENV is treated as production, so a forgotten variable never
+// silently enables development behaviour (mock CVR data, OTP logging, LAN CORS origins).
+const NODE_ENV = process.env.NODE_ENV?.trim() || "production";
 const DEFAULT_DEV_SECRET = "starpay-dev-only-secret-change-before-production-32chars";
 const rawSecret = process.env.BETTER_AUTH_SECRET?.trim() || "";
 
@@ -92,7 +94,23 @@ export const env = {
   DEFAULT_TIMEZONE: process.env.DEFAULT_TIMEZONE?.trim() || "Europe/Copenhagen",
   DEFAULT_VAT_RATE_BPS: Number(process.env.DEFAULT_VAT_RATE_BPS) || 2500,
   SAFT_VERSION: process.env.SAFT_VERSION?.trim() || "1.0",
+  SAFT_STORAGE_DIR: process.env.SAFT_STORAGE_DIR?.trim() || resolve(process.cwd(), "storage", "saft-exports"),
+
+  // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
+  // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients
+  // spoof X-Forwarded-For and bypass per-IP rate limits.
+  TRUST_PROXY: Number.isInteger(Number(process.env.TRUST_PROXY)) ? Number(process.env.TRUST_PROXY || 0) : 0,
 };
+
+if (
+  NODE_ENV === "production" &&
+  env.CVR_API_BASE_URL.startsWith("http://") &&
+  (env.CVR_API_USER || env.CVR_API_TOKEN)
+) {
+  console.warn(
+    "[security] CVR_API_BASE_URL uses plain HTTP, so Virk credentials are sent unencrypted. Use an https:// endpoint if your Virk access supports it."
+  );
+}
 
 export function isAllowedOrigin(origin) {
   if (!origin) return true;

@@ -83,6 +83,10 @@ npm run db:studio
 npm run db:introspect
 ```
 
+> **Migrations are required.** The API refuses to start until `npm run db:migrate` has applied
+> every migration (including `0006_audit_hardening`, which adds append-only triggers on fiscal
+> tables). Schema changes are no longer made at app startup.
+
 ### 4. Start Development Server
 ```bash
 npm run dev
@@ -178,3 +182,37 @@ All standard Better Auth endpoints are mounted at `/api/auth/*`:
 - `POST /api/auth/sign-in/social`
 - `POST /api/auth/sign-out`
 - `GET /api/auth/get-session`
+
+---
+
+## 🔒 Integrity & Security Rules
+
+- **Merchant identity fields are server-controlled.** `cvr`, company/address fields and `isCryptoOnly`
+  are `input: false` in Better Auth, so they can't be set or changed via `/api/auth/*`. Better Auth's raw
+  `POST /api/auth/sign-up/email` is disabled; use `POST /api/v1/auth/signup-merchant`.
+- **Idempotent sales.** Send a client-generated `clientTransactionId` (body) or `Idempotency-Key`
+  (header) with `POST /api/v1/transactions`. A retry with the same key returns the original sale with
+  HTTP 200 instead of creating a duplicate.
+- **Catalog VAT is authoritative.** Sale lines that reference a `productId` cannot override `vatRate` /
+  `isTaxInclusive`. Changing a tax record's rate updates every linked product (and syncs it to POS).
+- **Danish cash rounding.** All-cash sales are rounded to the nearest 50 øre; the difference is stored in
+  `rounding` and `amountDue = grossAmount + rounding`.
+- **Training receipts** have their own receipt sequence, separate from real receipts.
+- **POS staff permissions are deny-by-default.** A role must explicitly grant `sale`, `refund`,
+  `discount` or `shiftClose` (`true`). Staff without a role are refused. Failed-PIN lockout is stored in
+  the database (5 attempts → 15 minutes).
+- **Fiscal records are append-only.** Database triggers block UPDATE/DELETE on sales, lines, payments
+  and the electronic journal (only `completed → refunded` is allowed). Merchants, branches and registers
+  with fiscal history cannot be deleted; deactivate them instead.
+- **Hash-chained electronic journal.** Every event stores `chain_seq`, `prev_hash` and a SHA-256 `hash`.
+  Check integrity with `GET /api/v1/compliance/journal/verify`.
+- **Configuration audit log** covers products, categories, taxes, revenue accounts, branches, POS
+  roles, staff accounts, payment methods and registers (password hashes are never logged).
+
+### New environment variables
+| Variable | Default | Purpose |
+|---|---|---|
+| `NODE_ENV` | `production` when unset | Fail-safe: development behaviour must be opted into |
+| `TRUST_PROXY` | `0` | Reverse-proxy hops to trust for client IPs (set `1` behind one LB/Nginx) |
+| `SAFT_STORAGE_DIR` | `./storage/saft-exports` | Persistent, writable directory for SAF-T XML files |
+

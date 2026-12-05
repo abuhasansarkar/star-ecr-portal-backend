@@ -15,9 +15,14 @@ export function parseMoneyInputToDkk(value) {
   if (!trimmed) return null;
 
   if (trimmed.includes(",") && trimmed.includes(".")) {
+    // Danish format: "1.234,50" (period = thousands, comma = decimal)
     trimmed = trimmed.replace(/\./g, "").replace(",", ".");
   } else if (trimmed.includes(",")) {
     trimmed = trimmed.replace(",", ".");
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(trimmed)) {
+    // Danish thousands separators without decimals: "1.000" = 1000, "12.500.000" = 12500000.
+    // (Amounts never carry exactly three decimals, so this is unambiguous for money input.)
+    trimmed = trimmed.replace(/\./g, "");
   }
 
   if (!/^-?\d+(\.\d{1,4})?$/.test(trimmed)) {
@@ -26,6 +31,15 @@ export function parseMoneyInputToDkk(value) {
 
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Danish cash rounding: totals paid in cash are rounded to the nearest 50 øre
+ * (0.01-0.24 down, 0.25-0.74 to 0.50, 0.75-0.99 up).
+ */
+export function roundToCashOre(ore) {
+  const sign = ore < 0 ? -1 : 1;
+  return sign * Math.round(Math.abs(ore) / 50) * 50;
 }
 
 export function dkkToOre(dkkValue) {

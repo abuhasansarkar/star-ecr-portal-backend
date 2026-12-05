@@ -1,6 +1,7 @@
 import { Router } from "express";
 import {
   handleListJournalEvents,
+  handleVerifyJournal,
   handleCreateSaftExport,
   handleListSaftExports,
   handleDownloadSaftExport,
@@ -19,6 +20,7 @@ const router = Router();
 router.use(requireAuth, requireCompletedMerchant);
 
 router.get("/journal", validate(journalQuerySchema), handleListJournalEvents);
+router.get("/journal/verify", handleVerifyJournal);
 router.get("/saft-exports", validate(complianceListQuerySchema), handleListSaftExports);
 router.post("/saft-exports", validate(createSaftExportSchema), handleCreateSaftExport);
 router.get("/saft-exports/:id/download", validate(ecrIdParamSchema), handleDownloadSaftExport);

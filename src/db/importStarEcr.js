@@ -21,13 +21,40 @@ import {
   posTransactions,
   transactionLines,
   transactionPayments,
-  electronicJournalEvents,
   saftExports,
   configAuditLogs,
   syncOutboundQueue,
 } from "./schema.js";
 import { eq, and, isNull } from "drizzle-orm";
 import { parseStarEcrSqlDump } from "./starEcrParser.js";
+import { appendJournalEvent } from "../utils/journal.js";
+import { lockMerchantCatalog } from "../services/catalogSync.js";
+
+const DEFAULT_ROLE_PERMISSIONS = {
+  manager: { sale: true, refund: true, discount: true, shiftClose: true },
+  cashier: { sale: true, refund: false, discount: false, shiftClose: true },
+};
+
+/**
+ * star_ecr stores free-form permission blobs (often not JSON). StarPay roles are deny-by-default,
+ * so translate them: keep valid JSON objects, otherwise fall back to sensible defaults by role name
+ * (unknown roles get sale + shift close only).
+ */
+function normalizeImportedPermissions(name, blob) {
+  try {
+    const parsed = JSON.parse(blob);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return JSON.stringify(parsed);
+  } catch {
+    // fall through to defaults
+  }
+  const preset = DEFAULT_ROLE_PERMISSIONS[String(name).trim().toLowerCase()] || {
+    sale: true,
+    refund: false,
+    discount: false,
+    shiftClose: true,
+  };
+  return JSON.stringify(preset);
+}
 
 function parseArgs(argv) {
   const args = {
@@ -256,6 +283,11 @@ export async function migrateStarEcrData(tables, options = {}) {
       if (!mId) throw new Error(`Missing mapped merchant for star_ecr client_id=${clientId}`);
       return mId;
     };
+
+    // Serialize with live catalog writers so POS sync versions stay commit-ordered.
+    for (const mId of new Set(clientIdToMerchantId.values())) {
+      await lockMerchantCatalog(tx, mId);
+    }
 
     const branchMap = new Map();
     for (const b of tables.branch || []) {
@@ -508,7 +540,7 @@ export async function migrateStarEcrData(tables, options = {}) {
           .values({
             merchantId,
             name,
-            permissionsBlob: r.permissions_blob || "{}",
+            permissionsBlob: normalizeImportedPermissions(name, r.permissions_blob),
           })
           .returning({ id: posRoles.id });
         roleMap.set(r.role_id, inserted.id);
@@ -612,8 +644,12 @@ export async function migrateStarEcrData(tables, options = {}) {
 
     const txMap = new Map();
     const skippedExistingTxIds = new Set();
-    const pendingOrigLinks = [];
-    for (const t of tables.pos_transaction || []) {
+    // Fiscal rows are append-only, so a refund's link to its original sale must be set at insert
+    // time: import original sales first, then refunds.
+    const sourceTxs = [...(tables.pos_transaction || [])].sort(
+      (a, b) => Number(Boolean(a.original_transaction_id)) - Number(Boolean(b.original_transaction_id))
+    );
+    for (const t of sourceTxs) {
       const merchantId = resolveMerchant(t.client_id);
       const receiptNumber = t.receipt_number ?? t.transaction_id;
       const [existingTx] = await tx
@@ -622,6 +658,7 @@ export async function migrateStarEcrData(tables, options = {}) {
         .where(
           and(
             eq(posTransactions.merchantId, merchantId),
+            eq(posTransactions.isTraining, Boolean(t.is_training)),
             eq(posTransactions.receiptNumber, receiptNumber)
           )
         )
@@ -648,26 +685,14 @@ export async function migrateStarEcrData(tables, options = {}) {
           totalVatAmountOre: decimalToOre(t.total_vat_amount),
           grossAmountOre: decimalToOre(t.gross_amount),
           status: t.status || "completed",
+          originalTransactionId: t.original_transaction_id ? txMap.get(t.original_transaction_id) || null : null,
           customerReference: t.customer_id !== null && t.customer_id !== undefined ? String(t.customer_id) : null,
           isTraining: Boolean(t.is_training),
         })
         .returning({ id: posTransactions.id });
 
       txMap.set(t.transaction_id, inserted.id);
-      if (t.original_transaction_id) {
-        pendingOrigLinks.push({ newId: inserted.id, oldOrigId: t.original_transaction_id });
-      }
       summary.imported.transactions++;
-    }
-
-    for (const link of pendingOrigLinks) {
-      const origUuid = txMap.get(link.oldOrigId);
-      if (origUuid) {
-        await tx
-          .update(posTransactions)
-          .set({ originalTransactionId: origUuid })
-          .where(eq(posTransactions.id, link.newId));
-      }
     }
 
     for (const l of tables.transaction_line || []) {
@@ -708,9 +733,14 @@ export async function migrateStarEcrData(tables, options = {}) {
       summary.imported.transactionPayments++;
     }
 
-    for (const ej of tables.electronic_journal_event || []) {
+    const sourceEvents = [...(tables.electronic_journal_event || [])].sort(
+      (a, b) =>
+        (toDateOrNull(a.event_datetime)?.getTime() || 0) - (toDateOrNull(b.event_datetime)?.getTime() || 0) ||
+        Number(a.event_id ?? 0) - Number(b.event_id ?? 0)
+    );
+    for (const ej of sourceEvents) {
       const merchantId = resolveMerchant(ej.client_id);
-      await tx.insert(electronicJournalEvents).values({
+      await appendJournalEvent(tx, {
         merchantId,
         branchId: ej.branch_id ? branchMap.get(ej.branch_id) || null : null,
         deviceId: ej.device_id ? deviceMap.get(ej.device_id) || null : null,

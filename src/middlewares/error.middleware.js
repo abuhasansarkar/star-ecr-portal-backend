@@ -19,7 +19,9 @@ const TEXT_STATUS_MAP = {
 function normalizeStatusCode(err) {
   const { code } = getPgError(err);
   if (code === "23505") return 409;
+  if (code === "23503" && String(err?.detail || err?.cause?.detail || "").includes("still referenced")) return 409;
   if (code === "23503" || code === "22P02") return 400;
+  if (code === "P0001" && String(err?.message || err?.cause?.message || "").includes("append-only")) return 409;
 
   if (typeof err?.status === "string" && TEXT_STATUS_MAP[err.status]) {
     return TEXT_STATUS_MAP[err.status];
@@ -36,6 +38,9 @@ function conflictMessageFromConstraint(constraint) {
   if (!constraint) return "A record with this value already exists.";
   if (constraint.includes("user_cvr_unique_idx")) return "A StarPay account is already registered for this CVR number.";
   if (constraint.includes("user_email_key")) return "An account with this email already exists.";
+  if (constraint.includes("pos_transactions_merchant_client_tx_idx")) {
+    return "A transaction with this idempotency key already exists.";
+  }
   if (constraint.includes("pos_transactions_merchant_receipt_idx")) {
     return "Receipt number conflict detected. Please retry the transaction.";
   }
@@ -58,24 +63,28 @@ export function errorHandler(err, req, res, next) {
   if (code === "23505") {
     message = conflictMessageFromConstraint(constraint);
   } else if (code === "23503") {
-    message = "Referenced resource does not exist.";
+    message = String(err?.detail || err?.cause?.detail || "").includes("still referenced")
+      ? "This record is still referenced by other data (for example sales or journal history) and cannot be deleted."
+      : "Referenced resource does not exist.";
+  } else if (statusCode === 409 && code === "P0001") {
+    message = "Fiscal records (sales, payments, journal) are append-only and cannot be changed or deleted.";
   } else if (code === "22P02") {
     message = "Invalid request data.";
   } else if (statusCode >= 500 && env.NODE_ENV === "production") {
     message = "Internal Server Error";
   }
 
-    const errors = Array.isArray(err?.errors) ? err.errors : [];
+  const errors = Array.isArray(err?.errors) ? err.errors : [];
 
-    if (statusCode >= 500) {
-      console.error("Internal Server Error:", err);
-    }
-
-    res.status(statusCode).json({
-      success: false,
-      statusCode,
-      message,
-      errors,
-      ...(env.NODE_ENV === "development" && { stack: err?.stack }),
-    });
+  if (statusCode >= 500) {
+    console.error("Internal Server Error:", err);
   }
+
+  res.status(statusCode).json({
+    success: false,
+    statusCode,
+    message,
+    errors,
+    ...(env.NODE_ENV === "development" && { stack: err?.stack }),
+  });
+}

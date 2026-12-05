@@ -7,8 +7,6 @@ import {
   branches,
   productPriceHistory,
   productChangeLogs,
-  configAuditLogs,
-  syncOutboundQueue,
 } from "../db/schema.js";
 import { eq, and, or, ilike, isNull, gt, inArray, asc, desc, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
@@ -24,6 +22,11 @@ import {
   parseMoneyInputToDkk,
 } from "../utils/pricing.js";
 import { ensureDefaultCatalogMeta } from "./catalogMeta.service.js";
+import {
+  lockMerchantCatalog,
+  recordPriceHistorySnapshot,
+  recordProductAuditAndSync,
+} from "./catalogSync.js";
 import {
   parseProductImportFile,
   parseSpreadsheetBoolean,
@@ -140,57 +143,6 @@ async function assertRevenueAccountOwned(executor, merchantId, revenueAccountId)
   if (!acct) {
     throw new ApiError(404, "Selected revenue account does not exist for this merchant.");
   }
-}
-
-async function recordPriceHistorySnapshot(tx, merchantId, productRow) {
-  const today = new Date().toISOString().slice(0, 10);
-  const metrics = calculateProductMetrics({
-    salePriceOre: productRow.salePriceOre,
-    purchasePriceOre: productRow.purchasePriceOre,
-    taxRateBps: productRow.taxRateBps,
-    isTaxInclusive: productRow.isTaxInclusive,
-  });
-
-  await tx
-    .update(productPriceHistory)
-    .set({ validTo: today })
-    .where(
-      and(
-        eq(productPriceHistory.merchantId, merchantId),
-        eq(productPriceHistory.productId, productRow.id),
-        isNull(productPriceHistory.validTo)
-      )
-    );
-
-  await tx.insert(productPriceHistory).values({
-    merchantId,
-    productId: productRow.id,
-    validFrom: today,
-    validTo: null,
-    priceExVatOre: metrics.netPriceOre,
-    priceInclVatOre: metrics.grossPriceOre,
-  });
-}
-
-async function recordProductAuditAndSync(tx, { merchantId, actorUserId, productRow, operation, previousState = null }) {
-  await tx.insert(configAuditLogs).values({
-    merchantId,
-    actorUserId,
-    entityType: "product",
-    entityId: productRow.id,
-    action: operation,
-    oldValues: previousState ? JSON.stringify(previousState) : null,
-    newValues: JSON.stringify(productRow),
-  });
-
-  await tx.insert(syncOutboundQueue).values({
-    merchantId,
-    entityType: "product",
-    entityId: productRow.id,
-    operation,
-    payload: JSON.stringify(productRow),
-    status: "pending",
-  });
 }
 
 function getSortColumn(sortBy) {
@@ -416,6 +368,7 @@ export async function listProductsByCategory(merchantId, categoryId, { includeIn
 
 export async function createProductsInCategory(merchantId, categoryId, items, actorUserId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     await assertCategoryOwned(tx, merchantId, categoryId);
 
     const [maxSeqRow] = await tx
@@ -505,6 +458,7 @@ export async function getProductPriceHistory(merchantId, productId) {
 
 export async function createProduct(merchantId, payload, actorUserId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     await assertBranchOwned(tx, merchantId, payload.branchId);
     await assertCategoryOwned(tx, merchantId, payload.categoryId);
     await assertRevenueAccountOwned(tx, merchantId, payload.revenueAccountId);
@@ -570,6 +524,7 @@ export async function createProduct(merchantId, payload, actorUserId) {
 
 export async function updateProduct(merchantId, productId, patch, actorUserId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const [existing] = await tx
       .select()
       .from(products)
@@ -663,6 +618,7 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
 
 export async function bulkUpdateProducts(merchantId, { productIds, operation }, actorUserId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const existingRows = await tx
       .select()
       .from(products)
@@ -807,6 +763,7 @@ function toRestorableFields(snapshot) {
 
 export async function undoLastChange(merchantId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const [lastLog] = await tx
       .select()
       .from(productChangeLogs)
@@ -954,6 +911,7 @@ export async function undoLastChange(merchantId) {
 
 export async function deleteProduct(merchantId, productId, { hard = false } = {}, actorUserId) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const [existing] = await tx
       .select()
       .from(products)
@@ -967,6 +925,10 @@ export async function deleteProduct(merchantId, productId, { hard = false } = {}
     }
 
     if (hard) {
+      // "Permanent" delete keeps a tombstone row instead of removing it physically:
+      // POS registers learn about the deletion through the version-based sync delta,
+      // and historical receipts/price history keep a valid product reference.
+      // It is not undoable: pending change logs for this product are closed.
       const now = new Date();
       await tx
         .update(productChangeLogs)
@@ -979,17 +941,26 @@ export async function deleteProduct(merchantId, productId, { hard = false } = {}
           )
         );
 
+      const [tombstone] = await tx
+        .update(products)
+        .set({
+          deletedAt: now,
+          isActive: false,
+          isStarred: false,
+          updatedAt: now,
+          version: sql`nextval('catalog_sync_version_seq')`,
+        })
+        .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
+        .returning();
+
       await recordProductAuditAndSync(tx, {
         merchantId,
         actorUserId,
-        productRow: { ...existing, deletedAt: now, isActive: false },
+        productRow: tombstone,
         operation: "delete",
         previousState: existing,
       });
 
-      await tx
-        .delete(products)
-        .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)));
       return { deleted: true, hard: true, id: productId };
     }
 
@@ -1406,6 +1377,7 @@ export async function importProductsFromSpreadsheet(
   }
 
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const createdCategoryNames = [];
     const createdCatMap = new Map();
     let nextCatSeq = existingCats.reduce((m, c) => Math.max(m, c.sequence || 0), 0) + 1;

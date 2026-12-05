@@ -4,6 +4,8 @@ import { eq, and, asc, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { taxRateToBps, bpsToTaxRate, serializeProduct } from "../utils/pricing.js";
 import { env } from "../config/env.js";
+import { recordConfigAudit } from "../utils/audit.js";
+import { lockMerchantCatalog, recordPriceHistorySnapshot, recordProductAuditAndSync } from "./catalogSync.js";
 
 function toSlug(name) {
   return name
@@ -195,6 +197,14 @@ export async function createCategory(
     })
     .returning();
 
+  await recordConfigAudit(db, {
+    merchantId,
+    entityType: "category",
+    entityId: created.id,
+    action: "create",
+    newValues: created,
+  });
+
   return { ...created, productCount: 0 };
 }
 
@@ -229,6 +239,14 @@ export async function updateCategory(merchantId, categoryId, patch) {
     throw new ApiError(404, "Category not found.");
   }
 
+  await recordConfigAudit(db, {
+    merchantId,
+    entityType: "category",
+    entityId: updated.id,
+    action: "update",
+    newValues: { ...patch, id: updated.id },
+  });
+
   return updated;
 }
 
@@ -262,9 +280,41 @@ export async function deleteCategory(merchantId, categoryId) {
     );
   }
 
+  const [tombstoneRef] = await db
+    .select({ id: products.id })
+    .from(products)
+    .where(and(eq(products.merchantId, merchantId), eq(products.categoryId, categoryId)))
+    .limit(1);
+
+  if (tombstoneRef) {
+    // Deleted products are kept as sync tombstones and still reference this category,
+    // so archive it instead: hide it and free its name/slug for reuse.
+    const suffix = categoryId.slice(0, 8);
+    const [archived] = await db
+      .update(productCategories)
+      .set({
+        isActive: false,
+        name: sql`LEFT(${productCategories.name}, 100) || ' (archived ' || ${suffix} || ')'`,
+        slug: sql`LEFT(${productCategories.slug}, 100) || '-archived-' || ${suffix}`,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(productCategories.id, categoryId), eq(productCategories.merchantId, merchantId)))
+      .returning();
+    await recordConfigAudit(db, {
+      merchantId,
+      entityType: "category",
+      entityId: categoryId,
+      action: "archive",
+      newValues: archived,
+    });
+    return { deleted: true, archived: true, id: categoryId };
+  }
+
   await db
     .delete(productCategories)
     .where(and(eq(productCategories.id, categoryId), eq(productCategories.merchantId, merchantId)));
+
+  await recordConfigAudit(db, { merchantId, entityType: "category", entityId: categoryId, action: "delete" });
 
   return { deleted: true, id: categoryId };
 }
@@ -303,12 +353,30 @@ export async function createTax(
         isActive,
       })
       .returning();
+    await recordConfigAudit(tx, {
+      merchantId,
+      entityType: "tax",
+      entityId: created.id,
+      action: "create",
+      newValues: created,
+    });
     return serializeTax(created);
   });
 }
 
 export async function updateTax(merchantId, taxId, patch) {
   return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
+
+    const [existing] = await tx
+      .select()
+      .from(taxes)
+      .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
+      .limit(1);
+    if (!existing) {
+      throw new ApiError(404, "Tax record not found.");
+    }
+
     if (patch.isDefault) {
       await tx.update(taxes).set({ isDefault: false }).where(eq(taxes.merchantId, merchantId));
     }
@@ -327,9 +395,44 @@ export async function updateTax(merchantId, taxId, patch) {
       .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
       .returning();
 
-    if (!updated) {
-      throw new ApiError(404, "Tax record not found.");
+    // Products store their effective VAT rate; keep linked products in step with the tax record
+    // so POS prices and VAT calculations change when the rate changes.
+    if (updated.rateBps !== existing.rateBps) {
+      const linked = await tx
+        .select()
+        .from(products)
+        .where(and(eq(products.merchantId, merchantId), eq(products.taxId, taxId), isNull(products.deletedAt)));
+
+      for (const prev of linked) {
+        const [productRow] = await tx
+          .update(products)
+          .set({
+            taxRateBps: updated.rateBps,
+            updatedAt: new Date(),
+            version: sql`nextval('catalog_sync_version_seq')`,
+          })
+          .where(eq(products.id, prev.id))
+          .returning();
+        await recordPriceHistorySnapshot(tx, merchantId, productRow);
+        await recordProductAuditAndSync(tx, {
+          merchantId,
+          actorUserId: merchantId,
+          productRow,
+          operation: "update",
+          previousState: prev,
+        });
+      }
     }
+
+    await recordConfigAudit(tx, {
+      merchantId,
+      entityType: "tax",
+      entityId: taxId,
+      action: "update",
+      oldValues: existing,
+      newValues: updated,
+    });
+
     return serializeTax(updated);
   });
 }
@@ -346,6 +449,7 @@ export async function deleteTax(merchantId, taxId) {
       throw new ApiError(404, "Tax record not found.");
     }
 
+    await lockMerchantCatalog(tx, merchantId);
     await tx
       .update(products)
       .set({
@@ -356,6 +460,7 @@ export async function deleteTax(merchantId, taxId) {
       .where(and(eq(products.merchantId, merchantId), eq(products.taxId, taxId)));
 
     await tx.delete(taxes).where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)));
+    await recordConfigAudit(tx, { merchantId, entityType: "tax", entityId: taxId, action: "delete" });
 
     return { deleted: true, id: taxId };
   });
@@ -390,6 +495,13 @@ export async function createRevenueAccount(merchantId, { code, name, isDefault =
         isActive,
       })
       .returning();
+    await recordConfigAudit(tx, {
+      merchantId,
+      entityType: "revenue_account",
+      entityId: created.id,
+      action: "create",
+      newValues: created,
+    });
     return created;
   });
 }
@@ -417,6 +529,13 @@ export async function updateRevenueAccount(merchantId, accountId, patch) {
     if (!updated) {
       throw new ApiError(404, "Revenue account not found.");
     }
+    await recordConfigAudit(tx, {
+      merchantId,
+      entityType: "revenue_account",
+      entityId: updated.id,
+      action: "update",
+      newValues: updated,
+    });
     return updated;
   });
 }
@@ -433,6 +552,7 @@ export async function deleteRevenueAccount(merchantId, accountId) {
       throw new ApiError(404, "Revenue account not found.");
     }
 
+    await lockMerchantCatalog(tx, merchantId);
     await tx
       .update(products)
       .set({
@@ -445,6 +565,8 @@ export async function deleteRevenueAccount(merchantId, accountId) {
     await tx
       .delete(revenueAccounts)
       .where(and(eq(revenueAccounts.id, accountId), eq(revenueAccounts.merchantId, merchantId)));
+
+    await recordConfigAudit(tx, { merchantId, entityType: "revenue_account", entityId: accountId, action: "delete" });
 
     return { deleted: true, id: accountId };
   });

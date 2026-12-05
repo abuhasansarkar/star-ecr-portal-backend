@@ -43,6 +43,13 @@
       "when": 1796046819592,
       "tag": "0005_lean_tag",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796454054826,
+      "tag": "0006_audit_hardening",
+      "breakpoints": true
     }
   ]
 }

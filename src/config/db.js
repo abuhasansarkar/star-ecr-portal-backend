@@ -42,46 +42,34 @@ export async function checkDatabaseHealth() {
 }
 
 /**
- * Initializes required tables that are outside Better Auth's standard schema,
- * such as the pre-approved crypto merchant whitelist.
+ * Verifies the database schema is migrated before the API starts serving traffic.
+ * Schema changes belong in Drizzle migrations (`npm run db:migrate`), never in app startup code.
+ * In development only, pre-approves a local test email for the crypto-only signup flow.
  */
 export async function initializeDatabase() {
   const client = await pool.connect();
   try {
-    // 1. Create crypto whitelist table (PostgreSQL syntax)
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS crypto_whitelist (
-        id SERIAL PRIMARY KEY,
-        email VARCHAR(255) UNIQUE NOT NULL,
-        merchant_name VARCHAR(255),
-        is_active BOOLEAN DEFAULT TRUE,
-        notes TEXT,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    const { rows } = await client.query(`
+      SELECT
+        to_regclass('public.crypto_whitelist') IS NOT NULL AS has_whitelist,
+        EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'electronic_journal_events' AND column_name = 'hash'
+        ) AS has_latest_migration;
+    `);
+    const { has_whitelist: hasWhitelist, has_latest_migration: hasLatestMigration } = rows[0];
+    if (!hasWhitelist || !hasLatestMigration) {
+      throw new Error(
+        "Database schema is not up to date. Run `npm run db:migrate` (or `npm run docker:migrate`) before starting the API."
       );
-    `);
+    }
 
-    // 2. Ensure newly added merchant user columns exist on pre-existing databases
-    await client.query(`
-      DO $$
-      BEGIN
-        IF to_regclass('public."user"') IS NOT NULL THEN
-          ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "mobileNo" text;
-          ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "countryCode" varchar(2);
-        END IF;
-      END $$;
-    `);
-
-    // 3. Pre-seed default authorized crypto merchants if table is empty
-    const { rowCount } = await client.query("SELECT id FROM crypto_whitelist LIMIT 1;");
-    if (rowCount === 0) {
-      await client.query(`
-        INSERT INTO crypto_whitelist (email, merchant_name, notes)
-        VALUES 
-          ('crypto@starpay.com', 'StarPay Crypto Ventures', 'Default authorized crypto merchant'),
-          ('merchant@binance.com', 'Binance Merchant Partner', 'Pre-approved crypto merchant');
-      `);
-      console.log("Initialized crypto_whitelist table in PostgreSQL with default pre-approved entries.");
+    if (env.NODE_ENV === "development") {
+      await client.query(
+        `INSERT INTO crypto_whitelist (email, merchant_name, notes)
+         VALUES ('crypto@starpay.com', 'StarPay Crypto (dev)', 'Development-only test entry')
+         ON CONFLICT (email) DO NOTHING;`
+      );
     }
   } finally {
     client.release();

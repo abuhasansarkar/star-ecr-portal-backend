@@ -6,21 +6,26 @@ import { auth } from "../src/config/auth.js";
 const PORT = 5057;
 let server;
 
+// Company fields are server-controlled (input: false), so tests set them directly in the DB,
+// exactly as the signup controller does after CVR verification.
+async function setMerchantCompany(email, { cvr, companyName, addressStreet, addressNumber, postCode, city }) {
+  await executeQuery(
+    `UPDATE "user" SET cvr = $1, "companyName" = $2, "addressStreet" = $3, "addressNumber" = $4,
+       "postCode" = $5, city = $6, "isCryptoOnly" = $7 WHERE LOWER(email) = $8;`,
+    [cvr ?? null, companyName ?? null, addressStreet ?? null, addressNumber ?? null, postCode ?? null, city ?? null,
+     cvr === "00000000", email.toLowerCase()]
+  );
+}
+
 async function createVerifiedMerchant({ email, password, name, cvr }) {
-  await auth.api.signUpEmail({
+  const result = await auth.api.signUpEmail({
     body: {
       email,
       password,
       name,
-      cvr,
-      companyName: "Copenhagen Flagship Cafe",
-      addressStreet: "Vestergade",
-      addressNumber: "12",
-      postCode: "8000",
-      city: "Aarhus C",
-      isCryptoOnly: cvr === "00000000",
     },
   });
+  await setMerchantCompany(email, { cvr, companyName: "Copenhagen Flagship Cafe", addressStreet: "Vestergade", addressNumber: "12", postCode: "8000", city: "Aarhus C" });
 
   await executeQuery('UPDATE "user" SET "emailVerified" = true WHERE LOWER(email) = $1;', [
     email.toLowerCase(),
@@ -243,6 +248,77 @@ async function runEcrTests() {
     });
     assert(reverseRefundRes.status === 400, "Refunding a Refund Transaction Rejected (400)");
 
+    // 7b. Idempotency: the same clientTransactionId never records a second sale
+    const idemKey = `idem-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const idemBody = JSON.stringify({
+      clientTransactionId: idemKey,
+      lines: [{ productId: prodRes.data.id, quantity: 1 }],
+      payments: [{ paymentMethodCode: "CARD", amount: 50 }],
+    });
+    const idemFirst = await fetch(`${BASE_URL}/api/v1/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: idemBody,
+    });
+    const idemFirstJson = await idemFirst.json();
+    const idemSecond = await fetch(`${BASE_URL}/api/v1/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "Idempotency-Key": idemKey },
+      body: idemBody,
+    });
+    const idemSecondJson = await idemSecond.json();
+    assert(
+      idemFirst.status === 201 &&
+        idemSecond.status === 200 &&
+        idemSecondJson.data.id === idemFirstJson.data.id &&
+        idemSecondJson.data.receiptNumber === idemFirstJson.data.receiptNumber,
+      "Idempotent Retry Returns Original Sale Instead of Duplicating (200)"
+    );
+
+    // 7c. VAT settings of catalog products cannot be overridden on a sale line
+    const vatOverride = await fetch(`${BASE_URL}/api/v1/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        lines: [{ productId: prodRes.data.id, quantity: 1, vatRate: 0 }],
+        payments: [{ paymentMethodCode: "CARD", amount: 50 }],
+      }),
+    });
+    assert(vatOverride.status === 400, "Product-Line VAT Override Rejected (400)");
+
+    // 7d. Danish cash rounding: 10.13 DKK paid in cash -> amount due 10.00, rounding -0.13
+    const roundingRes = await fetch(`${BASE_URL}/api/v1/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        lines: [{ productName: "Open item", quantity: 1, unitPrice: 10.13, vatRate: 25 }],
+        payments: [{ paymentMethodCode: "CASH", amount: 20 }],
+      }),
+    }).then((r) => r.json());
+    assert(
+      roundingRes.success &&
+        roundingRes.data.grossAmount === 10.13 &&
+        roundingRes.data.rounding === -0.13 &&
+        roundingRes.data.amountDue === 10 &&
+        roundingRes.data.payments.some((p) => p.isChange && p.amount === -10),
+      "All-Cash Sale Applies 50 øre Cash Rounding"
+    );
+
+    // 7e. Training receipts use their own numbering
+    const trainingRes = await fetch(`${BASE_URL}/api/v1/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie },
+      body: JSON.stringify({
+        isTraining: true,
+        lines: [{ productId: prodRes.data.id, quantity: 1 }],
+        payments: [{ paymentMethodCode: "CARD", amount: 50 }],
+      }),
+    }).then((r) => r.json());
+    assert(
+      trainingRes.success && trainingRes.data.isTraining === true && trainingRes.data.receiptNumber === 1,
+      "Training Sale Uses Separate Receipt Sequence"
+    );
+
     // Cross-tenant IDOR check on branchId in shift open
     const otherEmail = `ecr_other_${ts}@starpay.dk`;
     createdEmails.push(otherEmail);
@@ -317,6 +393,22 @@ async function runEcrTests() {
         eventTypes.has("STAFF_LOGOUT"),
       "Electronic Journal Recorded Full Lifecycle Events"
     );
+
+    const verifyRes = await fetch(`${BASE_URL}/api/v1/compliance/journal/verify`, {
+      headers: { Cookie: cookie },
+    }).then((r) => r.json());
+    assert(
+      verifyRes.success && verifyRes.data.valid === true && verifyRes.data.checkedEvents >= 6,
+      "Electronic Journal Hash Chain Verifies Intact"
+    );
+
+    const tamper = await executeQuery(
+      "UPDATE electronic_journal_events SET data = 'tampered' WHERE id = (SELECT MAX(id) FROM electronic_journal_events);"
+    ).then(
+      () => "updated",
+      (err) => err.message
+    );
+    assert(String(tamper).includes("append-only"), "Database Blocks Tampering With Journal Events (append-only)");
 
     const saftRes = await fetch(`${BASE_URL}/api/v1/compliance/saft-exports`, {
       method: "POST",

@@ -33,20 +33,26 @@ async function ensureDemoMerchant() {
       email: DEMO_EMAIL,
       password: DEMO_PASSWORD,
       name: "Mads M.",
-      cvr: effectiveCvr,
-      companyName: "Copenhagen Flagship Cafe",
-      addressStreet: "Vestergade",
-      addressNumber: "12",
-      postCode: "8000",
-      city: "Aarhus C",
-      isCryptoOnly: effectiveCvr === "00000000",
     },
   });
 
-  await executeQuery('UPDATE "user" SET "emailVerified" = true, role = $1 WHERE id = $2;', [
-    "admin",
-    created.user.id,
-  ]);
+  // Company fields are server-controlled (input: false in Better Auth), so set them directly.
+  await executeQuery(
+    `UPDATE "user" SET "emailVerified" = true, role = $1, cvr = $2, "companyName" = $3,
+       "addressStreet" = $4, "addressNumber" = $5, "postCode" = $6, city = $7, "isCryptoOnly" = $8
+     WHERE id = $9;`,
+    [
+      "admin",
+      effectiveCvr,
+      "Copenhagen Flagship Cafe",
+      "Vestergade",
+      "12",
+      "8000",
+      "Aarhus C",
+      effectiveCvr === "00000000",
+      created.user.id,
+    ]
+  );
 
   return created.user;
 }

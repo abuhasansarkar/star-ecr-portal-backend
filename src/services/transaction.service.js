@@ -16,14 +16,23 @@ import {
   transactionPayments,
   electronicJournalEvents,
   saftExports,
+  shifts,
   configAuditLogs,
   syncOutboundQueue,
 } from "../db/schema.js";
 import { eq, and, gte, lte, desc, asc, inArray, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
-import { dkkToOre, oreToDkk, taxRateToBps, bpsToTaxRate, calculateProductMetrics } from "../utils/pricing.js";
+import {
+  dkkToOre,
+  oreToDkk,
+  taxRateToBps,
+  bpsToTaxRate,
+  calculateProductMetrics,
+  roundToCashOre,
+} from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
+import { appendJournalEvent } from "../utils/journal.js";
 import { ensureDefaultPaymentMethods, assertStaffRolePermission } from "./branch.service.js";
 
 function serializeTransaction(txRow, lines = undefined, payments = undefined) {
@@ -39,6 +48,9 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
     netAmount: oreToDkk(txRow.netAmountOre),
     totalVatAmount: oreToDkk(txRow.totalVatAmountOre),
     grossAmount: oreToDkk(txRow.grossAmountOre),
+    rounding: oreToDkk(txRow.roundingOre || 0),
+    amountDue: oreToDkk(txRow.grossAmountOre + (txRow.roundingOre || 0)),
+    clientTransactionId: txRow.clientTransactionId ?? null,
     status: txRow.status,
     originalTransactionId: txRow.originalTransactionId,
     customerReference: txRow.customerReference,
@@ -77,13 +89,45 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
   return result;
 }
 
-async function nextReceiptNumber(tx, merchantId) {
+async function lockMerchantReceipts(tx, merchantId) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('receipt_seq:' || ${merchantId}))`);
+}
+
+/**
+ * Next gap-free receipt number. Training receipts have their own sequence so they never
+ * consume (or leave gaps in) the real fiscal receipt numbering.
+ */
+async function nextReceiptNumber(tx, merchantId, isTraining) {
+  await lockMerchantReceipts(tx, merchantId);
   const [maxReceiptRow] = await tx
     .select({ maxNo: sql`COALESCE(MAX(${posTransactions.receiptNumber}), 0)::int` })
     .from(posTransactions)
-    .where(eq(posTransactions.merchantId, merchantId));
+    .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.isTraining, Boolean(isTraining))));
   return (maxReceiptRow?.maxNo || 0) + 1;
+}
+
+async function loadTransactionDetail(executor, txRow) {
+  const [lines, payments] = await Promise.all([
+    executor
+      .select()
+      .from(transactionLines)
+      .where(eq(transactionLines.transactionId, txRow.id))
+      .orderBy(asc(transactionLines.sequenceNo)),
+    executor.select().from(transactionPayments).where(eq(transactionPayments.transactionId, txRow.id)),
+  ]);
+  return serializeTransaction(txRow, lines, payments);
+}
+
+async function assertShiftOpen(tx, merchantId, shiftId) {
+  if (!shiftId) return;
+  const [shiftRow] = await tx
+    .select({ endTime: shifts.endTime })
+    .from(shifts)
+    .where(and(eq(shifts.id, shiftId), eq(shifts.merchantId, merchantId)))
+    .limit(1);
+  if (shiftRow?.endTime) {
+    throw new ApiError(409, "Selected shift is already closed. Open a new shift before recording sales.");
+  }
 }
 
 async function validateActiveStaffSession(tx, merchantId, staffSessionId, staffUserId, deviceId) {
@@ -113,6 +157,25 @@ export async function createPosTransaction(merchantId, payload) {
   await ensureDefaultPaymentMethods(merchantId);
 
   return db.transaction(async (tx) => {
+    // Serialize per merchant first so the idempotency check and receipt numbering are race-free.
+    await lockMerchantReceipts(tx, merchantId);
+
+    if (payload.clientTransactionId) {
+      const [existingTx] = await tx
+        .select()
+        .from(posTransactions)
+        .where(
+          and(
+            eq(posTransactions.merchantId, merchantId),
+            eq(posTransactions.clientTransactionId, payload.clientTransactionId)
+          )
+        )
+        .limit(1);
+      if (existingTx) {
+        return { ...(await loadTransactionDetail(tx, existingTx)), idempotentReplay: true };
+      }
+    }
+
     await assertMerchantRefsOwned(tx, merchantId, {
       branchId: payload.branchId,
       deviceId: payload.deviceId,
@@ -128,6 +191,7 @@ export async function createPosTransaction(merchantId, payload) {
       payload.staffUserId,
       payload.deviceId
     );
+    await assertShiftOpen(tx, merchantId, payload.shiftId);
 
     if (payload.staffUserId) {
       await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "sale");
@@ -166,6 +230,13 @@ export async function createPosTransaction(merchantId, payload) {
       const dbProduct = line.productId ? productMap.get(line.productId) : null;
       if (line.productId && !dbProduct) {
         throw new ApiError(404, `Product ${line.productId} not found for this merchant.`);
+      }
+
+      if (dbProduct && (line.vatRate !== undefined || line.isTaxInclusive !== undefined)) {
+        throw new ApiError(
+          400,
+          `Line ${i + 1}: VAT settings for catalog products come from the product and cannot be overridden on the sale.`
+        );
       }
 
       const productName = line.productName || dbProduct?.name;
@@ -258,28 +329,36 @@ export async function createPosTransaction(merchantId, payload) {
       });
     }
 
-    if (totalTenderedOre < totalGrossOre) {
+    // Danish cash rounding applies when the whole sale is settled with cash (non-digital) tenders.
+    const isAllCash = computedPayments.every((p) => methodById.get(p.paymentMethodId)?.isDigital === false);
+    const roundingOre = isAllCash ? roundToCashOre(totalGrossOre) - totalGrossOre : 0;
+    const amountDueOre = totalGrossOre + roundingOre;
+
+    if (totalTenderedOre < amountDueOre) {
       throw new ApiError(
         400,
-        `Payment total (${oreToDkk(totalTenderedOre)}) is less than transaction gross amount (${oreToDkk(totalGrossOre)}).`
+        `Payment total (${oreToDkk(totalTenderedOre)}) is less than the amount due (${oreToDkk(amountDueOre)}${
+          roundingOre !== 0 ? `, including ${oreToDkk(roundingOre)} cash rounding` : ""
+        }).`
       );
     }
 
-    if (totalTenderedOre > totalGrossOre) {
+    if (totalTenderedOre > amountDueOre) {
       const cashMethod = methodByCode.get("CASH") || merchantMethods.find((m) => !m.isDigital);
       if (!cashMethod) {
         throw new ApiError(400, "Cannot return cash change without an active non-digital cash payment method.");
       }
       computedPayments.push({
         paymentMethodId: cashMethod.id,
-        amountOre: -(totalTenderedOre - totalGrossOre),
+        amountOre: -(totalTenderedOre - amountDueOre),
         currency: env.DEFAULT_CURRENCY,
         externalReference: null,
         isChange: true,
       });
     }
 
-    const receiptNumber = await nextReceiptNumber(tx, merchantId);
+    const isTraining = payload.isTraining ?? false;
+    const receiptNumber = await nextReceiptNumber(tx, merchantId, isTraining);
 
     const [createdTx] = await tx
       .insert(posTransactions)
@@ -294,9 +373,11 @@ export async function createPosTransaction(merchantId, payload) {
         netAmountOre: totalNetOre,
         totalVatAmountOre: totalVatOre,
         grossAmountOre: totalGrossOre,
+        roundingOre,
+        clientTransactionId: payload.clientTransactionId ?? null,
         status: "completed",
         customerReference: payload.customerReference ?? null,
-        isTraining: payload.isTraining ?? false,
+        isTraining,
       })
       .returning();
 
@@ -310,7 +391,7 @@ export async function createPosTransaction(merchantId, payload) {
       .values(computedPayments.map((p) => ({ ...p, transactionId: createdTx.id })))
       .returning();
 
-    await tx.insert(electronicJournalEvents).values({
+    await appendJournalEvent(tx, {
       merchantId,
       branchId: createdTx.branchId,
       deviceId: createdTx.deviceId,
@@ -318,11 +399,12 @@ export async function createPosTransaction(merchantId, payload) {
       staffSessionId: createdTx.staffSessionId,
       eventType: createdTx.isTraining ? "TRAINING_SALE" : "SALE",
       transactionId: createdTx.id,
-      data: JSON.stringify({
+      data: {
         receiptNumber,
         grossAmount: oreToDkk(totalGrossOre),
         vatAmount: oreToDkk(totalVatOre),
-      }),
+        rounding: oreToDkk(roundingOre),
+      },
     });
 
     return serializeTransaction(createdTx, insertedLines, insertedPayments);
@@ -346,6 +428,8 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       payload.staffUserId,
       payload.deviceId
     );
+
+    await assertShiftOpen(tx, merchantId, payload.shiftId);
 
     if (payload.staffUserId) {
       await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "refund");
@@ -374,7 +458,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       .from(transactionPayments)
       .where(eq(transactionPayments.transactionId, orig.id));
 
-    const receiptNumber = await nextReceiptNumber(tx, merchantId);
+    const receiptNumber = await nextReceiptNumber(tx, merchantId, orig.isTraining);
 
     const [refundTx] = await tx
       .insert(posTransactions)
@@ -389,6 +473,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         netAmountOre: -orig.netAmountOre,
         totalVatAmountOre: -orig.totalVatAmountOre,
         grossAmountOre: -orig.grossAmountOre,
+        roundingOre: -(orig.roundingOre || 0),
         status: "completed",
         originalTransactionId: orig.id,
         customerReference: orig.customerReference,
@@ -433,20 +518,20 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       )
       .returning();
 
-    await tx.insert(electronicJournalEvents).values({
+    await appendJournalEvent(tx, {
       merchantId,
       branchId: refundTx.branchId,
       deviceId: refundTx.deviceId,
       staffUserId: refundTx.staffUserId,
       staffSessionId: refundTx.staffSessionId,
-      eventType: "REFUND",
+      eventType: refundTx.isTraining ? "TRAINING_REFUND" : "REFUND",
       transactionId: refundTx.id,
-      data: JSON.stringify({
+      data: {
         originalTransactionId: orig.id,
         originalReceiptNumber: orig.receiptNumber,
         refundReceiptNumber: receiptNumber,
         reason: payload.reason || null,
-      }),
+      },
     });
 
     return serializeTransaction(refundTx, refundLines, refundPayments);
@@ -476,9 +561,10 @@ export async function listPosTransactions(merchantId, filters) {
     db
       .select({
         count: sql`COUNT(*)::int`,
-        totalNetOre: sql`COALESCE(SUM(${posTransactions.netAmountOre}), 0)::int`,
-        totalVatOre: sql`COALESCE(SUM(${posTransactions.totalVatAmountOre}), 0)::int`,
-        totalGrossOre: sql`COALESCE(SUM(${posTransactions.grossAmountOre}), 0)::int`,
+        // bigint: a merchant's period total easily exceeds the 32-bit int range (~21.4M DKK).
+        totalNetOre: sql`COALESCE(SUM(${posTransactions.netAmountOre}), 0)::bigint`,
+        totalVatOre: sql`COALESCE(SUM(${posTransactions.totalVatAmountOre}), 0)::bigint`,
+        totalGrossOre: sql`COALESCE(SUM(${posTransactions.grossAmountOre}), 0)::bigint`,
       })
       .from(posTransactions)
       .where(and(...conditions, eq(posTransactions.isTraining, false))),
@@ -496,9 +582,9 @@ export async function listPosTransactions(merchantId, filters) {
     },
     summary: {
       transactionCount: s.count,
-      totalNetAmount: oreToDkk(s.totalNetOre),
-      totalVatAmount: oreToDkk(s.totalVatOre),
-      totalGrossAmount: oreToDkk(s.totalGrossOre),
+      totalNetAmount: oreToDkk(Number(s.totalNetOre)),
+      totalVatAmount: oreToDkk(Number(s.totalVatOre)),
+      totalGrossAmount: oreToDkk(Number(s.totalGrossOre)),
     },
   };
 }
@@ -512,16 +598,7 @@ export async function getPosTransactionById(merchantId, transactionId) {
 
   if (!txRow) throw new ApiError(404, "Transaction not found.");
 
-  const [lines, payments] = await Promise.all([
-    db
-      .select()
-      .from(transactionLines)
-      .where(eq(transactionLines.transactionId, txRow.id))
-      .orderBy(asc(transactionLines.sequenceNo)),
-    db.select().from(transactionPayments).where(eq(transactionPayments.transactionId, txRow.id)),
-  ]);
-
-  return serializeTransaction(txRow, lines, payments);
+  return loadTransactionDetail(db, txRow);
 }
 
 // ---------------- Compliance & Outbound Sync ----------------
@@ -544,7 +621,7 @@ export async function listElectronicJournalEvents(merchantId, filters) {
   return rows;
 }
 
-const SAFT_EXPORT_DIR = path.resolve(process.cwd(), "storage", "saft-exports");
+const SAFT_EXPORT_DIR = path.resolve(env.SAFT_STORAGE_DIR);
 
 function escapeXml(value) {
   return String(value ?? "")
@@ -656,6 +733,7 @@ function buildSaftXml({
         <NetTotal>${formatXmlAmount(t.netAmountOre)}</NetTotal>
         <VatTotal>${formatXmlAmount(t.totalVatAmountOre)}</VatTotal>
         <GrossTotal>${formatXmlAmount(t.grossAmountOre)}</GrossTotal>
+        <CashRounding>${formatXmlAmount(t.roundingOre || 0)}</CashRounding>
 ${linesXml}
 ${paymentsXml}
       </CashTransaction>`;
@@ -820,10 +898,25 @@ export async function generateSaftExport(merchantId, { branchId = null, deviceId
       generatedAt,
       generatedByUserId: actorUserId,
       fileHash,
-      filePath: `storage/saft-exports/${filename}`,
+      filePath: filename,
       summaryJson,
     })
     .returning();
+
+  await appendJournalEvent(db, {
+    merchantId,
+    branchId,
+    deviceId,
+    eventType: "SAFT_EXPORT",
+    data: {
+      exportId: created.id,
+      exportType,
+      periodStart: start.toISOString(),
+      periodEnd: end.toISOString(),
+      transactionCount: txs.length,
+      fileHash,
+    },
+  });
 
   return created;
 }

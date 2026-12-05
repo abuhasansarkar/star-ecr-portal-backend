@@ -186,11 +186,8 @@ export async function lookupCvr(cvr) {
     };
   }
 
-  let baseUrl = env.CVR_API_BASE_URL;
-  if (baseUrl.startsWith("https://distribution.virk.dk")) {
-    baseUrl = baseUrl.replace("https://", "http://");
-  }
-  const searchUrl = `${baseUrl}/cvr-permanent/virksomhed/_search`;
+  // Use the configured scheme as-is (no forced HTTPS->HTTP downgrade of the credentialed request).
+  const searchUrl = `${env.CVR_API_BASE_URL}/cvr-permanent/virksomhed/_search`;
   const authHeader = buildVirkAuthHeader();
 
   if (env.NODE_ENV !== "production" && env.ENABLE_MOCK_CVR && MOCK_CVR_DATA[cleanCvr]) {

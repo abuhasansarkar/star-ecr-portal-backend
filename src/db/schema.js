@@ -416,6 +416,8 @@ export const posStaffAccounts = pgTable(
     username: varchar("username", { length: 50 }).notNull(),
     passwordHash: varchar("password_hash", { length: 200 }).notNull(),
     active: boolean("active").default(true).notNull(),
+    failedLoginCount: integer("failed_login_count").default(0).notNull(),
+    lockedUntil: timestamp("locked_until", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
@@ -508,9 +510,10 @@ export const posTransactions = pgTable(
   "pos_transactions",
   {
     id: uuid("id").defaultRandom().primaryKey(),
+    // Fiscal records must outlive the account: block user deletion while sales exist.
     merchantId: text("merchant_id")
       .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
+      .references(() => user.id, { onDelete: "restrict" }),
     branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
     deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
     staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "set null" }),
@@ -523,6 +526,10 @@ export const posTransactions = pgTable(
     netAmountOre: integer("net_amount_ore").notNull(),
     totalVatAmountOre: integer("total_vat_amount_ore").notNull(),
     grossAmountOre: integer("gross_amount_ore").notNull(),
+    // Danish cash rounding (nearest 50 øre) applied on all-cash sales; amount due = gross + rounding.
+    roundingOre: integer("rounding_ore").default(0).notNull(),
+    // Client-generated idempotency key so POS retries never record the same sale twice.
+    clientTransactionId: varchar("client_transaction_id", { length: 64 }),
     status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | refunded | voided
     originalTransactionId: uuid("original_transaction_id"),
     customerReference: varchar("customer_reference", { length: 64 }),
@@ -532,7 +539,11 @@ export const posTransactions = pgTable(
       .notNull(),
   },
   (table) => [
-    uniqueIndex("pos_transactions_merchant_receipt_idx").on(table.merchantId, table.receiptNumber),
+    // Training receipts use their own numbering so real receipt numbers stay gap-free.
+    uniqueIndex("pos_transactions_merchant_receipt_idx").on(table.merchantId, table.isTraining, table.receiptNumber),
+    uniqueIndex("pos_transactions_merchant_client_tx_idx")
+      .on(table.merchantId, table.clientTransactionId)
+      .where(sql`client_transaction_id IS NOT NULL`),
     index("pos_transactions_merchant_dt_idx").on(table.merchantId, table.transactionDatetime),
   ]
 );
@@ -543,7 +554,7 @@ export const transactionLines = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     merchantId: text("merchant_id")
       .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
+      .references(() => user.id, { onDelete: "restrict" }),
     transactionId: uuid("transaction_id")
       .notNull()
       .references(() => posTransactions.id, { onDelete: "cascade" }),
@@ -590,22 +601,29 @@ export const electronicJournalEvents = pgTable(
   "electronic_journal_events",
   {
     id: serial("id").primaryKey(),
+    // Append-only & hash-chained (see migration trigger). References never cascade or null out.
     merchantId: text("merchant_id")
       .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
-    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
-    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
-    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "set null" }),
-    staffSessionId: uuid("staff_session_id").references(() => posStaffSessions.id, { onDelete: "set null" }),
+      .references(() => user.id, { onDelete: "restrict" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "restrict" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "restrict" }),
+    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "restrict" }),
+    staffSessionId: uuid("staff_session_id").references(() => posStaffSessions.id, { onDelete: "restrict" }),
     eventDatetime: timestamp("event_datetime", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
     eventType: varchar("event_type", { length: 50 }).notNull(),
-    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "set null" }),
+    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "restrict" }),
     data: text("data"),
+    chainSeq: integer("chain_seq"),
+    prevHash: varchar("prev_hash", { length: 64 }),
+    hash: varchar("hash", { length: 64 }),
   },
   (table) => [
     index("ej_events_merchant_dt_idx").on(table.merchantId, table.eventDatetime),
+    uniqueIndex("ej_events_merchant_chain_idx")
+      .on(table.merchantId, table.chainSeq)
+      .where(sql`chain_seq IS NOT NULL`),
   ]
 );
 
@@ -615,7 +633,7 @@ export const saftExports = pgTable(
     id: uuid("id").defaultRandom().primaryKey(),
     merchantId: text("merchant_id")
       .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
+      .references(() => user.id, { onDelete: "restrict" }),
     branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
     deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "set null" }),
     exportType: varchar("export_type", { length: 20 }).default("PERIODIC").notNull(),
