@@ -6,6 +6,12 @@ import {
   updateWhitelistEntry,
   deleteWhitelistEntry,
 } from "../services/whitelist.service.js";
+import {
+  adminVerifyMerchantCvr,
+  listUnverifiedMerchants,
+  sendCvrOwnershipCode,
+  verifyCvrOwnershipCode,
+} from "../services/cvrVerification.service.js";
 import { lookupCvr } from "../services/cvr.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -104,6 +110,9 @@ export async function signupMerchant(req, res, next) {
           postCode: isCrypto ? postCode || "0000" : postCode,
           city: isCrypto ? city || "Global" : city,
           isCryptoOnly: isCrypto,
+          // Crypto-only accounts are approved via the admin whitelist; real CVRs must prove ownership.
+          cvrVerifiedAt: isCrypto ? new Date() : null,
+          cvrVerificationMethod: isCrypto ? "whitelist" : null,
           updatedAt: new Date(),
         })
         .where(eq(userTable.id, userResult.user.id))
@@ -387,6 +396,8 @@ export async function completeGoogleOnboarding(req, res, next) {
         mobileNo: mobileNo?.trim() || null,
         countryCode: countryCode?.trim().toUpperCase() || null,
         isCryptoOnly: isCrypto,
+        cvrVerifiedAt: isCrypto ? new Date() : null,
+        cvrVerificationMethod: isCrypto ? "whitelist" : null,
         updatedAt: new Date(),
       })
       .where(eq(userTable.id, userId))
@@ -513,6 +524,44 @@ export async function updateMerchantProfile(req, res, next) {
     return res.status(200).json(
       new ApiResponse(200, { user: updatedUser }, "Merchant profile updated successfully")
     );
+  } catch (error) {
+    next(error);
+  }
+}
+
+// ---------------- CVR ownership verification ----------------
+
+export async function sendCvrVerification(req, res, next) {
+  try {
+    const result = await sendCvrOwnershipCode(req.user.id);
+    return res.status(200).json(new ApiResponse(200, result, `Verification code sent to ${result.sentTo}`));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function confirmCvrVerification(req, res, next) {
+  try {
+    const result = await verifyCvrOwnershipCode(req.user.id, req.body.code);
+    return res.status(200).json(new ApiResponse(200, result, "Company ownership verified"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function adminListUnverifiedMerchants(req, res, next) {
+  try {
+    return res.status(200).json(new ApiResponse(200, await listUnverifiedMerchants(), "Unverified merchants retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function adminVerifyMerchant(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const result = await adminVerifyMerchantCvr(req.user.id, id);
+    return res.status(200).json(new ApiResponse(200, result, "Merchant CVR marked as verified"));
   } catch (error) {
     next(error);
   }

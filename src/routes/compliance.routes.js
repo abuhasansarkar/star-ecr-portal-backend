@@ -7,7 +7,7 @@ import {
   handleDownloadSaftExport,
   handleListConfigAuditLogs,
 } from "../controllers/ecr.controller.js";
-import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
+import { requireAuth, requireCompletedMerchant, requireVerifiedCvr } from "../middlewares/auth.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
 import {
   ecrIdParamSchema,
@@ -22,7 +22,7 @@ router.use(requireAuth, requireCompletedMerchant);
 router.get("/journal", validate(journalQuerySchema), handleListJournalEvents);
 router.get("/journal/verify", handleVerifyJournal);
 router.get("/saft-exports", validate(complianceListQuerySchema), handleListSaftExports);
-router.post("/saft-exports", validate(createSaftExportSchema), handleCreateSaftExport);
+router.post("/saft-exports", validate(createSaftExportSchema), requireVerifiedCvr, handleCreateSaftExport);
 router.get("/saft-exports/:id/download", validate(ecrIdParamSchema), handleDownloadSaftExport);
 router.get("/audit-logs", validate(complianceListQuerySchema), handleListConfigAuditLogs);
 

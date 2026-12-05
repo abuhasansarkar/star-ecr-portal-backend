@@ -252,7 +252,13 @@ export async function handleCreateTransaction(req, res, next) {
     if (idempotentReplay) {
       return res
         .status(200)
-        .json(new ApiResponse(200, item, "Transaction already recorded for this idempotency key (no duplicate created)"));
+        .json(
+          new ApiResponse(
+            200,
+            { ...item, idempotentReplay: true },
+            "Transaction already recorded for this idempotency key (no duplicate created)"
+          )
+        );
     }
     return res.status(201).json(new ApiResponse(201, item, "Transaction recorded successfully"));
   } catch (error) {

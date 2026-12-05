@@ -83,6 +83,18 @@ const catalogWriteLimiter = rateLimit({
   },
 });
 
+// Outbound email the merchant triggers (receipt copies, CVR ownership codes).
+const emailSendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many emails sent, please try again later.",
+  },
+});
+
 const staffLoginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
@@ -97,6 +109,8 @@ const staffLoginLimiter = rateLimit({
 app.use("/api/auth/email-otp", otpLimiter);
 app.use("/api/v1/auth/otp", otpLimiter);
 app.use("/api/v1/auth/password/reset-with-otp", otpLimiter);
+app.use("/api/v1/auth/cvr-verification", otpLimiter);
+app.use(/^\/api\/v1\/transactions\/[^/]+\/receipt\/email$/, emailSendLimiter);
 app.use("/api/v1/cvr", cvrLimiter);
 app.use("/api/v1/auth/check-cvr", cvrLimiter);
 app.use("/api/v1/auth/crypto-whitelist/check", cvrLimiter);

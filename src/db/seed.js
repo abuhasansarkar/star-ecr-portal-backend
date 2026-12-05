@@ -39,7 +39,8 @@ async function ensureDemoMerchant() {
   // Company fields are server-controlled (input: false in Better Auth), so set them directly.
   await executeQuery(
     `UPDATE "user" SET "emailVerified" = true, role = $1, cvr = $2, "companyName" = $3,
-       "addressStreet" = $4, "addressNumber" = $5, "postCode" = $6, city = $7, "isCryptoOnly" = $8
+       "addressStreet" = $4, "addressNumber" = $5, "postCode" = $6, city = $7, "isCryptoOnly" = $8,
+       "cvrVerifiedAt" = COALESCE("cvrVerifiedAt", NOW()), "cvrVerificationMethod" = COALESCE("cvrVerificationMethod", 'seed')
      WHERE id = $9;`,
     [
       "admin",

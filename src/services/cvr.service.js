@@ -3,6 +3,20 @@ import { ApiError } from "../utils/ApiError.js";
 
 // Built-in mock records for development/testing when Virk API is unavailable
 const MOCK_CVR_DATA = {
+  // Test fixture mirroring the live Virk answer used by tests/verify.test.js, so CI runs offline.
+  "37990485": {
+    cvr: "37990485",
+    companyName: "Worksome ApS",
+    addressStreet: "Mock Test Street",
+    addressNumber: "1",
+    postCode: "1000",
+    city: "København",
+    registeredEmail: null,
+    isCryptoOnly: false,
+    status: "Active",
+    statusCode: "NORMAL",
+    isActive: true,
+  },
   "12345678": {
     cvr: "12345678",
     companyName: "Nordic PayTech ApS",

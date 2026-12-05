@@ -1,5 +1,6 @@
 import { auth } from "../config/auth.js";
 import { ApiError } from "../utils/ApiError.js";
+import { isCvrVerified } from "../services/cvrVerification.service.js";
 
 /**
  * Express middleware to authenticate requests using Better Auth session cookies/headers.
@@ -48,4 +49,23 @@ export function requireCompletedMerchant(req, res, next) {
     );
   }
   return next();
+}
+
+const CVR_NOT_VERIFIED_MESSAGE =
+  "Verify that you own this company (CVR) before recording live sales or exporting SAF-T. Training mode is available meanwhile.";
+
+/** Blocks fiscal output until CVR ownership is proven. Reads the DB, not the cached session. */
+export async function requireVerifiedCvr(req, res, next) {
+  try {
+    if (!(await isCvrVerified(req.user.id))) return next(new ApiError(403, CVR_NOT_VERIFIED_MESSAGE));
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/** Same, but lets training-mode sales through (they are not fiscal receipts). */
+export async function requireVerifiedCvrUnlessTraining(req, res, next) {
+  if (req.body?.isTraining === true) return next();
+  return requireVerifiedCvr(req, res, next);
 }

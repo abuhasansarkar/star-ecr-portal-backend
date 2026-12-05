@@ -11,7 +11,8 @@ let server;
 async function setMerchantCompany(email, { cvr, companyName, addressStreet, addressNumber, postCode, city }) {
   await executeQuery(
     `UPDATE "user" SET cvr = $1, "companyName" = $2, "addressStreet" = $3, "addressNumber" = $4,
-       "postCode" = $5, city = $6, "isCryptoOnly" = $7 WHERE LOWER(email) = $8;`,
+       "postCode" = $5, city = $6, "isCryptoOnly" = $7,
+       "cvrVerifiedAt" = NOW(), "cvrVerificationMethod" = 'test' WHERE LOWER(email) = $8;`,
     [cvr ?? null, companyName ?? null, addressStreet ?? null, addressNumber ?? null, postCode ?? null, city ?? null,
      cvr === "00000000", email.toLowerCase()]
   );

@@ -55,7 +55,7 @@ export async function initializeDatabase() {
         EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'electronic_journal_events' AND column_name = 'hash'
-        ) AS has_latest_migration;
+        ) AND to_regclass('public.z_reports') IS NOT NULL AS has_latest_migration;
     `);
     const { has_whitelist: hasWhitelist, has_latest_migration: hasLatestMigration } = rows[0];
     if (!hasWhitelist || !hasLatestMigration) {

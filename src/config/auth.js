@@ -101,6 +101,8 @@ export const auth = betterAuth({
       countryCode: { type: "string", required: false },
       isCryptoOnly: { type: "boolean", defaultValue: false, required: false, input: false },
       role: { type: "string", defaultValue: "merchant", required: false, input: false },
+      cvrVerifiedAt: { type: "date", required: false, input: false },
+      cvrVerificationMethod: { type: "string", required: false, input: false },
     },
   },
 });

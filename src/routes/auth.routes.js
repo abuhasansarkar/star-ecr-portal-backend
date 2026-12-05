@@ -14,7 +14,12 @@ import {
   completeGoogleOnboarding,
   getMerchantProfile,
   updateMerchantProfile,
+  sendCvrVerification,
+  confirmCvrVerification,
+  adminListUnverifiedMerchants,
+  adminVerifyMerchant,
 } from "../controllers/auth.controller.js";
+import { adminMerchantIdSchema, verifyCvrCodeSchema } from "../validations/report.validation.js";
 import { requireAuth, requireAdmin } from "../middlewares/auth.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
 import {
@@ -57,6 +62,10 @@ router.delete("/crypto-whitelist/:id", requireAuth, requireAdmin, validate(white
 
 // Protected Merchant Profile Check & Update
 router.get("/me", requireAuth, getMerchantProfile);
+router.post("/cvr-verification/send", requireAuth, sendCvrVerification);
+router.post("/cvr-verification/verify", requireAuth, validate(verifyCvrCodeSchema), confirmCvrVerification);
+router.get("/admin/unverified-merchants", requireAuth, requireAdmin, adminListUnverifiedMerchants);
+router.post("/admin/merchants/:id/verify-cvr", requireAuth, requireAdmin, validate(adminMerchantIdSchema), adminVerifyMerchant);
 router.patch("/me", requireAuth, validate(updateMerchantProfileSchema), updateMerchantProfile);
 
 export default router;

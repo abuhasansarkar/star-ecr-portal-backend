@@ -50,6 +50,13 @@
       "when": 1796454054826,
       "tag": "0006_audit_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796463127851,
+      "tag": "0007_phase2_reports_receipts_cvr",
+      "breakpoints": true
     }
   ]
 }

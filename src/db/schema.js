@@ -8,6 +8,7 @@ import {
   varchar,
   serial,
   integer,
+  bigint,
   uuid,
   jsonb,
   index,
@@ -44,6 +45,10 @@ export const user = pgTable(
     countryCode: varchar("countryCode", { length: 2 }),
     isCryptoOnly: boolean("isCryptoOnly").default(false),
     role: text("role").default("merchant").notNull(),
+    // Proof that the account holder controls the CVR (code sent to the Virk-registered email,
+    // admin review, crypto whitelist, or "legacy" for accounts created before the check existed).
+    cvrVerifiedAt: timestamp("cvrVerifiedAt", { withTimezone: true, mode: "date" }),
+    cvrVerificationMethod: varchar("cvrVerificationMethod", { length: 20 }),
   },
   (table) => [
     unique("user_email_key").on(table.email),
@@ -652,6 +657,79 @@ export const saftExports = pgTable(
   (table) => [
     index("saft_exports_merchant_period_idx").on(table.merchantId, table.periodStart, table.periodEnd),
   ]
+);
+
+/**
+ * Z-reports (daily closing reports). Append-only (DB trigger), one gap-free sequence per register
+ * ("scope"; the portal web terminal is scope "web"). Each report covers the receipts above the
+ * previous report's watermark, read while holding the merchant receipt lock, so no receipt can be
+ * missed or counted twice. Reports are hash-chained per scope and mirrored in the journal.
+ */
+export const zReports = pgTable(
+  "z_reports",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "restrict" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "restrict" }),
+    scopeKey: varchar("scope_key", { length: 64 }).notNull(),
+    zNumber: integer("z_number").notNull(),
+    periodStart: timestamp("period_start", { withTimezone: true, mode: "date" }),
+    periodEnd: timestamp("period_end", { withTimezone: true, mode: "date" }).notNull(),
+    receiptWatermark: integer("receipt_watermark").notNull(),
+    trainingWatermark: integer("training_watermark").notNull(),
+    fromReceiptNumber: integer("from_receipt_number"),
+    toReceiptNumber: integer("to_receipt_number"),
+    transactionCount: integer("transaction_count").notNull(),
+    saleCount: integer("sale_count").notNull(),
+    refundCount: integer("refund_count").notNull(),
+    grossSalesOre: bigint("gross_sales_ore", { mode: "number" }).notNull(),
+    refundsOre: bigint("refunds_ore", { mode: "number" }).notNull(),
+    netOre: bigint("net_ore", { mode: "number" }).notNull(),
+    vatOre: bigint("vat_ore", { mode: "number" }).notNull(),
+    grossOre: bigint("gross_ore", { mode: "number" }).notNull(),
+    roundingOre: bigint("rounding_ore", { mode: "number" }).notNull(),
+    trainingCount: integer("training_count").notNull(),
+    trainingGrossOre: bigint("training_gross_ore", { mode: "number" }).notNull(),
+    vatBreakdown: text("vat_breakdown").notNull(),
+    paymentBreakdown: text("payment_breakdown").notNull(),
+    grandTotalSalesOre: bigint("grand_total_sales_ore", { mode: "number" }).notNull(),
+    grandTotalRefundsOre: bigint("grand_total_refunds_ore", { mode: "number" }).notNull(),
+    grandTotalOre: bigint("grand_total_ore", { mode: "number" }).notNull(),
+    prevHash: varchar("prev_hash", { length: 64 }).notNull(),
+    hash: varchar("hash", { length: 64 }).notNull(),
+    generatedByUserId: text("generated_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("z_reports_merchant_scope_number_idx").on(table.merchantId, table.scopeKey, table.zNumber),
+    index("z_reports_merchant_created_idx").on(table.merchantId, table.createdAt),
+  ]
+);
+
+/** One-time codes proving CVR ownership; only a hash of the code is stored. */
+export const cvrVerifications = pgTable(
+  "cvr_verifications",
+  {
+    id: serial("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    cvr: varchar("cvr", { length: 8 }).notNull(),
+    sentTo: varchar("sent_to", { length: 255 }).notNull(),
+    codeHash: varchar("code_hash", { length: 64 }).notNull(),
+    attempts: integer("attempts").default(0).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [index("cvr_verifications_user_idx").on(table.userId, table.createdAt)]
 );
 
 export const configAuditLogs = pgTable(

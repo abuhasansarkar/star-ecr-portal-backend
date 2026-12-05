@@ -89,7 +89,7 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
   return result;
 }
 
-async function lockMerchantReceipts(tx, merchantId) {
+export async function lockMerchantReceipts(tx, merchantId) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('receipt_seq:' || ${merchantId}))`);
 }
 

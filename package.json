@@ -7,7 +7,10 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "test": "node tests/verify.test.js && node tests/catalog.test.js && node tests/ecr.test.js",
+    "test": "node tests/verify.test.js && node tests/catalog.test.js && node tests/ecr.test.js && node tests/contract.test.js && node tests/phase2.test.js",
+    "test:phase2": "node tests/phase2.test.js",
+    "saft:validate": "node scripts/validate-saft.js",
+    "test:contract": "node tests/contract.test.js",
     "test:catalog": "node tests/catalog.test.js",
     "test:ecr": "node tests/ecr.test.js",
     "start": "node server.js",

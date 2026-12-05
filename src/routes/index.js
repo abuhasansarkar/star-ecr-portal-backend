@@ -12,6 +12,7 @@ import paymentMethodRoutes from "./paymentMethod.routes.js";
 import shiftRoutes from "./shift.routes.js";
 import transactionRoutes from "./transaction.routes.js";
 import complianceRoutes from "./compliance.routes.js";
+import reportRoutes from "./report.routes.js";
 import syncRoutes from "./sync.routes.js";
 import { checkDatabaseHealth } from "../config/db.js";
 import { env } from "../config/env.js";
@@ -84,6 +85,7 @@ router.use("/payment-methods", paymentMethodRoutes);
 router.use("/shifts", shiftRoutes);
 router.use("/transactions", transactionRoutes);
 router.use("/compliance", complianceRoutes);
+router.use("/reports", reportRoutes);
 router.use("/sync", syncRoutes);
 
 export default router;
