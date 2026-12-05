@@ -7,7 +7,7 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "test": "node tests/verify.test.js && node tests/catalog.test.js && node tests/ecr.test.js && node tests/contract.test.js && node tests/phase2.test.js && node tests/devices.test.js && node tests/refunds.test.js && node tests/twofactor.test.js && node tests/analytics.test.js && node tests/team.test.js",
+    "test": "node tests/verify.test.js && node tests/catalog.test.js && node tests/ecr.test.js && node tests/contract.test.js && node tests/phase2.test.js && node tests/devices.test.js && node tests/refunds.test.js && node tests/twofactor.test.js && node tests/analytics.test.js && node tests/team.test.js && node tests/payments.test.js",
     "test:phase2": "node tests/phase2.test.js",
     "test:devices": "node tests/devices.test.js",
     "test:refunds": "node tests/refunds.test.js",
@@ -32,7 +32,8 @@
     "docker:migrate": "docker compose exec api npx -y drizzle-kit migrate",
     "docker:db:push": "docker compose exec api npx -y drizzle-kit push",
     "test:analytics": "node tests/analytics.test.js",
-    "test:team": "node tests/team.test.js"
+    "test:team": "node tests/team.test.js",
+    "test:payments": "node tests/payments.test.js"
   },
   "dependencies": {
     "better-auth": "^1.7.15",

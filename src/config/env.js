@@ -96,6 +96,16 @@ export const env = {
   SAFT_VERSION: process.env.SAFT_VERSION?.trim() || "1.0",
   SAFT_STORAGE_DIR: process.env.SAFT_STORAGE_DIR?.trim() || resolve(process.cwd(), "storage", "saft-exports"),
 
+  // Card payments. PAYMENT_PROVIDER picks the terminal/PSP adapter (only "simulated" ships today;
+  // real adapters plug into src/services/payments/providers). The simulator never moves money, so in
+  // production it is limited to training sales unless PAYMENT_SIMULATOR_ALLOW_LIVE=true (demos only).
+  PAYMENT_PROVIDER: (process.env.PAYMENT_PROVIDER?.trim() || "simulated").toLowerCase(),
+  SIMULATED_TERMINAL_DELAY_MS: Number.isFinite(Number(process.env.SIMULATED_TERMINAL_DELAY_MS))
+    ? Math.max(0, Number(process.env.SIMULATED_TERMINAL_DELAY_MS || 2500))
+    : 2500,
+  PAYMENT_SIMULATOR_ALLOW_LIVE: process.env.PAYMENT_SIMULATOR_ALLOW_LIVE === "true",
+  PAYMENT_INTENT_TTL_SECONDS: Number(process.env.PAYMENT_INTENT_TTL_SECONDS) || 180,
+
   // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
   // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients
   // spoof X-Forwarded-For and bypass per-IP rate limits.

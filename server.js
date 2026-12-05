@@ -14,6 +14,17 @@ async function startServer() {
     const server = app.listen(port, () => {
       console.log(`StarPay Backend API server listening on PORT: ${port}`);
     });
+    server.on("error", async (error) => {
+      if (error.code === "EADDRINUSE") {
+        console.error(
+          `Port ${port} is already in use. Stop the other process (often the Docker container "starpay-backend": docker stop starpay-backend) or set PORT to a free port.`
+        );
+      } else {
+        console.error("HTTP server error:", error);
+      }
+      await pool.end().catch(() => undefined);
+      process.exit(1);
+    });
 
     // 3. Graceful shutdown
     let shuttingDown = false;

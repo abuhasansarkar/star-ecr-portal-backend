@@ -20,6 +20,9 @@ services:
       - starpay-network
 
   api:
+    # Explicit image name: the default ("<folder>-<service>" = backend-api) collides with any other
+    # project that also has a "backend" folder with an "api" service, and one build overwrites the other.
+    image: starpay-backend-api:latest
     build:
       context: .
       dockerfile: Dockerfile

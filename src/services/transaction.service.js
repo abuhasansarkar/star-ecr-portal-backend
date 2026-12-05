@@ -34,6 +34,13 @@ import {
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
 import { appendJournalEvent } from "../utils/journal.js";
 import { ensureDefaultPaymentMethods, assertStaffRolePermission } from "./branch.service.js";
+import {
+  CARD_METHOD_CODE,
+  claimIntentForSale,
+  attachIntentToSale,
+  loadSaleIntents,
+  refundToCard,
+} from "./payment.service.js";
 
 function serializeTransaction(txRow, lines = undefined, payments = undefined) {
   const result = {
@@ -300,12 +307,16 @@ export async function createPosTransaction(merchantId, payload) {
     }
 
     const computedPayments = [];
+    const claimedIntents = [];
     let totalTenderedOre = 0;
 
     for (const p of payload.payments) {
-      const method =
+      let method =
         (p.paymentMethodId && methodById.get(p.paymentMethodId)) ||
         (p.paymentMethodCode && methodByCode.get(p.paymentMethodCode.trim().toUpperCase()));
+      if (!method && p.paymentIntentId && !p.paymentMethodId && !p.paymentMethodCode) {
+        method = methodByCode.get(CARD_METHOD_CODE);
+      }
       if (!method) {
         throw new ApiError(400, "Valid paymentMethodId or paymentMethodCode is required.");
       }
@@ -319,12 +330,27 @@ export async function createPosTransaction(merchantId, payload) {
       }
 
       const amountOre = dkkToOre(p.amount);
+      let externalReference = p.externalReference || null;
+      if (p.paymentIntentId) {
+        if (!method.isDigital) throw new ApiError(400, "A card payment must be recorded with a digital payment method (e.g. CARD).");
+        if (claimedIntents.some((c) => c.intentId === p.paymentIntentId)) {
+          throw new ApiError(400, "The same card payment cannot be used twice in one sale.");
+        }
+        const intent = await claimIntentForSale(tx, merchantId, {
+          intentId: p.paymentIntentId,
+          amountOre,
+          isTraining: payload.isTraining ?? false,
+          deviceId: payload.deviceId ?? null,
+        });
+        externalReference = intent.providerReference;
+        claimedIntents.push({ intentId: intent.id, methodId: method.id, intent });
+      }
       totalTenderedOre += amountOre;
       computedPayments.push({
         paymentMethodId: method.id,
         amountOre,
         currency,
-        externalReference: p.externalReference || null,
+        externalReference,
         isChange: false,
       });
     }
@@ -341,6 +367,13 @@ export async function createPosTransaction(merchantId, payload) {
           roundingOre !== 0 ? `, including ${oreToDkk(roundingOre)} cash rounding` : ""
         }).`
       );
+    }
+
+    if (totalTenderedOre > amountDueOre && claimedIntents.length) {
+      const cardOre = claimedIntents.reduce((sum, c) => sum + c.intent.amountOre, 0);
+      if (cardOre > amountDueOre) {
+        throw new ApiError(400, "The card payment is larger than the amount due. Cancel it and charge the exact amount.");
+      }
     }
 
     if (totalTenderedOre > amountDueOre) {
@@ -391,6 +424,10 @@ export async function createPosTransaction(merchantId, payload) {
       .values(computedPayments.map((p) => ({ ...p, transactionId: createdTx.id })))
       .returning();
 
+    for (const c of claimedIntents) {
+      await attachIntentToSale(tx, c.intentId, createdTx.id, c.methodId);
+    }
+
     await appendJournalEvent(tx, {
       merchantId,
       branchId: createdTx.branchId,
@@ -404,6 +441,16 @@ export async function createPosTransaction(merchantId, payload) {
         grossAmount: oreToDkk(totalGrossOre),
         vatAmount: oreToDkk(totalVatOre),
         rounding: oreToDkk(roundingOre),
+        ...(claimedIntents.length
+          ? {
+              cardPayments: claimedIntents.map(({ intent }) => ({
+                provider: intent.provider,
+                reference: intent.providerReference,
+                authCode: intent.authCode,
+                amount: oreToDkk(intent.amountOre),
+              })),
+            }
+          : {}),
       },
     });
 
@@ -541,6 +588,22 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       )
       .returning();
 
+    // Money that came from an approved card payment goes back through the same provider.
+    const cardRefunds = [];
+    const saleIntents = await loadSaleIntents(tx, orig.id);
+    if (saleIntents.length) {
+      for (const p of plan.payments) {
+        if (p.isChange || p.amountOre >= 0) continue;
+        const candidates = saleIntents
+          .filter((i) => i.paymentMethodId === p.paymentMethodId && (!isFullMirror || i.providerReference === p.externalReference))
+          .sort((a, b) => b.amountOre - b.refundedOre - (a.amountOre - a.refundedOre));
+        if (!candidates.length) continue;
+        const refundIntent = await refundToCard(tx, merchantId, { original: candidates[0], amountOre: -p.amountOre, transactionId: refundTx.id });
+        p.externalReference = refundIntent.providerReference;
+        cardRefunds.push({ provider: refundIntent.provider, reference: refundIntent.providerReference, amount: oreToDkk(refundIntent.amountOre) });
+      }
+    }
+
     const refundPayments = await tx
       .insert(transactionPayments)
       .values(plan.payments.map((p) => ({ transactionId: refundTx.id, ...p })))
@@ -562,6 +625,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         lines: plan.lines.map((l) => ({ sequenceNo: l.source.sequenceNo, quantity: -l.quantityMilli / 1000, gross: oreToDkk(-l.lineGrossOre) })),
         amount: oreToDkk(plan.grossOre + plan.roundingOre),
         reason: payload.reason || null,
+        ...(cardRefunds.length ? { cardRefunds } : {}),
       },
     });
 

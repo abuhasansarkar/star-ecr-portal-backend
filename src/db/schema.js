@@ -989,3 +989,51 @@ export const accountRelations = relations(account, ({ one }) => ({
   }),
 }));
 
+
+/**
+ * Card payments (phase 3): one row per request to the payment terminal / PSP. A sale intent is
+ * approved by the provider first and then attached to exactly one POS transaction; refunds of that
+ * sale send money back through the same provider and are recorded as refund intents.
+ */
+export const paymentIntents = pgTable(
+  "payment_intents",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
+    registerId: uuid("register_id").references(() => posRegisters.id, { onDelete: "set null" }),
+    kind: varchar("kind", { length: 10 }).default("sale").notNull(), // sale | refund
+    provider: varchar("provider", { length: 30 }).notNull(),
+    providerReference: varchar("provider_reference", { length: 100 }),
+    amountOre: integer("amount_ore").notNull(),
+    currency: varchar("currency", { length: 10 }).default("DKK").notNull(),
+    // pending | approved | declined | canceled | failed | expired
+    status: varchar("status", { length: 20 }).default("pending").notNull(),
+    isTraining: boolean("is_training").default(false).notNull(),
+    cardBrand: varchar("card_brand", { length: 30 }),
+    maskedPan: varchar("masked_pan", { length: 30 }),
+    authCode: varchar("auth_code", { length: 20 }),
+    failureReason: varchar("failure_reason", { length: 200 }),
+    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "restrict" }),
+    paymentMethodId: uuid("payment_method_id").references(() => paymentMethods.id, { onDelete: "set null" }),
+    originalIntentId: uuid("original_intent_id"),
+    refundedOre: integer("refunded_ore").default(0).notNull(),
+    createdByUserId: text("created_by_user_id"),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+    completedAt: timestamp("completed_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("payment_intents_merchant_created_idx").on(table.merchantId, table.createdAt),
+    uniqueIndex("payment_intents_sale_tx_idx")
+      .on(table.transactionId)
+      .where(sql`kind = 'sale' AND transaction_id IS NOT NULL`),
+    index("payment_intents_original_idx").on(table.originalIntentId),
+  ]
+);

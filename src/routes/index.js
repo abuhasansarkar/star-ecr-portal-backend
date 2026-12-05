@@ -16,6 +16,7 @@ import reportRoutes from "./report.routes.js";
 import syncRoutes from "./sync.routes.js";
 import deviceRoutes from "./device.routes.js";
 import teamRoutes from "./team.routes.js";
+import paymentRoutes from "./payment.routes.js";
 import { checkDatabaseHealth } from "../config/db.js";
 import { env } from "../config/env.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -91,5 +92,6 @@ router.use("/reports", reportRoutes);
 router.use("/sync", syncRoutes);
 router.use("/devices", deviceRoutes);
 router.use("/team", teamRoutes);
+router.use("/payments", paymentRoutes);
 
 export default router;

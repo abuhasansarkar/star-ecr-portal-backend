@@ -29,6 +29,10 @@ const DEVICE_ALLOWLIST = [
   ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
   ["GET", new RegExp(`^/transactions/${UUID}/receipt$`)],
   ["POST", new RegExp(`^/transactions/${UUID}/receipt/email$`)],
+  ["GET", /^\/payments\/config$/],
+  ["POST", /^\/payments\/intents$/],
+  ["GET", new RegExp(`^/payments/intents/${UUID}$`)],
+  ["POST", new RegExp(`^/payments/intents/${UUID}/cancel$`)],
   ["GET", /^\/reports\/x$/],
   ["POST", /^\/reports\/z$/],
 ];
@@ -54,7 +58,7 @@ function bindToRegister(req) {
   const path = req.path;
   if (req.method === "POST" && req.body && typeof req.body === "object") {
     if (/^\/registers\/heartbeat$/.test(path)) req.body.terminalId = terminalId;
-    if (/^\/(transactions(\/[^/]+\/refund)?|staff\/sessions\/login|shifts\/open|reports\/z)$/.test(path)) {
+    if (/^\/(transactions(\/[^/]+\/refund)?|staff\/sessions\/login|shifts\/open|reports\/z|payments\/intents)$/.test(path)) {
       req.body.deviceId = registerId;
     }
   }

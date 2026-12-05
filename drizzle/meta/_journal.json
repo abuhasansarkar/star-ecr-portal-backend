@@ -85,6 +85,13 @@
       "when": 1796466378636,
       "tag": "0011_phase3_team_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796467813769,
+      "tag": "0012_phase3_card_payments",
+      "breakpoints": true
     }
   ]
 }

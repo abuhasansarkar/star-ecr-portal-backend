@@ -196,6 +196,8 @@ export const createTransactionSchema = z.object({
           amount: moneyField,
           currency: z.string().trim().max(10).optional().default("DKK"),
           externalReference: z.string().trim().max(100).nullable().optional(),
+          /** An approved card payment from POST /payments/intents. Defaults the method to CARD. */
+          paymentIntentId: z.string().uuid("Invalid paymentIntentId").optional(),
         })
       )
       .min(1, "Transaction must contain at least one payment"),
@@ -311,5 +313,20 @@ export const complianceListQuerySchema = z.object({
   query: z.object({
     page: z.coerce.number().int().min(1).optional(),
     limit: z.coerce.number().int().min(1).max(200).optional(),
+  }),
+});
+
+// Card payments
+export const createPaymentIntentSchema = z.object({
+  body: z.object({
+    amount: moneyField,
+    isTraining: z.boolean().optional().default(false),
+    deviceId: z.string().uuid().nullable().optional(),
+  }),
+});
+
+export const listPaymentIntentsQuerySchema = z.object({
+  query: z.object({
+    limit: z.coerce.number().int().min(1).max(200).default(50),
   }),
 });
