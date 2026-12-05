@@ -1,8 +1,11 @@
 import { and, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
-import { notifications, posRegisters, subscriptions } from "../db/schema.js";
+import { isMailerConfigured, sendMail } from "../config/mailer.js";
+import { notifications, posRegisters, subscriptions, user } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
+import { escapeHtml } from "../utils/html.js";
+import { errorFields, log } from "../utils/logger.js";
 
 export const NOTIFICATION_TYPES = [
   "low_stock",
@@ -43,14 +46,15 @@ export async function createNotification(executor, { merchantId, type, severity 
   return row ? serialize(row) : null;
 }
 
-// Background-style checks run lazily when the portal asks for notifications, at most once a
-// minute per merchant, so no scheduler is needed to notice an offline register or a trial ending.
+// The checks run from the background job (src/jobs/scheduler.js) and also when the portal asks for
+// notifications, at most once a minute per merchant, so alerts appear even if jobs are switched off.
 const lastCheck = new Map();
 const CHECK_INTERVAL_MS = 60 * 1000;
 
-async function runLazyChecks(merchantId) {
+/** Looks for offline registers and an ending trial. `force` skips the once-a-minute throttle. */
+export async function runNotificationChecks(merchantId, { force = false } = {}) {
   const now = Date.now();
-  if (now - (lastCheck.get(merchantId) || 0) < CHECK_INTERVAL_MS) return;
+  if (!force && now - (lastCheck.get(merchantId) || 0) < CHECK_INTERVAL_MS) return;
   lastCheck.set(merchantId, now);
   if (lastCheck.size > 10000) lastCheck.clear();
 
@@ -95,7 +99,7 @@ async function runLazyChecks(merchantId) {
 }
 
 export async function listNotifications(merchantId, { unreadOnly = false, limit = 30 } = {}) {
-  await runLazyChecks(merchantId).catch((error) => console.error("Notification checks failed:", error.message));
+  await runNotificationChecks(merchantId).catch((error) => console.error("Notification checks failed:", error.message));
   const where = unreadOnly
     ? and(eq(notifications.merchantId, merchantId), isNull(notifications.readAt))
     : eq(notifications.merchantId, merchantId);
@@ -126,6 +130,97 @@ export async function markAllNotificationsRead(merchantId) {
     .where(and(eq(notifications.merchantId, merchantId), isNull(notifications.readAt)))
     .returning({ id: notifications.id });
   return { updated: rows.length };
+}
+
+// ---------------------------------------------------------------------------
+// Email delivery of important alerts (run by the background job)
+// ---------------------------------------------------------------------------
+
+/** Alerts worth an email to the owner; the rest (low stock and so on) stay in the portal bell. */
+const EMAIL_TYPES = new Set(["register_offline", "trial_ending", "invoice_issued"]);
+const isEmailWorthy = (n) => n.severity === "critical" || EMAIL_TYPES.has(n.type);
+const EMAIL_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+
+/** Danish subject line per alert type; the English title is the fallback. */
+function danishSubject(n) {
+  const d = n.data || {};
+  switch (n.type) {
+    case "low_stock": return `Lav beholdning: ${d.name ?? ""}`;
+    case "out_of_stock": return `Udsolgt: ${d.name ?? ""}`;
+    case "shift_difference": return `Kassedifference ved vagtafslutning: ${String(d.difference ?? "").replace(".", ",")} kr.`;
+    case "register_offline": return `Kasse ${d.name ?? ""} er offline`;
+    case "trial_ending": return "Din gratis prøveperiode slutter snart";
+    case "trial_expired": return "Din gratis prøveperiode er slut";
+    case "invoice_issued": return `Faktura ${d.invoiceNumber ?? ""}: ${String(d.amount ?? "").replace(".", ",")} kr. inkl. moms`;
+    case "invoice_overdue": return `Faktura ${d.invoiceNumber ?? ""} er forfalden`;
+    default: return n.title;
+  }
+}
+
+function alertEmail(n, companyName) {
+  const subject = `StarPay: ${danishSubject(n)}`;
+  const url = n.link ? `${env.CLIENT_URL}${n.link}` : env.CLIENT_URL;
+  const text = [danishSubject(n), "", n.title, n.body, "", `Åbn StarPay: ${url}`, "", `(${companyName})`].join("\n");
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
+      <h2 style="color:#1a1a1a;margin-top:0;">${escapeHtml(danishSubject(n))}</h2>
+      <p style="color:#444;">${escapeHtml(n.title)}${n.body ? `<br>${escapeHtml(n.body)}` : ""}</p>
+      <p><a href="${escapeHtml(url)}" style="display:inline-block;background:#2563eb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;">Åbn StarPay</a></p>
+      <p style="color:#888;font-size:12px;">${escapeHtml(companyName)} · Denne mail er sendt automatisk af StarPay.</p>
+    </div>`;
+  return { subject, text, html };
+}
+
+/**
+ * Emails the account owner about new important alerts. Each alert is claimed once (emailed_at is
+ * set before sending, FOR UPDATE SKIP LOCKED), so several API instances never send duplicates.
+ * A failed send is released for the next run; alerts older than 48 hours are never emailed.
+ */
+export async function dispatchNotificationEmails({ limit = 50 } = {}) {
+  const cutoff = new Date(Date.now() - EMAIL_MAX_AGE_MS);
+  const enabled = env.NOTIFICATION_EMAILS && isMailerConfigured();
+
+  const claimed = await db.execute(sql`
+    UPDATE notifications SET emailed_at = NOW()
+    WHERE id IN (
+      SELECT id FROM notifications
+      WHERE emailed_at IS NULL
+      ORDER BY created_at
+      LIMIT ${Math.min(Math.max(limit, 1), 500)}
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, merchant_id, type, severity, title, body, link, data, created_at`);
+
+  let sent = 0;
+  let skipped = 0;
+  let failed = 0;
+  const owners = new Map();
+  for (const row of claimed.rows) {
+    const n = { ...row, merchantId: row.merchant_id, createdAt: new Date(row.created_at) };
+    if (!enabled || !isEmailWorthy(n) || n.createdAt < cutoff) {
+      skipped++;
+      continue;
+    }
+    if (!owners.has(n.merchantId)) {
+      const [owner] = await db.select({ email: user.email, companyName: user.companyName, name: user.name }).from(user).where(eq(user.id, n.merchantId)).limit(1);
+      owners.set(n.merchantId, owner ?? null);
+    }
+    const owner = owners.get(n.merchantId);
+    if (!owner?.email) {
+      skipped++;
+      continue;
+    }
+    try {
+      const result = await sendMail({ to: owner.email, ...alertEmail(n, owner.companyName || owner.name || "") });
+      if (result?.delivered === false) skipped++;
+      else sent++;
+    } catch (error) {
+      failed++;
+      log("warn", "Alert email failed; will retry on the next run", { notificationId: n.id, ...errorFields(error) });
+      await db.update(notifications).set({ emailedAt: null }).where(eq(notifications.id, n.id));
+    }
+  }
+  return { claimed: claimed.rows.length, sent, skipped, failed };
 }
 
 /** Test hook: forget the once-a-minute throttle. */

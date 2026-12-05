@@ -16,6 +16,7 @@ import {
   choosePlan,
   getBillingOverview,
   getInvoiceHtml,
+  getInvoiceHtmlForAdmin,
   listInvoicesForAdmin,
   markInvoicePaid,
   resumeSubscription,
@@ -67,15 +68,20 @@ export const handleResumeSubscription = handle(async (req) => [200, await resume
 export const handleAdminInvoices = handle(async (req, { query }) => [200, await listInvoicesForAdmin(query), "Invoices"]);
 export const handleMarkInvoicePaid = handle(async (req, { params }) => [200, await markInvoicePaid(params.id, req.user.id), "Invoice marked as paid"]);
 
-export async function handleInvoiceHtml(req, res, next) {
-  try {
-    const { params } = input(req);
-    const html = await getInvoiceHtml(req.user.id, params.id);
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.setHeader("Content-Disposition", `inline; filename="faktura-${params.id}.html"`);
-    res.setHeader("Cache-Control", "no-store");
-    return res.status(200).send(html);
-  } catch (error) {
-    next(error);
-  }
+function sendInvoiceHtml(load) {
+  return async (req, res, next) => {
+    try {
+      const { params } = input(req);
+      const html = await load(req, params.id);
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Content-Disposition", `inline; filename="faktura-${params.id}.html"`);
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(html);
+    } catch (error) {
+      next(error);
+    }
+  };
 }
+
+export const handleInvoiceHtml = sendInvoiceHtml((req, id) => getInvoiceHtml(req.user.id, id));
+export const handleAdminInvoiceHtml = sendInvoiceHtml((req, id) => getInvoiceHtmlForAdmin(id));

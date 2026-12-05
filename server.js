@@ -1,19 +1,38 @@
 import { env } from "./src/config/env.js";
 import app from "./src/app.js";
 import { initializeDatabase, pool } from "./src/config/db.js";
+import { checkProductionConfig } from "./src/config/productionCheck.js";
+import { startScheduler } from "./src/jobs/scheduler.js";
+import { errorFields, log } from "./src/utils/logger.js";
 
 const port = env.PORT;
 
+// Last-resort handlers: log with context instead of dying silently. An uncaught exception leaves
+// the process in an unknown state, so exit and let the orchestrator (Docker/systemd) restart it.
+process.on("unhandledRejection", (reason) => {
+  log("error", "Unhandled promise rejection", errorFields(reason));
+});
+process.on("uncaughtException", (error) => {
+  log("error", "Uncaught exception, exiting", errorFields(error));
+  process.exit(1);
+});
+
 async function startServer() {
   try {
-    // 1. Verify PostgreSQL connection & initialize tables
+    // 1. Configuration report (production only; REQUIRE_COMPLETE_CONFIG=true makes gaps fatal)
+    checkProductionConfig();
+
+    // 2. Verify PostgreSQL connection & schema version
     await initializeDatabase();
     console.log("PostgreSQL database connected & verified.");
 
-    // 2. Start HTTP listener
+    // 3. Start HTTP listener
     const server = app.listen(port, () => {
       console.log(`StarPay Backend API server listening on PORT: ${port}`);
     });
+    // Slightly above typical load-balancer idle timeouts so keep-alive sockets are not cut mid-request.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
     server.on("error", async (error) => {
       if (error.code === "EADDRINUSE") {
         console.error(
@@ -26,7 +45,10 @@ async function startServer() {
       process.exit(1);
     });
 
-    // 3. Graceful shutdown
+    // 4. Background jobs (renewals, overdue invoices, offline registers, alert emails)
+    const stopScheduler = startScheduler();
+
+    // 5. Graceful shutdown
     let shuttingDown = false;
     const handleShutdown = async (signal) => {
       if (shuttingDown) return;
@@ -36,12 +58,13 @@ async function startServer() {
       const forceTimer = setTimeout(() => {
         console.error("Forced shutdown after timeout.");
         process.exit(1);
-      }, 10000);
+      }, 15000);
       forceTimer.unref();
 
       server.closeIdleConnections?.();
       server.close(async () => {
         console.log("HTTP server closed.");
+        await stopScheduler().catch(() => undefined);
         await pool.end();
         console.log("PostgreSQL pool closed.");
         clearTimeout(forceTimer);
@@ -52,7 +75,8 @@ async function startServer() {
     process.on("SIGTERM", () => handleShutdown("SIGTERM"));
     process.on("SIGINT", () => handleShutdown("SIGINT"));
   } catch (error) {
-    console.error("Failed to start server:", error);
+    console.error("Failed to start server:", error.message || error);
+    await pool.end().catch(() => undefined);
     process.exit(1);
   }
 }

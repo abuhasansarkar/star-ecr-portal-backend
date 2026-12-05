@@ -56,6 +56,7 @@ export async function initializeDatabase() {
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'electronic_journal_events' AND column_name = 'hash'
         ) AND to_regclass('public.z_reports') IS NOT NULL AND to_regclass('public.pos_device_tokens') IS NOT NULL AND to_regclass('public."twoFactor"') IS NOT NULL AND to_regclass('public.team_members') IS NOT NULL AND to_regclass('public.payment_intents') IS NOT NULL AND to_regclass('public.subscriptions') IS NOT NULL AND to_regclass('public.stock_movements') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'notifications' AND column_name = 'emailed_at')
           AND position('partially_refunded' in pg_get_functiondef(to_regproc('starpay_pos_transactions_guard'))) > 0 AS has_latest_migration;
     `);
     const { has_whitelist: hasWhitelist, has_latest_migration: hasLatestMigration } = rows[0];

@@ -4,15 +4,17 @@ services:
     container_name: starpay-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: starpay
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      # Set POSTGRES_PASSWORD in the environment (or a .env next to this file) on any shared server.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-starpay}
     ports:
-      - "5432:5432"
+      # Bound to localhost only: the database is never reachable from outside the host.
+      - "127.0.0.1:5432:5432"
     volumes:
       - starpay_postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d starpay"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -35,10 +37,15 @@ services:
     environment:
       PORT: 5000
       NODE_ENV: production
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/starpay
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-starpay}
       SAFT_STORAGE_DIR: /app/storage/saft-exports
     volumes:
       - starpay_saft_exports:/app/storage/saft-exports
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     depends_on:
       postgres:
         condition: service_healthy

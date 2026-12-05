@@ -14,9 +14,9 @@ import { createNotification } from "./notification.service.js";
  * Business decision: adjust prices and limits here (they are not merchant-editable).
  */
 export const PLANS = {
-  starter: { code: "starter", name: "Starter", priceOre: 14900, limits: { registers: 1, branches: 1, staff: 5, teamMembers: 1 } },
-  business: { code: "business", name: "Business", priceOre: 34900, limits: { registers: 3, branches: 3, staff: 25, teamMembers: 5 } },
-  pro: { code: "pro", name: "Pro", priceOre: 79900, limits: { registers: null, branches: null, staff: null, teamMembers: null } },
+  starter: { code: "starter", name: "Starter", priceOre: env.BILLING_PRICE_STARTER_ORE, limits: { registers: 1, branches: 1, staff: 5, teamMembers: 1 } },
+  business: { code: "business", name: "Business", priceOre: env.BILLING_PRICE_BUSINESS_ORE, limits: { registers: 3, branches: 3, staff: 25, teamMembers: 5 } },
+  pro: { code: "pro", name: "Pro", priceOre: env.BILLING_PRICE_PRO_ORE, limits: { registers: null, branches: null, staff: null, teamMembers: null } },
 };
 export const PLAN_CODES = Object.keys(PLANS);
 const VAT_RATE_BPS = 2500;
@@ -419,4 +419,41 @@ export async function markInvoicePaid(invoiceId, adminUserId) {
     await syncSubscription(tx, inv.merchantId);
     return serializeInvoice(paid);
   });
+}
+
+/** Invoice as printable HTML for StarPay admins (any merchant). */
+export async function getInvoiceHtmlForAdmin(invoiceId) {
+  const [inv] = await db.select({ merchantId: billingInvoices.merchantId }).from(billingInvoices).where(eq(billingInvoices.id, invoiceId)).limit(1);
+  if (!inv) throw new ApiError(404, "Invoice not found.");
+  return getInvoiceHtml(inv.merchantId, invoiceId);
+}
+
+// ---------------------------------------------------------------------------
+// Background job
+// ---------------------------------------------------------------------------
+
+/**
+ * Brings every live subscription up to date (trial ends, monthly renewals and invoices, overdue
+ * status, cancellations at period end) without waiting for the merchant to open the portal.
+ * Each merchant runs in its own transaction, so one failure never blocks the others.
+ */
+export async function syncAllSubscriptions({ limit = 1000 } = {}) {
+  const due = await db
+    .select({ merchantId: subscriptions.merchantId })
+    .from(subscriptions)
+    .where(sql`${subscriptions.status} IN ('trialing', 'active', 'past_due')`)
+    .orderBy(subscriptions.updatedAt)
+    .limit(limit);
+  let synced = 0;
+  let failed = 0;
+  for (const { merchantId } of due) {
+    try {
+      await db.transaction((tx) => syncSubscription(tx, merchantId));
+      synced++;
+    } catch (error) {
+      failed++;
+      console.error(`Subscription sync failed for merchant ${merchantId}:`, error.message);
+    }
+  }
+  return { checked: due.length, synced, failed };
 }
