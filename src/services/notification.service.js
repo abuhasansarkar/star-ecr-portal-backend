@@ -1,0 +1,134 @@
+import { and, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { db } from "../config/db.js";
+import { env } from "../config/env.js";
+import { notifications, posRegisters, subscriptions } from "../db/schema.js";
+import { ApiError } from "../utils/ApiError.js";
+
+export const NOTIFICATION_TYPES = [
+  "low_stock",
+  "out_of_stock",
+  "shift_difference",
+  "register_offline",
+  "trial_ending",
+  "trial_expired",
+  "invoice_issued",
+  "invoice_overdue",
+];
+
+function serialize(row) {
+  return {
+    id: row.id,
+    type: row.type,
+    severity: row.severity,
+    title: row.title,
+    body: row.body,
+    link: row.link,
+    data: row.data ?? {},
+    readAt: row.readAt,
+    createdAt: row.createdAt,
+  };
+}
+
+/**
+ * Records a notification. With a dedupeKey the call is idempotent: the same event (one stock drop,
+ * one outage, one invoice) never produces two alerts. Safe inside a sale's DB transaction.
+ * `title`/`body` are English fallbacks; the portal renders `type` + `data` in the user's language.
+ */
+export async function createNotification(executor, { merchantId, type, severity = "info", title, body = "", link = null, data = {}, dedupeKey = null }) {
+  const [row] = await (executor || db)
+    .insert(notifications)
+    .values({ merchantId, type, severity, title: String(title).slice(0, 200), body, link, data, dedupeKey })
+    .onConflictDoNothing()
+    .returning();
+  return row ? serialize(row) : null;
+}
+
+// Background-style checks run lazily when the portal asks for notifications, at most once a
+// minute per merchant, so no scheduler is needed to notice an offline register or a trial ending.
+const lastCheck = new Map();
+const CHECK_INTERVAL_MS = 60 * 1000;
+
+async function runLazyChecks(merchantId) {
+  const now = Date.now();
+  if (now - (lastCheck.get(merchantId) || 0) < CHECK_INTERVAL_MS) return;
+  lastCheck.set(merchantId, now);
+  if (lastCheck.size > 10000) lastCheck.clear();
+
+  // Registers that stopped sending heartbeats (one alert per outage: keyed by the last heartbeat).
+  const cutoff = new Date(now - env.REGISTER_OFFLINE_AFTER_MINUTES * 60 * 1000);
+  const silent = await db
+    .select({ id: posRegisters.id, name: posRegisters.name, terminalId: posRegisters.terminalId, lastHeartbeatAt: posRegisters.lastHeartbeatAt })
+    .from(posRegisters)
+    .where(and(eq(posRegisters.merchantId, merchantId), isNotNull(posRegisters.lastHeartbeatAt), lt(posRegisters.lastHeartbeatAt, cutoff)));
+  for (const r of silent) {
+    // Ignore registers that have been silent for over a week: they are stored away, not failing.
+    if (now - r.lastHeartbeatAt.getTime() > 7 * 24 * 60 * 60 * 1000) continue;
+    await createNotification(db, {
+      merchantId,
+      type: "register_offline",
+      severity: "warning",
+      title: `Register ${r.name} is offline`,
+      body: `No heartbeat from ${r.terminalId} since ${r.lastHeartbeatAt.toISOString()}.`,
+      link: "/dashboard/operations",
+      data: { registerId: r.id, name: r.name, terminalId: r.terminalId, lastHeartbeatAt: r.lastHeartbeatAt.toISOString() },
+      dedupeKey: `register_offline:${r.id}:${r.lastHeartbeatAt.toISOString()}`,
+    });
+  }
+
+  // Trial ending within 3 days.
+  const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.merchantId, merchantId)).limit(1);
+  if (sub?.status === "trialing" && sub.trialEndsAt) {
+    const msLeft = sub.trialEndsAt.getTime() - now;
+    if (msLeft > 0 && msLeft <= 3 * 24 * 60 * 60 * 1000) {
+      await createNotification(db, {
+        merchantId,
+        type: "trial_ending",
+        severity: "warning",
+        title: "Your free trial ends soon",
+        body: "Choose a plan to keep adding registers, staff and team members.",
+        link: "/dashboard/billing",
+        data: { trialEndsAt: sub.trialEndsAt.toISOString() },
+        dedupeKey: `trial_ending:${sub.trialEndsAt.toISOString()}`,
+      });
+    }
+  }
+}
+
+export async function listNotifications(merchantId, { unreadOnly = false, limit = 30 } = {}) {
+  await runLazyChecks(merchantId).catch((error) => console.error("Notification checks failed:", error.message));
+  const where = unreadOnly
+    ? and(eq(notifications.merchantId, merchantId), isNull(notifications.readAt))
+    : eq(notifications.merchantId, merchantId);
+  const [rows, [{ unread }]] = await Promise.all([
+    db.select().from(notifications).where(where).orderBy(desc(notifications.createdAt)).limit(Math.min(Math.max(limit, 1), 100)),
+    db
+      .select({ unread: sql`COUNT(*)::int` })
+      .from(notifications)
+      .where(and(eq(notifications.merchantId, merchantId), isNull(notifications.readAt))),
+  ]);
+  return { items: rows.map(serialize), unreadCount: unread };
+}
+
+export async function markNotificationRead(merchantId, id) {
+  const [row] = await db
+    .update(notifications)
+    .set({ readAt: sql`COALESCE(${notifications.readAt}, NOW())` })
+    .where(and(eq(notifications.id, id), eq(notifications.merchantId, merchantId)))
+    .returning();
+  if (!row) throw new ApiError(404, "Notification not found.");
+  return serialize(row);
+}
+
+export async function markAllNotificationsRead(merchantId) {
+  const rows = await db
+    .update(notifications)
+    .set({ readAt: new Date() })
+    .where(and(eq(notifications.merchantId, merchantId), isNull(notifications.readAt)))
+    .returning({ id: notifications.id });
+  return { updated: rows.length };
+}
+
+/** Test hook: forget the once-a-minute throttle. */
+export function resetNotificationChecks() {
+  lastCheck.clear();
+}

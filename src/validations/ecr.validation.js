@@ -171,6 +171,8 @@ export const createTransactionSchema = z.object({
     shiftId: z.string().uuid().nullable().optional(),
     staffSessionId: z.string().uuid().nullable().optional(),
     customerReference: z.string().trim().max(64).nullable().optional(),
+    // Loyalty customer (earns points on live sales).
+    customerId: z.string().uuid().nullable().optional(),
     // Client-generated idempotency key (e.g. a UUID created when the sale starts on the POS).
     clientTransactionId: z.string().trim().min(8).max(64).optional(),
     isTraining: z.boolean().optional().default(false),
@@ -226,6 +228,8 @@ export const refundTransactionSchema = z.object({
         .optional(),
       /** How the money is returned (e.g. CASH, CARD). Defaults to how the customer paid. */
       refundPaymentMethodCode: z.string().trim().min(1).max(20).optional(),
+      /** Put the returned goods back in stock (default). false for damaged or discarded goods. */
+      restock: z.boolean().optional(),
     })
     .optional()
     .default({}),

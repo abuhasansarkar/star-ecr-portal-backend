@@ -1,5 +1,7 @@
 import crypto from "crypto";
 import { db } from "../config/db.js";
+import { assertWithinPlanLimit } from "./billing.service.js";
+import { createNotification } from "./notification.service.js";
 import {
   user as userTable,
   branches,
@@ -76,6 +78,7 @@ export async function listBranches(merchantId) {
 }
 
 export async function createBranch(merchantId, payload) {
+  await assertWithinPlanLimit(merchantId, "branches");
   const [created] = await db
     .insert(branches)
     .values({
@@ -219,6 +222,7 @@ export async function listStaffAccounts(merchantId) {
 }
 
 export async function createStaffAccount(merchantId, payload) {
+  await assertWithinPlanLimit(merchantId, "staff");
   await assertMerchantRefsOwned(db, merchantId, {
     branchId: payload.branchId,
     roleId: payload.roleId,
@@ -651,6 +655,19 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
       .returning();
 
     if (!closed) throw new ApiError(409, "Shift is already closed.");
+
+    if (cashDifferenceOre !== 0) {
+      await createNotification(tx, {
+        merchantId,
+        type: "shift_difference",
+        severity: Math.abs(cashDifferenceOre) >= 10000 ? "critical" : "warning",
+        title: `Cash difference of ${oreToDkk(cashDifferenceOre)} DKK at shift close`,
+        body: `Expected ${oreToDkk(expectedCashOre)} DKK, counted ${oreToDkk(closingCashCountedOre)} DKK.`,
+        link: "/dashboard/operations",
+        data: { shiftId: closed.id, difference: oreToDkk(cashDifferenceOre), expected: oreToDkk(expectedCashOre), counted: oreToDkk(closingCashCountedOre) },
+        dedupeKey: `shift_difference:${closed.id}`,
+      });
+    }
 
     await appendJournalEvent(tx, {
       merchantId,

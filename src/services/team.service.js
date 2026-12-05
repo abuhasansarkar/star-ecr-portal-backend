@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
+import { assertWithinPlanLimit } from "./billing.service.js";
 import { env } from "../config/env.js";
 import { auth } from "../config/auth.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
@@ -27,6 +28,8 @@ const OWNER_ONLY = [
   [null, /^\/auth\/admin(\/|$)/],
   [null, /^\/auth\/crypto-whitelist(\/|$)/],
   ["PATCH", /^\/auth\/me$/],
+  // Subscription and payment of StarPay itself is the account owner's decision.
+  ["POST", /^\/billing(\/|$)/],
 ];
 
 /** Writes an accountant may do (everything else they can only read). */
@@ -75,6 +78,7 @@ async function sendInviteEmail({ email, link, companyName, role, inviterName }) 
 }
 
 export async function createInvitation(merchantId, { email, role }, inviter) {
+  await assertWithinPlanLimit(merchantId, "teamMembers");
   const normalized = normalizeEmail(email);
   if (!TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
   const [existing] = await db.select({ id: user.id }).from(user).where(sql`LOWER(${user.email}) = ${normalized}`).limit(1);

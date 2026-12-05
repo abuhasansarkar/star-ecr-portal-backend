@@ -33,6 +33,10 @@ const DEVICE_ALLOWLIST = [
   ["POST", /^\/payments\/intents$/],
   ["GET", new RegExp(`^/payments/intents/${UUID}$`)],
   ["POST", new RegExp(`^/payments/intents/${UUID}/cancel$`)],
+  ["GET", /^\/customers$/],
+  ["POST", /^\/customers$/],
+  ["GET", new RegExp(`^/customers/${UUID}$`)],
+  ["GET", /^\/loyalty\/settings$/],
   ["GET", /^\/reports\/x$/],
   ["POST", /^\/reports\/z$/],
 ];

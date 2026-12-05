@@ -41,6 +41,8 @@ import {
   loadSaleIntents,
   refundToCard,
 } from "./payment.service.js";
+import { applyReceiptStock } from "./inventory.service.js";
+import { assertCustomerForSale, recordCustomerSale, reverseCustomerPoints } from "./customer.service.js";
 
 function serializeTransaction(txRow, lines = undefined, payments = undefined) {
   const result = {
@@ -61,6 +63,7 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
     status: txRow.status,
     originalTransactionId: txRow.originalTransactionId,
     customerReference: txRow.customerReference,
+    customerId: txRow.customerId ?? null,
     isTraining: txRow.isTraining,
     createdAt: txRow.createdAt,
   };
@@ -199,6 +202,7 @@ export async function createPosTransaction(merchantId, payload) {
       payload.deviceId
     );
     await assertShiftOpen(tx, merchantId, payload.shiftId);
+    await assertCustomerForSale(tx, merchantId, payload.customerId);
 
     if (payload.staffUserId) {
       await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "sale");
@@ -410,6 +414,7 @@ export async function createPosTransaction(merchantId, payload) {
         clientTransactionId: payload.clientTransactionId ?? null,
         status: "completed",
         customerReference: payload.customerReference ?? null,
+        customerId: payload.customerId ?? null,
         isTraining,
       })
       .returning();
@@ -426,6 +431,15 @@ export async function createPosTransaction(merchantId, payload) {
 
     for (const c of claimedIntents) {
       await attachIntentToSale(tx, c.intentId, createdTx.id, c.methodId);
+    }
+
+    // Phase 5: live sales take goods off the shelf and earn loyalty points. Training sales do neither.
+    let loyalty = null;
+    if (!isTraining) {
+      await applyReceiptStock(tx, { merchantId, lines: insertedLines, kind: "sale", transactionId: createdTx.id });
+      if (createdTx.customerId) {
+        loyalty = await recordCustomerSale(tx, merchantId, { customerId: createdTx.customerId, transactionId: createdTx.id, amountDueOre });
+      }
     }
 
     await appendJournalEvent(tx, {
@@ -454,7 +468,7 @@ export async function createPosTransaction(merchantId, payload) {
       },
     });
 
-    return serializeTransaction(createdTx, insertedLines, insertedPayments);
+    return { ...serializeTransaction(createdTx, insertedLines, insertedPayments), ...(loyalty ? { loyalty } : {}) };
   });
 }
 
@@ -562,6 +576,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         status: "completed",
         originalTransactionId: orig.id,
         customerReference: orig.customerReference,
+        customerId: orig.customerId ?? null,
         isTraining: orig.isTraining,
       })
       .returning();
@@ -587,6 +602,27 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         }))
       )
       .returning();
+
+    // Phase 5: returned goods go back on the shelf (unless restock: false, e.g. damaged goods),
+    // and the customer gives back the points this part of the sale earned.
+    let loyalty = null;
+    if (!orig.isTraining) {
+      if (payload.restock !== false) {
+        await applyReceiptStock(tx, {
+          merchantId,
+          lines: plan.lines.map((l) => ({ productId: l.source.productId, quantityMilli: l.quantityMilli })),
+          kind: "refund",
+          transactionId: refundTx.id,
+          reason: payload.reason || null,
+        });
+      }
+      loyalty = await reverseCustomerPoints(tx, merchantId, {
+        orig,
+        refundTxId: refundTx.id,
+        refundAmountOre: -(plan.grossOre + plan.roundingOre),
+        fullyRefunded: plan.fullyRefunded,
+      });
+    }
 
     // Money that came from an approved card payment goes back through the same provider.
     const cardRefunds = [];
@@ -629,7 +665,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       },
     });
 
-    return serializeTransaction(refundTx, refundLines, refundPayments);
+    return { ...serializeTransaction(refundTx, refundLines, refundPayments), ...(loyalty?.pointsReversed ? { loyalty } : {}) };
   });
 }
 

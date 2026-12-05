@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
+import { assertWithinPlanLimit } from "./billing.service.js";
 import { env } from "../config/env.js";
 import { branches, posDeviceTokens, posPairingCodes, posRegisters, user } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -33,6 +34,7 @@ function generatePairingCode() {
 
 /** Portal: create a one-time pairing code for a new or replacement POS device. */
 export async function createPairingCode(merchantId, { name, branchId = null }, actorUserId = merchantId) {
+  await assertWithinPlanLimit(merchantId, "registers");
   if (branchId) {
     const [branch] = await db
       .select({ id: branches.id })

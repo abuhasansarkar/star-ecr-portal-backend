@@ -1,4 +1,5 @@
 import { db } from "../config/db.js";
+import { assertWithinPlanLimit } from "./billing.service.js";
 import { posRegisters, products, branches, posTransactions, electronicJournalEvents } from "../db/schema.js";
 import { eq, and, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
@@ -86,6 +87,8 @@ export async function recordRegisterHeartbeat(
     return updated;
   }
 
+  // A new terminal id adds a register to the plan's allowance.
+  await assertWithinPlanLimit(merchantId, "registers");
   const [created] = await db
     .insert(posRegisters)
     .values({

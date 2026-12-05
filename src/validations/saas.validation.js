@@ -1,0 +1,133 @@
+import { z } from "zod";
+import { parseMoneyInputToDkk } from "../utils/pricing.js";
+
+const id = z.object({ id: z.string().uuid("Invalid resource ID") });
+const productIdParam = z.object({ productId: z.string().uuid("Invalid product ID") });
+const page = z.coerce.number().int().min(1).max(100000).optional().default(1);
+const limit = (max = 100, def = 50) => z.coerce.number().int().min(1).max(max).optional().default(def);
+
+// Quantities accept Danish decimals ("2,5") like money fields.
+const quantity = z.preprocess(
+  (val) => {
+    const parsed = parseMoneyInputToDkk(val);
+    return parsed === null ? val : parsed;
+  },
+  z.number({ error: "Quantity must be a number (e.g. 12 or 2,5)" }).min(-1000000).max(1000000)
+);
+const nonNegativeQuantity = z.preprocess(
+  (val) => {
+    if (val === null || val === "") return null;
+    const parsed = parseMoneyInputToDkk(val);
+    return parsed === null ? val : parsed;
+  },
+  z.number().min(0).max(1000000).nullable()
+);
+
+/* --------------------------------------------------------------- Inventory */
+
+export const listInventorySchema = z.object({
+  query: z.object({
+    search: z.string().trim().max(100).optional().default(""),
+    filter: z.enum(["all", "tracked", "untracked", "low", "out"]).optional().default("all"),
+    page,
+    limit: limit(200, 50),
+  }),
+});
+
+export const stockSettingsSchema = z.object({
+  params: productIdParam,
+  body: z
+    .object({
+      trackStock: z.boolean().optional(),
+      lowStockThreshold: nonNegativeQuantity.optional(),
+      initialQuantity: nonNegativeQuantity.optional(),
+    })
+    .refine((b) => Object.keys(b).length > 0, "Nothing to change."),
+});
+
+export const adjustStockSchema = z.object({
+  params: productIdParam,
+  body: z.object({
+    kind: z.enum(["receive", "adjust", "count", "waste"]),
+    quantity,
+    reason: z.string().trim().max(200).optional(),
+  }),
+});
+
+export const listMovementsSchema = z.object({
+  query: z.object({ productId: z.string().uuid().optional(), page, limit: limit(200, 50) }),
+});
+
+/* --------------------------------------------------------------- Customers */
+
+const email = z.string().trim().toLowerCase().email("Enter a valid email address").max(200);
+const phone = z
+  .string()
+  .trim()
+  .max(30)
+  .regex(/^\+?[\d\s-]{6,20}$/, "Enter a valid phone number");
+
+const customerFields = {
+  name: z.string().trim().min(1, "Name is required").max(120),
+  email: z.union([email, z.literal("")]).nullable().optional().transform((v) => v || null),
+  phone: z.union([phone, z.literal("")]).nullable().optional().transform((v) => v || null),
+  notes: z.string().trim().max(1000).optional(),
+  marketingConsent: z.boolean().optional(),
+};
+
+export const listCustomersSchema = z.object({
+  query: z.object({
+    search: z.string().trim().max(100).optional().default(""),
+    page,
+    limit: limit(100, 50),
+    includeAnonymized: z.enum(["true", "false"]).optional().transform((v) => v === "true"),
+  }),
+});
+
+export const createCustomerSchema = z.object({ body: z.object(customerFields) });
+
+export const updateCustomerSchema = z.object({
+  params: id,
+  body: z
+    .object({ ...customerFields, name: customerFields.name.optional() })
+    .refine((b) => Object.keys(b).length > 0, "Nothing to change."),
+});
+
+export const customerIdSchema = z.object({ params: id });
+
+export const changePointsSchema = z.object({
+  params: id,
+  body: z.object({
+    kind: z.enum(["redeem", "adjust"]),
+    points: z.coerce.number().int().min(-1000000).max(1000000),
+    reason: z.string().trim().max(200).optional(),
+  }),
+});
+
+export const loyaltySettingsSchema = z.object({
+  body: z.object({
+    enabled: z.boolean().optional(),
+    pointsPerDkk: z.coerce.number().min(0).max(100).optional(),
+    rewardThresholdPoints: z.coerce.number().int().min(1).max(10000000).optional(),
+    rewardDescription: z.string().trim().max(200).optional(),
+  }),
+});
+
+/* ----------------------------------------------------------- Notifications */
+
+export const listNotificationsSchema = z.object({
+  query: z.object({
+    unreadOnly: z.enum(["true", "false"]).optional().transform((v) => v === "true"),
+    limit: limit(100, 30),
+  }),
+});
+
+export const notificationIdSchema = z.object({ params: id });
+
+/* ----------------------------------------------------------------- Billing */
+
+export const choosePlanSchema = z.object({ body: z.object({ plan: z.enum(["starter", "business", "pro"]) }) });
+export const invoiceIdSchema = z.object({ params: id });
+export const adminInvoicesSchema = z.object({
+  query: z.object({ status: z.enum(["open", "paid", "void", "all"]).optional().default("open") }),
+});

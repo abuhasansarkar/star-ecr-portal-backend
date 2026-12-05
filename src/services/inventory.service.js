@@ -1,0 +1,277 @@
+import { and, asc, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
+import { db } from "../config/db.js";
+import { products, stockMovements } from "../db/schema.js";
+import { ApiError } from "../utils/ApiError.js";
+import { recordConfigAudit } from "../utils/audit.js";
+import { oreToDkk } from "../utils/pricing.js";
+import { createNotification } from "./notification.service.js";
+
+export const MANUAL_STOCK_KINDS = ["receive", "adjust", "count", "waste"];
+const MAX_STOCK_MILLI = 2_000_000_000; // integer column headroom (2 million units)
+
+const toMilli = (qty) => Math.round(Number(qty) * 1000);
+const fromMilli = (milli) => (milli === null || milli === undefined ? null : milli / 1000);
+
+function stockStatus(p) {
+  if (!p.trackStock) return "untracked";
+  if (p.stockQuantityMilli <= 0) return "out";
+  if (p.lowStockThresholdMilli !== null && p.stockQuantityMilli <= p.lowStockThresholdMilli) return "low";
+  return "ok";
+}
+
+function serializeItem(p) {
+  const qty = p.stockQuantityMilli;
+  return {
+    productId: p.id,
+    name: p.name,
+    barcode: p.barcode,
+    productCode: p.productCode,
+    unit: p.unit,
+    categoryId: p.categoryId,
+    isActive: p.isActive,
+    trackStock: p.trackStock,
+    stockQuantity: fromMilli(qty),
+    lowStockThreshold: fromMilli(p.lowStockThresholdMilli),
+    purchasePrice: oreToDkk(p.purchasePriceOre),
+    salePrice: oreToDkk(p.salePriceOre),
+    stockValue: p.trackStock && qty > 0 ? oreToDkk(Math.round((p.purchasePriceOre * qty) / 1000)) : 0,
+    status: stockStatus(p),
+  };
+}
+
+function serializeMovement(m) {
+  return {
+    id: m.id,
+    productId: m.productId,
+    productName: m.productName ?? null,
+    kind: m.kind,
+    quantity: fromMilli(m.quantityMilli),
+    balanceAfter: fromMilli(m.balanceAfterMilli),
+    reason: m.reason,
+    transactionId: m.transactionId,
+    createdByUserId: m.createdByUserId,
+    createdAt: m.createdAt,
+  };
+}
+
+/**
+ * Applies one stock change to a product that tracks stock (others are skipped and return null).
+ * Locks the product row, writes the movement, and raises a low/out-of-stock alert when the level
+ * crosses the threshold on the way down. Stock may go negative: a sale is never refused because the
+ * shelf count drifted; the negative figure tells the merchant to recount.
+ */
+export async function applyStockMovement(tx, { merchantId, productId, deltaMilli, kind, reason = null, transactionId = null, actorUserId = null }) {
+  const [p] = await tx
+    .select()
+    .from(products)
+    .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
+    .for("update")
+    .limit(1);
+  if (!p || !p.trackStock) return null;
+
+  const before = p.stockQuantityMilli;
+  const after = before + deltaMilli;
+  if (Math.abs(after) > MAX_STOCK_MILLI) throw new ApiError(400, "Stock level is out of range.");
+
+  await tx.update(products).set({ stockQuantityMilli: after }).where(eq(products.id, p.id));
+  const [movement] = await tx
+    .insert(stockMovements)
+    .values({ merchantId, productId: p.id, kind, quantityMilli: deltaMilli, balanceAfterMilli: after, reason, transactionId, createdByUserId: actorUserId })
+    .returning();
+
+  const threshold = p.lowStockThresholdMilli;
+  const crossedOut = before > 0 && after <= 0;
+  const crossedLow = !crossedOut && threshold !== null && before > threshold && after <= threshold;
+  if (crossedOut || crossedLow) {
+    await createNotification(tx, {
+      merchantId,
+      type: crossedOut ? "out_of_stock" : "low_stock",
+      severity: crossedOut ? "critical" : "warning",
+      title: crossedOut ? `${p.name} is out of stock` : `${p.name} is running low`,
+      body: `${fromMilli(after)} ${p.unit} left.`,
+      link: "/dashboard/inventory",
+      data: { productId: p.id, name: p.name, unit: p.unit, quantity: fromMilli(after), threshold: fromMilli(threshold) },
+      dedupeKey: `stock:${movement.id}`,
+    });
+  }
+  return { ...serializeMovement(movement), productName: p.name };
+}
+
+/**
+ * Stock effect of a live sale or refund: one movement per tracked product (lines for the same
+ * product are summed). Products are locked in id order so concurrent writers cannot deadlock.
+ */
+export async function applyReceiptStock(tx, { merchantId, lines, kind, transactionId, reason = null }) {
+  const byProduct = new Map();
+  for (const l of lines) {
+    if (!l.productId || !l.quantityMilli) continue;
+    byProduct.set(l.productId, (byProduct.get(l.productId) || 0) + l.quantityMilli);
+  }
+  const movements = [];
+  for (const productId of [...byProduct.keys()].sort()) {
+    // A sale line of +2 units takes 2 off the shelf; a refund line of -2 units puts 2 back.
+    const m = await applyStockMovement(tx, { merchantId, productId, deltaMilli: -byProduct.get(productId), kind, reason, transactionId });
+    if (m) movements.push(m);
+  }
+  return movements;
+}
+
+async function loadOwnedProduct(executor, merchantId, productId, { lock = false } = {}) {
+  let q = executor
+    .select()
+    .from(products)
+    .where(and(eq(products.id, productId), eq(products.merchantId, merchantId), isNull(products.deletedAt)))
+    .limit(1);
+  if (lock) q = q.for("update");
+  const [p] = await q;
+  if (!p) throw new ApiError(404, "Product not found.");
+  return p;
+}
+
+export async function listInventory(merchantId, { search = "", filter = "all", page = 1, limit = 50 } = {}) {
+  const conditions = [eq(products.merchantId, merchantId), isNull(products.deletedAt)];
+  const term = search.trim();
+  if (term) {
+    const like = `%${term.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+    conditions.push(or(ilike(products.name, like), ilike(products.barcode, like), ilike(products.productCode, like)));
+  }
+  if (filter === "tracked") conditions.push(eq(products.trackStock, true));
+  if (filter === "untracked") conditions.push(eq(products.trackStock, false));
+  if (filter === "out") conditions.push(eq(products.trackStock, true), sql`${products.stockQuantityMilli} <= 0`);
+  if (filter === "low") {
+    conditions.push(
+      eq(products.trackStock, true),
+      sql`${products.stockQuantityMilli} > 0 AND ${products.lowStockThresholdMilli} IS NOT NULL AND ${products.stockQuantityMilli} <= ${products.lowStockThresholdMilli}`
+    );
+  }
+  const where = and(...conditions);
+  const offset = (page - 1) * limit;
+
+  const [rows, [{ total }], [summary]] = await Promise.all([
+    db
+      .select()
+      .from(products)
+      .where(where)
+      // Problems first: out of stock, then low, then the rest by name.
+      .orderBy(
+        desc(products.trackStock),
+        sql`CASE WHEN ${products.stockQuantityMilli} <= 0 THEN 0 WHEN ${products.lowStockThresholdMilli} IS NOT NULL AND ${products.stockQuantityMilli} <= ${products.lowStockThresholdMilli} THEN 1 ELSE 2 END`,
+        asc(products.name)
+      )
+      .limit(limit)
+      .offset(offset),
+    db.select({ total: sql`COUNT(*)::int` }).from(products).where(where),
+    db
+      .select({
+        tracked: sql`COUNT(*) FILTER (WHERE ${products.trackStock})::int`,
+        out: sql`COUNT(*) FILTER (WHERE ${products.trackStock} AND ${products.stockQuantityMilli} <= 0)::int`,
+        low: sql`COUNT(*) FILTER (WHERE ${products.trackStock} AND ${products.stockQuantityMilli} > 0 AND ${products.lowStockThresholdMilli} IS NOT NULL AND ${products.stockQuantityMilli} <= ${products.lowStockThresholdMilli})::int`,
+        valueOre: sql`COALESCE(SUM(CASE WHEN ${products.trackStock} AND ${products.stockQuantityMilli} > 0 THEN ROUND(${products.purchasePriceOre}::numeric * ${products.stockQuantityMilli} / 1000) ELSE 0 END), 0)::bigint`,
+      })
+      .from(products)
+      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt))),
+  ]);
+
+  return {
+    items: rows.map(serializeItem),
+    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    summary: { trackedCount: summary.tracked, lowCount: summary.low, outCount: summary.out, stockValue: oreToDkk(Number(summary.valueOre)) },
+  };
+}
+
+/** Turns tracking on/off and sets the low-stock threshold; an opening count can be given. */
+export async function updateStockSettings(merchantId, productId, { trackStock, lowStockThreshold, initialQuantity }, actorUserId = merchantId) {
+  return db.transaction(async (tx) => {
+    const p = await loadOwnedProduct(tx, merchantId, productId, { lock: true });
+    const patch = {};
+    if (trackStock !== undefined) patch.trackStock = trackStock;
+    if (lowStockThreshold !== undefined) patch.lowStockThresholdMilli = lowStockThreshold === null ? null : toMilli(lowStockThreshold);
+    if (Object.keys(patch).length) {
+      await tx.update(products).set(patch).where(eq(products.id, p.id));
+      await recordConfigAudit(tx, {
+        merchantId,
+        actorUserId,
+        entityType: "product_stock_settings",
+        entityId: p.id,
+        action: "update",
+        oldValues: { trackStock: p.trackStock, lowStockThreshold: fromMilli(p.lowStockThresholdMilli) },
+        newValues: { trackStock: patch.trackStock ?? p.trackStock, lowStockThreshold: fromMilli(patch.lowStockThresholdMilli ?? p.lowStockThresholdMilli) },
+      });
+    }
+    const tracking = patch.trackStock ?? p.trackStock;
+    if (initialQuantity !== undefined && initialQuantity !== null) {
+      if (!tracking) throw new ApiError(400, "Turn on stock tracking to record an opening count.");
+      const delta = toMilli(initialQuantity) - p.stockQuantityMilli;
+      if (delta !== 0) await applyStockMovement(tx, { merchantId, productId: p.id, deltaMilli: delta, kind: "count", reason: "Opening count", actorUserId });
+    }
+    const [fresh] = await tx.select().from(products).where(eq(products.id, p.id));
+    return serializeItem(fresh);
+  });
+}
+
+/**
+ * Manual stock entry: receive (+), waste (-), adjust (signed correction) or count (set the level
+ * to what is on the shelf). Every entry is kept in the movement history with its reason.
+ */
+export async function adjustStock(merchantId, productId, { kind, quantity, reason }, actorUserId = merchantId) {
+  if (!MANUAL_STOCK_KINDS.includes(kind)) throw new ApiError(400, "Unknown stock movement type.");
+  return db.transaction(async (tx) => {
+    const p = await loadOwnedProduct(tx, merchantId, productId, { lock: true });
+    if (!p.trackStock) throw new ApiError(409, "Turn on stock tracking for this product first.");
+    const q = toMilli(quantity);
+    let delta;
+    if (kind === "receive") {
+      if (q <= 0) throw new ApiError(400, "Received quantity must be greater than zero.");
+      delta = q;
+    } else if (kind === "waste") {
+      if (q <= 0) throw new ApiError(400, "Wasted quantity must be greater than zero.");
+      delta = -q;
+    } else if (kind === "adjust") {
+      if (q === 0) throw new ApiError(400, "A correction cannot be zero.");
+      delta = q;
+    } else {
+      if (q < 0) throw new ApiError(400, "A counted quantity cannot be negative.");
+      delta = q - p.stockQuantityMilli;
+      if (delta === 0) {
+        // Nothing changed, but the count itself is worth keeping as evidence.
+        const [m] = await tx
+          .insert(stockMovements)
+          .values({ merchantId, productId: p.id, kind, quantityMilli: 0, balanceAfterMilli: p.stockQuantityMilli, reason: reason || null, createdByUserId: actorUserId })
+          .returning();
+        return { movement: { ...serializeMovement(m), productName: p.name }, item: serializeItem(p) };
+      }
+    }
+    const movement = await applyStockMovement(tx, { merchantId, productId: p.id, deltaMilli: delta, kind, reason: reason || null, actorUserId });
+    const [fresh] = await tx.select().from(products).where(eq(products.id, p.id));
+    return { movement, item: serializeItem(fresh) };
+  });
+}
+
+export async function listStockMovements(merchantId, { productId, page = 1, limit = 50 } = {}) {
+  const where = productId
+    ? and(eq(stockMovements.merchantId, merchantId), eq(stockMovements.productId, productId))
+    : eq(stockMovements.merchantId, merchantId);
+  const [rows, [{ total }]] = await Promise.all([
+    db
+      .select({
+        id: stockMovements.id,
+        productId: stockMovements.productId,
+        productName: products.name,
+        kind: stockMovements.kind,
+        quantityMilli: stockMovements.quantityMilli,
+        balanceAfterMilli: stockMovements.balanceAfterMilli,
+        reason: stockMovements.reason,
+        transactionId: stockMovements.transactionId,
+        createdByUserId: stockMovements.createdByUserId,
+        createdAt: stockMovements.createdAt,
+      })
+      .from(stockMovements)
+      .innerJoin(products, eq(products.id, stockMovements.productId))
+      .where(where)
+      .orderBy(desc(stockMovements.createdAt), desc(stockMovements.id))
+      .limit(limit)
+      .offset((page - 1) * limit),
+    db.select({ total: sql`COUNT(*)::int` }).from(stockMovements).where(where),
+  ]);
+  return { items: rows.map(serializeMovement), pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
+}

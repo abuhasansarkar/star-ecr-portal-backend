@@ -327,6 +327,10 @@ export const products = pgTable(
     isTaxInclusive: boolean("is_tax_inclusive").default(true).notNull(),
     isStarred: boolean("is_starred").default(false).notNull(),
     isActive: boolean("is_active").default(true).notNull(),
+    // Inventory (phase 5): opt-in per product. Quantities in thousandths of a unit like sale lines.
+    trackStock: boolean("track_stock").default(false).notNull(),
+    stockQuantityMilli: integer("stock_quantity_milli").default(0).notNull(),
+    lowStockThresholdMilli: integer("low_stock_threshold_milli"),
     version: integer("version").default(sql`nextval('catalog_sync_version_seq')`).notNull(),
     syncedAt: timestamp("synced_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
@@ -559,6 +563,8 @@ export const posTransactions = pgTable(
     status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | partially_refunded | refunded | voided
     originalTransactionId: uuid("original_transaction_id"),
     customerReference: varchar("customer_reference", { length: 64 }),
+    // Loyalty customer (phase 5). Optional; kept when the customer is anonymised (GDPR erasure).
+    customerId: uuid("customer_id").references(() => customers.id, { onDelete: "set null" }),
     isTraining: boolean("is_training").default(false).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
@@ -571,6 +577,7 @@ export const posTransactions = pgTable(
       .on(table.merchantId, table.clientTransactionId)
       .where(sql`client_transaction_id IS NOT NULL`),
     index("pos_transactions_merchant_dt_idx").on(table.merchantId, table.transactionDatetime),
+    index("pos_transactions_customer_idx").on(table.customerId),
   ]
 );
 
@@ -1035,5 +1042,212 @@ export const paymentIntents = pgTable(
       .on(table.transactionId)
       .where(sql`kind = 'sale' AND transaction_id IS NOT NULL`),
     index("payment_intents_original_idx").on(table.originalIntentId),
+  ]
+);
+
+/* ===========================================================================
+ * Phase 5: SaaS layer (inventory, notifications, customers & loyalty, billing)
+ * ========================================================================= */
+
+/**
+ * Stock movements: append-only history of every change to a product's stock level. Sales and
+ * refunds write here automatically (live receipts only); receipts of goods, counts, waste and
+ * corrections are entered in the portal.
+ */
+export const stockMovements = pgTable(
+  "stock_movements",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    // sale | refund | receive | adjust | count | waste
+    kind: varchar("kind", { length: 12 }).notNull(),
+    quantityMilli: integer("quantity_milli").notNull(), // signed change
+    balanceAfterMilli: integer("balance_after_milli").notNull(),
+    reason: varchar("reason", { length: 200 }),
+    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "set null" }),
+    createdByUserId: text("created_by_user_id"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("stock_movements_product_created_idx").on(table.productId, table.createdAt),
+    index("stock_movements_merchant_created_idx").on(table.merchantId, table.createdAt),
+  ]
+);
+
+/**
+ * In-app notifications. `type` + `data` let the portal render the text in the user's language;
+ * `dedupeKey` makes generators idempotent (one alert per stock drop, outage, shift, invoice).
+ */
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    type: varchar("type", { length: 40 }).notNull(),
+    severity: varchar("severity", { length: 10 }).default("info").notNull(), // info | warning | critical
+    title: varchar("title", { length: 200 }).notNull(),
+    body: text("body").default("").notNull(),
+    link: varchar("link", { length: 200 }),
+    data: jsonb("data").default({}).notNull(),
+    dedupeKey: varchar("dedupe_key", { length: 160 }),
+    readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("notifications_merchant_created_idx").on(table.merchantId, table.createdAt),
+    uniqueIndex("notifications_merchant_dedupe_idx")
+      .on(table.merchantId, table.dedupeKey)
+      .where(sql`dedupe_key IS NOT NULL`),
+  ]
+);
+
+/** Loyalty customers. Erasure (GDPR art. 17) anonymises the row so receipts keep their link. */
+export const customers = pgTable(
+  "customers",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    customerNumber: integer("customer_number").notNull(),
+    name: varchar("name", { length: 120 }).notNull(),
+    email: varchar("email", { length: 200 }),
+    phone: varchar("phone", { length: 30 }),
+    notes: text("notes").default("").notNull(),
+    marketingConsent: boolean("marketing_consent").default(false).notNull(),
+    marketingConsentAt: timestamp("marketing_consent_at", { withTimezone: true, mode: "date" }),
+    pointsBalance: integer("points_balance").default(0).notNull(),
+    totalSpentOre: bigint("total_spent_ore", { mode: "number" }).default(0).notNull(),
+    visitCount: integer("visit_count").default(0).notNull(),
+    lastVisitAt: timestamp("last_visit_at", { withTimezone: true, mode: "date" }),
+    anonymizedAt: timestamp("anonymized_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("customers_merchant_number_idx").on(table.merchantId, table.customerNumber),
+    uniqueIndex("customers_merchant_email_idx")
+      .on(table.merchantId, sql`lower(${table.email})`)
+      .where(sql`email IS NOT NULL`),
+    uniqueIndex("customers_merchant_phone_idx")
+      .on(table.merchantId, table.phone)
+      .where(sql`phone IS NOT NULL`),
+  ]
+);
+
+/** One loyalty programme per merchant. pointsPerDkkHundredths: 100 = 1 point per DKK paid. */
+export const loyaltySettings = pgTable("loyalty_settings", {
+  merchantId: text("merchant_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  enabled: boolean("enabled").default(false).notNull(),
+  pointsPerDkkHundredths: integer("points_per_dkk_hundredths").default(100).notNull(),
+  rewardThresholdPoints: integer("reward_threshold_points").default(500).notNull(),
+  rewardDescription: varchar("reward_description", { length: 200 }).default("").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+    .default(sql`CURRENT_TIMESTAMP`)
+    .notNull(),
+});
+
+/** Append-only points history: earn (sale), reverse (refund), redeem (reward given), adjust. */
+export const loyaltyLedger = pgTable(
+  "loyalty_ledger",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    customerId: uuid("customer_id")
+      .notNull()
+      .references(() => customers.id, { onDelete: "cascade" }),
+    kind: varchar("kind", { length: 10 }).notNull(),
+    points: integer("points").notNull(),
+    balanceAfter: integer("balance_after").notNull(),
+    transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "set null" }),
+    reason: varchar("reason", { length: 200 }),
+    createdByUserId: text("created_by_user_id"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    index("loyalty_ledger_customer_created_idx").on(table.customerId, table.createdAt),
+    index("loyalty_ledger_transaction_idx").on(table.transactionId),
+  ]
+);
+
+/** The merchant's StarPay subscription (one row per merchant, created with a trial on first use). */
+export const subscriptions = pgTable("subscriptions", {
+  merchantId: text("merchant_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  plan: varchar("plan", { length: 20 }).notNull(), // starter | business | pro
+  // trialing | active | past_due | canceled
+  status: varchar("status", { length: 20 }).notNull(),
+  provider: varchar("provider", { length: 20 }).notNull(),
+  providerCustomerId: varchar("provider_customer_id", { length: 100 }),
+  providerSubscriptionId: varchar("provider_subscription_id", { length: 100 }),
+  trialEndsAt: timestamp("trial_ends_at", { withTimezone: true, mode: "date" }),
+  currentPeriodStart: timestamp("current_period_start", { withTimezone: true, mode: "date" }),
+  currentPeriodEnd: timestamp("current_period_end", { withTimezone: true, mode: "date" }),
+  cancelAtPeriodEnd: boolean("cancel_at_period_end").default(false).notNull(),
+  canceledAt: timestamp("canceled_at", { withTimezone: true, mode: "date" }),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+    .default(sql`CURRENT_TIMESTAMP`)
+    .notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+    .default(sql`CURRENT_TIMESTAMP`)
+    .notNull(),
+});
+
+export const billingInvoiceSeq = pgSequence("billing_invoice_number_seq", { startWith: 1 });
+
+/** StarPay's own invoices to merchants for the subscription (Danish VAT included). */
+export const billingInvoices = pgTable(
+  "billing_invoices",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
+    invoiceNumber: integer("invoice_number").default(sql`nextval('billing_invoice_number_seq')`).notNull(),
+    plan: varchar("plan", { length: 20 }).notNull(),
+    description: varchar("description", { length: 200 }).notNull(),
+    periodStart: timestamp("period_start", { withTimezone: true, mode: "date" }).notNull(),
+    periodEnd: timestamp("period_end", { withTimezone: true, mode: "date" }).notNull(),
+    netOre: integer("net_ore").notNull(),
+    vatRateBps: integer("vat_rate_bps").notNull(),
+    vatOre: integer("vat_ore").notNull(),
+    grossOre: integer("gross_ore").notNull(),
+    currency: varchar("currency", { length: 3 }).default("DKK").notNull(),
+    status: varchar("status", { length: 10 }).default("open").notNull(), // open | paid | void
+    provider: varchar("provider", { length: 20 }).notNull(),
+    providerReference: varchar("provider_reference", { length: 100 }),
+    // Buyer details frozen at issue time (an invoice must not change when the profile does).
+    buyer: jsonb("buyer").default({}).notNull(),
+    issuedAt: timestamp("issued_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+    dueAt: timestamp("due_at", { withTimezone: true, mode: "date" }).notNull(),
+    paidAt: timestamp("paid_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    uniqueIndex("billing_invoices_number_idx").on(table.invoiceNumber),
+    index("billing_invoices_merchant_issued_idx").on(table.merchantId, table.issuedAt),
   ]
 );

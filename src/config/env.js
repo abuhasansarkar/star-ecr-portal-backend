@@ -106,6 +106,23 @@ export const env = {
   PAYMENT_SIMULATOR_ALLOW_LIVE: process.env.PAYMENT_SIMULATOR_ALLOW_LIVE === "true",
   PAYMENT_INTENT_TTL_SECONDS: Number(process.env.PAYMENT_INTENT_TTL_SECONDS) || 180,
 
+  // StarPay subscription billing (phase 5). BILLING_PROVIDER: "manual" (invoice paid by bank
+  // transfer, an admin marks it paid) or "simulated" (paid instantly; demos and tests). A card/PSP
+  // billing adapter plugs into src/services/billing/providers.
+  BILLING_PROVIDER: (process.env.BILLING_PROVIDER?.trim() || "manual").toLowerCase(),
+  BILLING_TRIAL_DAYS: Number.isInteger(Number(process.env.BILLING_TRIAL_DAYS)) && process.env.BILLING_TRIAL_DAYS
+    ? Math.max(0, Number(process.env.BILLING_TRIAL_DAYS))
+    : 30,
+  BILLING_PAYMENT_TERMS_DAYS: Number(process.env.BILLING_PAYMENT_TERMS_DAYS) || 14,
+  // Seller details printed on subscription invoices (fill in the operating company's real details).
+  BILLING_SELLER_NAME: process.env.BILLING_SELLER_NAME?.trim() || "StarPay",
+  BILLING_SELLER_CVR: process.env.BILLING_SELLER_CVR?.trim() || "",
+  BILLING_SELLER_ADDRESS: process.env.BILLING_SELLER_ADDRESS?.trim() || "",
+  BILLING_SELLER_EMAIL: process.env.BILLING_SELLER_EMAIL?.trim() || "",
+  BILLING_BANK_ACCOUNT: process.env.BILLING_BANK_ACCOUNT?.trim() || "",
+  // Registers silent for this long are reported offline in notifications.
+  REGISTER_OFFLINE_AFTER_MINUTES: Number(process.env.REGISTER_OFFLINE_AFTER_MINUTES) || 15,
+
   // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
   // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients
   // spoof X-Forwarded-For and bypass per-IP rate limits.
