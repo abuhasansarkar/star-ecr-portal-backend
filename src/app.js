@@ -10,6 +10,7 @@ import apiRouter from "./routes/index.js";
 import { deviceAuth } from "./middlewares/device.middleware.js";
 import { errorHandler } from "./middlewares/error.middleware.js";
 import { requestLog } from "./middlewares/requestLog.middleware.js";
+import { warnOnAuthHostMismatch } from "./config/authUrlCheck.js";
 import { ApiError } from "./utils/ApiError.js";
 
 const app = express();
@@ -20,6 +21,8 @@ app.disable("x-powered-by");
 
 // 0. Request id + access log (first, so even rejected requests are traced)
 app.use(requestLog);
+// Warn once in the log when the API is used from a non-localhost address while BETTER_AUTH_URL is localhost.
+if (env.NODE_ENV !== "test") app.use(warnOnAuthHostMismatch());
 
 // 1. Security & CORS configuration
 app.use(

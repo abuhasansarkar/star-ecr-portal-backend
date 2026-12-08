@@ -10,6 +10,7 @@ import { auth } from "../src/config/auth.js";
 import { env } from "../src/config/env.js";
 import { collectConfigIssues } from "../src/config/productionCheck.js";
 import { runJobsOnce } from "../src/jobs/scheduler.js";
+import { authHostMismatchWarning, authUrlStartupWarnings, isLoopbackHost, warnOnAuthHostMismatch } from "../src/config/authUrlCheck.js";
 
 const PORT = 5078;
 const BASE = `http://localhost:${PORT}`;
@@ -223,6 +224,33 @@ async function run() {
     assert(badPrice.status !== 0 && badPrice.stderr.includes("BILLING_PRICE_PRO"), "an invalid plan price stops start-up with a clear message", badPrice.stderr.slice(0, 200));
     const simBilling = collectConfigIssues({ ...env, BILLING_PROVIDER: "simulated" }, { mailerConfigured: true });
     assert(simBilling.some((i) => i.key === "BILLING_PROVIDER" && i.level === "error"), "simulated subscription billing is an error in production");
+
+    // ---- Google sign-in: errors return to the portal, localhost BETTER_AUTH_URL is flagged ----
+    const cb = await fetch(`${BASE}/api/auth/callback/google?state=not-a-real-state&code=x`, { redirect: "manual" });
+    const cbTo = cb.headers.get("location") || "";
+    assert(
+      cb.status >= 300 && cb.status < 400 && cbTo.startsWith(`${env.CLIENT_URL}/login?`) && /[?&]error=/.test(cbTo),
+      "a failed Google callback redirects to the portal login page with ?error=",
+      `${cb.status} ${cbTo}`
+    );
+    // (Better Auth skips its callback-URL origin check under NODE_ENV=test; checked against the dev server instead.)
+    assert(isLoopbackHost("localhost") && isLoopbackHost("127.0.0.1") && isLoopbackHost("::1") && !isLoopbackHost("192.168.1.20") && !isLoopbackHost("api.starpay.dk"), "loopback host detection");
+    const localAuth = "http://localhost:5000";
+    assert(authHostMismatchWarning("localhost:5000", localAuth) === null && authHostMismatchWarning("127.0.0.1:5000", localAuth) === null, "no warning for requests on this machine");
+    const lan = authHostMismatchWarning("192.168.1.20:5000", localAuth);
+    assert(Boolean(lan) && lan.includes("192.168.1.20:5000") && lan.includes("state_mismatch"), "a LAN/public host with a localhost BETTER_AUTH_URL is flagged", lan);
+    assert(authHostMismatchWarning("api.starpay.dk", "https://api.starpay.dk") === null, "no warning when BETTER_AUTH_URL is a real address");
+    const logged = [];
+    const mw = warnOnAuthHostMismatch({ logger: (m) => logged.push(m), authUrl: localAuth });
+    let nexts = 0;
+    for (const host of ["localhost:5000", "203.0.113.7", "203.0.113.8"]) mw({ headers: { host } }, {}, () => nexts++);
+    assert(nexts === 3 && logged.length === 1 && logged[0].includes("203.0.113.7"), "the host warning is logged once, on the first non-localhost request", JSON.stringify(logged));
+    const googleEnv = { ...env, GOOGLE_CLIENT_ID: "id", GOOGLE_CLIENT_SECRET: "secret", CLIENT_URL: "http://localhost:3000" };
+    const devWarn = authUrlStartupWarnings({ ...googleEnv, NODE_ENV: "development", BETTER_AUTH_URL: localAuth });
+    assert(devWarn.length === 1 && devWarn[0].includes("http://localhost:3000"), "start-up explains that local Google sign-in needs the localhost portal", devWarn[0]);
+    const prodWarn = authUrlStartupWarnings({ ...googleEnv, NODE_ENV: "production", BETTER_AUTH_URL: localAuth });
+    assert(prodWarn.length === 1 && prodWarn[0].includes("public https URL"), "start-up warns when production uses a localhost BETTER_AUTH_URL", prodWarn[0]);
+    assert(authUrlStartupWarnings({ ...googleEnv, NODE_ENV: "production", BETTER_AUTH_URL: "https://api.starpay.dk" }).length === 0, "no start-up warning with a public BETTER_AUTH_URL");
   } catch (error) {
     console.error("Suite crashed:", error);
     failed++;

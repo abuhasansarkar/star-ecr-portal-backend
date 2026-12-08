@@ -67,6 +67,10 @@ export const auth = betterAuth({
     },
   },
   socialProviders,
+  // A failed Google sign-in (expired or missing state cookie, cancelled consent...) lands on the
+  // portal's login page with ?error=<code> instead of Better Auth's bare error page. The portal also
+  // sends its own errorCallbackURL; this is the fallback when the state (and so that URL) is lost.
+  onAPIError: { errorURL: `${env.CLIENT_URL}/login` },
   ...(isHttpsProduction && {
     advanced: {
       useSecureCookies: true,

@@ -64,6 +64,7 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
    - **Supervisors** handle operations (sales, shifts, refunds, stock movements, customers and points, X/Z) plus all reads.
    - **Accountants** can only read, except creating a SAF-T export.
    - Only the owner and administrators can see Team & Access at all.
+   - **Google sign-in** returns to `BETTER_AUTH_URL/api/auth/callback/google`. A failed sign-in (state cookie expired after 5 minutes, double click, two tabs, cancelled consent) lands on the portal's `/login?error=<code>` with a plain message. With a localhost `BETTER_AUTH_URL`, open the portal at `localhost` (not `127.0.0.1` or a LAN IP): the portal refuses to start Google sign-in from another host, and the server logs a `[config] WARNING` at start-up and on the first request from a non-localhost host.
 2. **POS devices** send `Authorization: Bearer <device token>` from pairing (`/api/v1/devices/pair`).
    - A device can reach only an allow-list of till endpoints (`src/middlewares/device.middleware.js`).
 3. **StarPay admins** (`user.role = 'admin'`) also reach `/auth/admin/*`, `/auth/crypto-whitelist*` and `/billing/admin/*`.

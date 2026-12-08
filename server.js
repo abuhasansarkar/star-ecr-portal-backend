@@ -2,6 +2,7 @@ import { env } from "./src/config/env.js";
 import app from "./src/app.js";
 import { initializeDatabase, pool } from "./src/config/db.js";
 import { checkProductionConfig } from "./src/config/productionCheck.js";
+import { logAuthUrlStartupWarnings } from "./src/config/authUrlCheck.js";
 import { startScheduler } from "./src/jobs/scheduler.js";
 import { errorFields, log } from "./src/utils/logger.js";
 
@@ -21,6 +22,8 @@ async function startServer() {
   try {
     // 1. Configuration report (production only; REQUIRE_COMPLETE_CONFIG=true makes gaps fatal)
     checkProductionConfig();
+    // Google sign-in / cookies with a localhost BETTER_AUTH_URL (all environments)
+    logAuthUrlStartupWarnings();
 
     // 2. Verify PostgreSQL connection & schema version
     await initializeDatabase();
