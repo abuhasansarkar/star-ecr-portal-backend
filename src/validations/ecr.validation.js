@@ -69,6 +69,20 @@ const jsonStringField = z.string().refine(
 );
 
 // POS Roles & Staff Accounts
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM, e.g. 08:00");
+const staffScheduleFields = {
+  /** "YYYY-MM-DD" (the account works until that day ends, Danish time) or a full ISO time; null clears it. */
+  expiresAt: z
+    .union([z.string().regex(/^\d{4}-\d{2}-\d{2}$/), z.string().datetime({ offset: true })], { error: "Use a date like 2026-12-31" })
+    .nullable()
+    .optional(),
+  /** Allowed weekdays as a bitmask: 1 = Monday … 64 = Sunday, 127 = every day; null = every day. */
+  loginDays: z.number().int().min(1, "Choose at least one day").max(127).nullable().optional(),
+  loginFrom: hhmm.nullable().optional(),
+  loginTo: hhmm.nullable().optional(),
+};
+const scheduleRefine = (d) => (d.loginFrom == null) === (d.loginTo == null);
+const scheduleRefineMsg = { message: "Give both a from and a to time, or neither.", path: ["loginTo"] };
 export const createPosRoleSchema = z.object({
   body: z.object({
     name: z.string().trim().min(1, "Role name is required").max(50),
@@ -93,7 +107,8 @@ export const createStaffAccountSchema = z.object({
     username: z.string().trim().min(2).max(50),
     password: z.string().min(4, "PIN or password must be at least 4 characters").max(100),
     active: z.boolean().optional().default(true),
-  }),
+    ...staffScheduleFields,
+  }).refine(scheduleRefine, scheduleRefineMsg),
 });
 
 export const updateStaffAccountSchema = z.object({
@@ -105,8 +120,10 @@ export const updateStaffAccountSchema = z.object({
       username: z.string().trim().min(2).max(50).optional(),
       password: z.string().min(4).max(100).optional(),
       active: z.boolean().optional(),
+      ...staffScheduleFields,
     })
-    .refine((d) => Object.keys(d).length > 0, "At least one staff field is required"),
+    .refine((d) => Object.keys(d).length > 0, "At least one staff field is required")
+    .refine((d) => (d.loginFrom === undefined) === (d.loginTo === undefined) && scheduleRefine(d), scheduleRefineMsg),
 });
 
 export const staffLoginSchema = z.object({

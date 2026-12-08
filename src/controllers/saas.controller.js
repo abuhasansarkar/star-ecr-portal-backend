@@ -1,4 +1,5 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
+import { ApiError } from "../utils/ApiError.js";
 import { adjustStock, bulkUpdateStockSettings, listInventory, listStockMovements, updateStockSettings } from "../services/inventory.service.js";
 import {
   anonymizeCustomer,
@@ -53,7 +54,11 @@ export const handleCreateCustomer = handle(async (req, { body }) => [201, await 
 export const handleGetCustomer = handle(async (req, { params }) => [200, await getCustomer(req.user.id, params.id), "Customer"]);
 export const handleUpdateCustomer = handle(async (req, { params, body }) => [200, await updateCustomer(req.user.id, params.id, body, actor(req)), "Customer updated"]);
 export const handleAnonymizeCustomer = handle(async (req, { params }) => [200, await anonymizeCustomer(req.user.id, params.id, actor(req)), "Customer data erased"]);
-export const handleChangePoints = handle(async (req, { params, body }) => [201, await changePoints(req.user.id, params.id, body, actor(req)), "Points updated"]);
+export const handleChangePoints = handle(async (req, { params, body }) => {
+  // A till must say which staff member is giving the reward, so their role can be checked.
+  if (req.device && !body.staffUserId) throw new ApiError(403, "Sign in a staff member on the till before changing points.");
+  return [201, await changePoints(req.user.id, params.id, body, actor(req)), "Points updated"];
+});
 export const handleGetLoyalty = handle(async (req) => [200, await getLoyaltySettings(req.user.id), "Loyalty programme"]);
 export const handleUpdateLoyalty = handle(async (req, { body }) => [200, await updateLoyaltySettings(req.user.id, body, actor(req)), "Loyalty programme saved"]);
 

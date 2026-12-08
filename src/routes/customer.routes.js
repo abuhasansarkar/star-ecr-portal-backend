@@ -21,6 +21,7 @@ router.post("/", validate(createCustomerSchema), handleCreateCustomer);
 router.get("/:id", validate(customerIdSchema), handleGetCustomer);
 router.patch("/:id", rejectDevices, validate(updateCustomerSchema), handleUpdateCustomer);
 router.delete("/:id", rejectDevices, validate(customerIdSchema), handleAnonymizeCustomer);
-router.post("/:id/points", rejectDevices, validate(changePointsSchema), handleChangePoints);
+// Tills may give rewards / correct points for a signed-in staff member whose role has customerBalance.
+router.post("/:id/points", validate(changePointsSchema), handleChangePoints);
 
 export default router;

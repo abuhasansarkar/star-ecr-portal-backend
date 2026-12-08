@@ -119,7 +119,7 @@ async function assertCategoryOwned(executor, merchantId, categoryId) {
 async function resolveTaxInput(
   executor,
   merchantId,
-  { taxId, taxRate },
+  { taxId, taxRate, currentTaxId = null },
   fallbackRateBps = env.DEFAULT_VAT_RATE_BPS
 ) {
   if (taxId) {
@@ -130,6 +130,10 @@ async function resolveTaxInput(
       .limit(1);
     if (!taxRow) {
       throw new ApiError(404, "Selected tax record does not exist for this merchant.");
+    }
+    // Inactive rates stay on the products that already use them but cannot be picked again.
+    if (!taxRow.isActive && taxRow.id !== currentTaxId) {
+      throw new ApiError(409, `The VAT rate "${taxRow.name}" is inactive. Activate it or choose another rate.`);
     }
     return {
       taxId: taxRow.id,
@@ -142,15 +146,18 @@ async function resolveTaxInput(
   return { taxId: null, taxRateBps: fallbackRateBps };
 }
 
-async function assertRevenueAccountOwned(executor, merchantId, revenueAccountId) {
+async function assertRevenueAccountOwned(executor, merchantId, revenueAccountId, currentAccountId = null) {
   if (!revenueAccountId) return;
   const [acct] = await executor
-    .select({ id: revenueAccounts.id })
+    .select({ id: revenueAccounts.id, name: revenueAccounts.name, isActive: revenueAccounts.isActive })
     .from(revenueAccounts)
     .where(and(eq(revenueAccounts.id, revenueAccountId), eq(revenueAccounts.merchantId, merchantId)))
     .limit(1);
   if (!acct) {
     throw new ApiError(404, "Selected revenue account does not exist for this merchant.");
+  }
+  if (!acct.isActive && acct.id !== currentAccountId) {
+    throw new ApiError(409, `The revenue account "${acct.name}" is inactive. Activate it or choose another account.`);
   }
 }
 
@@ -692,7 +699,7 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
     if (patch.branchId !== undefined) await assertBranchOwned(tx, merchantId, patch.branchId);
     if (patch.categoryId !== undefined) await assertCategoryOwned(tx, merchantId, patch.categoryId);
     if (patch.revenueAccountId !== undefined) {
-      await assertRevenueAccountOwned(tx, merchantId, patch.revenueAccountId);
+      await assertRevenueAccountOwned(tx, merchantId, patch.revenueAccountId, existing.revenueAccountId);
     }
 
     const updates = {
@@ -719,7 +726,7 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
       const resolvedTax = await resolveTaxInput(
         tx,
         merchantId,
-        { taxId: patch.taxId, taxRate: patch.taxRate },
+        { taxId: patch.taxId, taxRate: patch.taxRate, currentTaxId: existing.taxId },
         existing.taxRateBps
       );
       updates.taxId = patch.taxId === null ? null : resolvedTax.taxId;
@@ -1238,16 +1245,19 @@ export async function importProductsFromSpreadsheet(
     existingCats.filter((c) => c.categoryCode).map((c) => [c.categoryCode.trim().toLowerCase(), c])
   );
 
+  // Only active VAT rates and revenue accounts can be picked by an import.
+  const activeTaxes = existingTaxes.filter((t) => t.isActive);
+  const activeAccounts = existingAccounts.filter((a) => a.isActive);
   const taxByCode = new Map(
-    existingTaxes.filter((t) => t.code).map((t) => [t.code.trim().toLowerCase(), t])
+    activeTaxes.filter((t) => t.code).map((t) => [t.code.trim().toLowerCase(), t])
   );
-  const taxByName = new Map(existingTaxes.map((t) => [t.name.trim().toLowerCase(), t]));
-  const taxByRateBps = new Map(existingTaxes.map((t) => [t.rateBps, t]));
-  const defaultTax = existingTaxes.find((t) => t.isDefault) || existingTaxes[0] || null;
+  const taxByName = new Map(activeTaxes.map((t) => [t.name.trim().toLowerCase(), t]));
+  const taxByRateBps = new Map(activeTaxes.map((t) => [t.rateBps, t]));
+  const defaultTax = activeTaxes.find((t) => t.isDefault) || activeTaxes[0] || null;
 
-  const acctByCode = new Map(existingAccounts.map((a) => [a.code.trim().toLowerCase(), a]));
-  const acctByName = new Map(existingAccounts.map((a) => [a.name.trim().toLowerCase(), a]));
-  const defaultAccount = existingAccounts.find((a) => a.isDefault) || existingAccounts[0] || null;
+  const acctByCode = new Map(activeAccounts.map((a) => [a.code.trim().toLowerCase(), a]));
+  const acctByName = new Map(activeAccounts.map((a) => [a.name.trim().toLowerCase(), a]));
+  const defaultAccount = activeAccounts.find((a) => a.isDefault) || activeAccounts[0] || null;
 
   const branchByName = new Map(existingBranches.map((b) => [b.name.trim().toLowerCase(), b]));
   const productByBarcode = new Map(existingProducts.map((p) => [p.barcode, p]));

@@ -126,6 +126,8 @@ export const changePointsSchema = z.object({
     // Redeem: optional, the reward always costs exactly the reward threshold.
     points: z.coerce.number().int().min(-1000000).max(1000000).optional(),
     reason: z.string().trim().max(200).optional(),
+    /** Set by tills: the signed-in staff member, whose role needs the customerBalance right. */
+    staffUserId: z.string().uuid().optional(),
   }),
 });
 

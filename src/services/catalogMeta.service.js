@@ -5,7 +5,7 @@ import { ApiError } from "../utils/ApiError.js";
 import { taxRateToBps, bpsToTaxRate, serializeProduct } from "../utils/pricing.js";
 import { env } from "../config/env.js";
 import { recordConfigAudit } from "../utils/audit.js";
-import { lockMerchantCatalog, recordPriceHistorySnapshot, recordProductAuditAndSync } from "./catalogSync.js";
+import { lockMerchantCatalog } from "./catalogSync.js";
 
 function toSlug(name) {
   return name
@@ -336,6 +336,7 @@ export async function createTax(
   { name, code = null, rate, validFrom = null, validTo = null, isDefault = false, isActive = true }
 ) {
   const rateBps = taxRateToBps(rate);
+  if (isDefault && !isActive) throw new ApiError(400, "An inactive VAT rate cannot be the default.");
   return db.transaction(async (tx) => {
     if (isDefault) {
       await tx.update(taxes).set({ isDefault: false }).where(eq(taxes.merchantId, merchantId));
@@ -364,105 +365,60 @@ export async function createTax(
   });
 }
 
-export async function updateTax(merchantId, taxId, patch) {
+/**
+ * Taxes are create-only: name, code and rate are fixed once created (they are printed on past
+ * receipts and in SAF-T). Only the default flag and active status can change, and there must
+ * always be one active default.
+ */
+async function applyDefaultActive(tx, { table, merchantId, id, patch, existing, label }) {
+  const nextActive = patch.isActive !== undefined ? patch.isActive : existing.isActive;
+  const nextDefault = patch.isDefault !== undefined ? patch.isDefault : existing.isDefault;
+  if (existing.isDefault && patch.isDefault === false) {
+    throw new ApiError(409, `There must be a default ${label}. Set another one as default instead.`);
+  }
+  if (nextDefault && !nextActive) {
+    throw new ApiError(
+      409,
+      existing.isDefault
+        ? `This is the default ${label}. Set another one as default before deactivating it.`
+        : `An inactive ${label} cannot be the default. Activate it first.`
+    );
+  }
+  if (patch.isDefault === true && !existing.isDefault) {
+    await tx.update(table).set({ isDefault: false, updatedAt: new Date() }).where(eq(table.merchantId, merchantId));
+  }
+  const updates = { updatedAt: new Date() };
+  if (patch.isDefault !== undefined) updates.isDefault = patch.isDefault;
+  if (patch.isActive !== undefined) updates.isActive = patch.isActive;
+  const [updated] = await tx
+    .update(table)
+    .set(updates)
+    .where(and(eq(table.id, id), eq(table.merchantId, merchantId)))
+    .returning();
+  return updated;
+}
+
+export async function updateTax(merchantId, taxId, patch, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
     await lockMerchantCatalog(tx, merchantId);
-
     const [existing] = await tx
       .select()
       .from(taxes)
       .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
       .limit(1);
-    if (!existing) {
-      throw new ApiError(404, "Tax record not found.");
-    }
+    if (!existing) throw new ApiError(404, "Tax record not found.");
 
-    if (patch.isDefault) {
-      await tx.update(taxes).set({ isDefault: false }).where(eq(taxes.merchantId, merchantId));
-    }
-    const updates = { updatedAt: new Date() };
-    if (patch.name !== undefined) updates.name = patch.name.trim();
-    if (patch.code !== undefined) updates.code = patch.code?.trim() || null;
-    if (patch.rate !== undefined) updates.rateBps = taxRateToBps(patch.rate);
-    if (patch.validFrom !== undefined) updates.validFrom = patch.validFrom;
-    if (patch.validTo !== undefined) updates.validTo = patch.validTo;
-    if (patch.isDefault !== undefined) updates.isDefault = patch.isDefault;
-    if (patch.isActive !== undefined) updates.isActive = patch.isActive;
-
-    const [updated] = await tx
-      .update(taxes)
-      .set(updates)
-      .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
-      .returning();
-
-    // Products store their effective VAT rate; keep linked products in step with the tax record
-    // so POS prices and VAT calculations change when the rate changes.
-    if (updated.rateBps !== existing.rateBps) {
-      const linked = await tx
-        .select()
-        .from(products)
-        .where(and(eq(products.merchantId, merchantId), eq(products.taxId, taxId), isNull(products.deletedAt)));
-
-      for (const prev of linked) {
-        const [productRow] = await tx
-          .update(products)
-          .set({
-            taxRateBps: updated.rateBps,
-            updatedAt: new Date(),
-            version: sql`nextval('catalog_sync_version_seq')`,
-          })
-          .where(eq(products.id, prev.id))
-          .returning();
-        await recordPriceHistorySnapshot(tx, merchantId, productRow);
-        await recordProductAuditAndSync(tx, {
-          merchantId,
-          actorUserId: merchantId,
-          productRow,
-          operation: "update",
-          previousState: prev,
-        });
-      }
-    }
-
+    const updated = await applyDefaultActive(tx, { table: taxes, merchantId, id: taxId, patch, existing, label: "VAT rate" });
     await recordConfigAudit(tx, {
       merchantId,
+      actorUserId,
       entityType: "tax",
       entityId: taxId,
       action: "update",
-      oldValues: existing,
-      newValues: updated,
+      oldValues: { isDefault: existing.isDefault, isActive: existing.isActive },
+      newValues: { isDefault: updated.isDefault, isActive: updated.isActive },
     });
-
     return serializeTax(updated);
-  });
-}
-
-export async function deleteTax(merchantId, taxId) {
-  return db.transaction(async (tx) => {
-    const [existing] = await tx
-      .select({ id: taxes.id })
-      .from(taxes)
-      .where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)))
-      .limit(1);
-
-    if (!existing) {
-      throw new ApiError(404, "Tax record not found.");
-    }
-
-    await lockMerchantCatalog(tx, merchantId);
-    await tx
-      .update(products)
-      .set({
-        taxId: null,
-        updatedAt: new Date(),
-        version: sql`nextval('catalog_sync_version_seq')`,
-      })
-      .where(and(eq(products.merchantId, merchantId), eq(products.taxId, taxId)));
-
-    await tx.delete(taxes).where(and(eq(taxes.id, taxId), eq(taxes.merchantId, merchantId)));
-    await recordConfigAudit(tx, { merchantId, entityType: "tax", entityId: taxId, action: "delete" });
-
-    return { deleted: true, id: taxId };
   });
 }
 
@@ -478,6 +434,7 @@ export async function listRevenueAccounts(merchantId) {
 }
 
 export async function createRevenueAccount(merchantId, { code, name, isDefault = false, isActive = true }) {
+  if (isDefault && !isActive) throw new ApiError(400, "An inactive revenue account cannot be the default.");
   return db.transaction(async (tx) => {
     if (isDefault) {
       await tx
@@ -506,68 +463,33 @@ export async function createRevenueAccount(merchantId, { code, name, isDefault =
   });
 }
 
-export async function updateRevenueAccount(merchantId, accountId, patch) {
+export async function updateRevenueAccount(merchantId, accountId, patch, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
-    if (patch.isDefault) {
-      await tx
-        .update(revenueAccounts)
-        .set({ isDefault: false })
-        .where(eq(revenueAccounts.merchantId, merchantId));
-    }
-    const updates = { updatedAt: new Date() };
-    if (patch.code !== undefined) updates.code = patch.code.trim();
-    if (patch.name !== undefined) updates.name = patch.name.trim();
-    if (patch.isDefault !== undefined) updates.isDefault = patch.isDefault;
-    if (patch.isActive !== undefined) updates.isActive = patch.isActive;
-
-    const [updated] = await tx
-      .update(revenueAccounts)
-      .set(updates)
-      .where(and(eq(revenueAccounts.id, accountId), eq(revenueAccounts.merchantId, merchantId)))
-      .returning();
-
-    if (!updated) {
-      throw new ApiError(404, "Revenue account not found.");
-    }
-    await recordConfigAudit(tx, {
-      merchantId,
-      entityType: "revenue_account",
-      entityId: updated.id,
-      action: "update",
-      newValues: updated,
-    });
-    return updated;
-  });
-}
-
-export async function deleteRevenueAccount(merchantId, accountId) {
-  return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
     const [existing] = await tx
-      .select({ id: revenueAccounts.id })
+      .select()
       .from(revenueAccounts)
       .where(and(eq(revenueAccounts.id, accountId), eq(revenueAccounts.merchantId, merchantId)))
       .limit(1);
+    if (!existing) throw new ApiError(404, "Revenue account not found.");
 
-    if (!existing) {
-      throw new ApiError(404, "Revenue account not found.");
-    }
-
-    await lockMerchantCatalog(tx, merchantId);
-    await tx
-      .update(products)
-      .set({
-        revenueAccountId: null,
-        updatedAt: new Date(),
-        version: sql`nextval('catalog_sync_version_seq')`,
-      })
-      .where(and(eq(products.merchantId, merchantId), eq(products.revenueAccountId, accountId)));
-
-    await tx
-      .delete(revenueAccounts)
-      .where(and(eq(revenueAccounts.id, accountId), eq(revenueAccounts.merchantId, merchantId)));
-
-    await recordConfigAudit(tx, { merchantId, entityType: "revenue_account", entityId: accountId, action: "delete" });
-
-    return { deleted: true, id: accountId };
+    const updated = await applyDefaultActive(tx, {
+      table: revenueAccounts,
+      merchantId,
+      id: accountId,
+      patch,
+      existing,
+      label: "revenue account",
+    });
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "revenue_account",
+      entityId: accountId,
+      action: "update",
+      oldValues: { isDefault: existing.isDefault, isActive: existing.isActive },
+      newValues: { isDefault: updated.isDefault, isActive: updated.isActive },
+    });
+    return updated;
   });
 }

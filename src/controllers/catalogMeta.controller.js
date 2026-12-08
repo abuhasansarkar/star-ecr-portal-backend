@@ -6,11 +6,9 @@ import {
   listTaxes,
   createTax,
   updateTax,
-  deleteTax,
   listRevenueAccounts,
   createRevenueAccount,
   updateRevenueAccount,
-  deleteRevenueAccount,
 } from "../services/catalogMeta.service.js";
 import { listProductsByCategory, createProductsInCategory } from "../services/product.service.js";
 import {
@@ -105,18 +103,8 @@ export async function handleCreateTax(req, res, next) {
 export async function handleUpdateTax(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
-    const item = await updateTax(req.user.id, id, req.body);
+    const item = await updateTax(req.user.id, id, req.validated?.body ?? req.body);
     return res.status(200).json(new ApiResponse(200, item, "Tax updated successfully"));
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function handleDeleteTax(req, res, next) {
-  try {
-    const { id } = req.validated?.params || req.params;
-    const result = await deleteTax(req.user.id, id);
-    return res.status(200).json(new ApiResponse(200, result, "Tax deleted successfully"));
   } catch (error) {
     next(error);
   }
@@ -144,18 +132,8 @@ export async function handleCreateRevenueAccount(req, res, next) {
 export async function handleUpdateRevenueAccount(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
-    const item = await updateRevenueAccount(req.user.id, id, req.body);
+    const item = await updateRevenueAccount(req.user.id, id, req.validated?.body ?? req.body);
     return res.status(200).json(new ApiResponse(200, item, "Revenue account updated successfully"));
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function handleDeleteRevenueAccount(req, res, next) {
-  try {
-    const { id } = req.validated?.params || req.params;
-    const result = await deleteRevenueAccount(req.user.id, id);
-    return res.status(200).json(new ApiResponse(200, result, "Revenue account deleted successfully"));
   } catch (error) {
     next(error);
   }

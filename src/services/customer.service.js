@@ -4,6 +4,7 @@ import { customers, loyaltyLedger, loyaltySettings, posTransactions } from "../d
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { oreToDkk } from "../utils/pricing.js";
+import { assertStaffRolePermission } from "./branch.service.js";
 
 const ANONYMISED_NAME = "Anonymised customer";
 
@@ -259,8 +260,10 @@ async function writeLedger(tx, customer, { kind, points, transactionId = null, r
 }
 
 /** Portal: give a reward (redeem) or correct a balance (adjust). */
-export async function changePoints(merchantId, id, { kind, points, reason }, actorUserId = merchantId) {
+export async function changePoints(merchantId, id, { kind, points, reason, staffUserId }, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
+    // From a till: the staff member's POS role must allow adding/removing customer points.
+    await assertStaffRolePermission(tx, merchantId, staffUserId, "customerBalance");
     const c = await loadCustomer(tx, merchantId, id, { lock: true });
     if (c.anonymizedAt) throw new ApiError(409, "This customer was erased.");
     let delta;
@@ -292,7 +295,7 @@ export async function changePoints(merchantId, id, { kind, points, reason }, act
       entityId: c.id,
       action: kind,
       oldValues: { customerId: c.id, pointsBalance: balanceBefore },
-      newValues: { customerId: c.id, pointsBalance: c.pointsBalance, change: delta, reason: reason?.trim() || null },
+      newValues: { customerId: c.id, pointsBalance: c.pointsBalance, change: delta, reason: reason?.trim() || null, staffUserId: staffUserId ?? null },
     });
     return { entry, customer: serializeCustomer({ ...c }) };
   });

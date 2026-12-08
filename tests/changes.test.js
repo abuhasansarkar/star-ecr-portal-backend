@@ -7,6 +7,7 @@ import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
+import { copenhagenClock } from "../src/utils/staffSchedule.js";
 
 const PORT = 5080;
 const BASE = `http://localhost:${PORT}`;
@@ -225,6 +226,107 @@ async function run() {
     const x = await api("GET", "/api/v1/reports/x");
     const xCard = x.json?.data?.paymentBreakdown?.find((p) => p.code === "CARD");
     assert(xCard && near(xCard.saleAmount, 202) && near(xCard.refundAmount, -101) && xCard.refundCount === 1, "the X-report splits each payment method into sales and refunds", JSON.stringify(xCard));
+
+    // ================= Item 18: more POS role rights =================
+    const roles = await api("GET", "/api/v1/staff/roles");
+    const permsOf = (name) => JSON.parse(roles.json?.data?.find((r) => r.name === name)?.permissionsBlob || "{}");
+    const mgrPerms = permsOf("manager");
+    const cashierPerms = permsOf("cashier");
+    assert(
+      ["cashInOut", "customerBalance", "catalogEdit", "systemSettings", "fullControl"].every((k) => mgrPerms[k] === true),
+      "the default manager role has every new right",
+      JSON.stringify(mgrPerms)
+    );
+    assert(cashierPerms.sale === true && cashierPerms.customerBalance === false && cashierPerms.fullControl === false, "the default cashier role does not get the new rights", JSON.stringify(cashierPerms));
+    const bossRole = await api("POST", "/api/v1/staff/roles", { name: `ejer ${stamp}`, permissionsBlob: JSON.stringify({ fullControl: true }) });
+    const cashierRoleId = roles.json?.data?.find((r) => r.name === "cashier")?.id;
+    const cashierStaff = await api("POST", "/api/v1/staff", { username: `kasse${stamp}`, password: "1234", roleId: cashierRoleId });
+    const bossStaff = await api("POST", "/api/v1/staff", { username: `chef${stamp}`, password: "4321", roleId: bossRole.json?.data?.id });
+    assert(cashierStaff.status === 201 && bossStaff.status === 201, "staff accounts are created", j(bossStaff));
+    const kunde = await api("POST", "/api/v1/customers", { name: "Point Kunde" });
+    const kundeId = kunde.json?.data?.id;
+    const noRight = await api("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 10, reason: "Test", staffUserId: cashierStaff.json?.data?.id });
+    assert(noRight.status === 403 && /customerBalance/.test(noRight.json?.message || ""), "a cashier without the customer-balance right cannot change points", j(noRight));
+    const fullCtl = await api("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 10, reason: "Test", staffUserId: bossStaff.json?.data?.id });
+    assert(fullCtl.status === 201 && fullCtl.json?.data?.customer?.pointsBalance === 10, "full control grants every right (here: customer points)", j(fullCtl));
+
+    // A paired till may change points, but only for a signed-in staff member with the right.
+    const pc = await api("POST", "/api/v1/devices/pairing-codes", { name: "Kasse C" });
+    const paired = await fetch(`${BASE}/api/v1/devices/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: ORIGIN },
+      body: JSON.stringify({ code: pc.json?.data?.code, terminalId: `C-${stamp}` }),
+    }).then((r) => r.json());
+    const till = async (method, path, body) => {
+      const res = await fetch(`${BASE}${path}`, {
+        method,
+        headers: { Accept: "application/json", Authorization: `Bearer ${paired.data?.token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, json: await res.json().catch(() => null) };
+    };
+    const tillNoStaff = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse" });
+    assert(tillNoStaff.status === 403, "a till must name the staff member who changes points", j(tillNoStaff));
+    const tillBoss = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse", staffUserId: bossStaff.json?.data?.id });
+    assert(tillBoss.status === 201 && tillBoss.json?.data?.customer?.pointsBalance === 15, "a till changes points for a staff member with the right", j(tillBoss));
+
+    // ================= Item 19: staff expiry and allowed hours =================
+    const yesterday = new Date(Date.now() - 86_400_000).toLocaleDateString("en-CA", { timeZone: "Europe/Copenhagen" });
+    const expiredStaff = await api("POST", "/api/v1/staff", { username: `gl${stamp}`, password: "5555", roleId: cashierRoleId, expiresAt: yesterday });
+    assert(expiredStaff.status === 201 && expiredStaff.json?.data?.expiresAt, "a staff account can be given an end date", j(expiredStaff));
+    const expLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `gl${stamp}`, password: "5555" });
+    assert(expLogin.status === 403 && /expired on \d{2}\.\d{2}\.\d{4}/.test(expLogin.json?.message || ""), "an expired account cannot log in, with the date in the message", j(expLogin));
+    const expWrongPin = await api("POST", "/api/v1/staff/sessions/login", { username: `gl${stamp}`, password: "0000" });
+    assert(expWrongPin.status === 401, "a wrong PIN still gets the generic message (nothing revealed)");
+    const expPoints = await api("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 1, reason: "x", staffUserId: expiredStaff.json?.data?.id });
+    assert(expPoints.status === 403 && /expired/.test(expPoints.json?.message || ""), "an expired account cannot act either", j(expPoints));
+
+    const { day: todayIdx } = copenhagenClock();
+    const notToday = 1 << ((todayIdx + 3) % 7);
+    const offDay = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: notToday });
+    assert(offDay.status === 200 && offDay.json?.data?.loginDays === notToday, "allowed login days are saved");
+    const offLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "1234" });
+    assert(offLogin.status === 403 && /may not log in at this time \(/.test(offLogin.json?.message || ""), "login outside the allowed days is refused with the schedule", j(offLogin));
+    const allDay = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: 127, loginFrom: "00:00", loginTo: "23:59" });
+    assert(allDay.status === 200 && allDay.json?.data?.loginDays === null && allDay.json?.data?.loginFrom === "00:00", "every day is stored as no day limit; hours are saved", j(allDay));
+    const okLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "1234" });
+    assert(okLogin.status === 200 || okLogin.status === 201, "login inside the allowed hours works", j(okLogin));
+    const halfWindow = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginFrom: "08:00" });
+    assert(halfWindow.status === 400, "a from-time without a to-time is rejected");
+    const badTime = await api("POST", "/api/v1/staff", { username: `bt${stamp}`, password: "1111", loginFrom: "25:00", loginTo: "26:00" });
+    assert(badTime.status === 400, "an impossible time is rejected");
+
+    // ================= Item 20: taxes and accounts are create-only =================
+    const renameTax = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { rate: "12" });
+    assert(renameTax.status === 400 && /cannot be changed/.test(JSON.stringify(renameTax.json)), "a VAT rate's rate cannot be edited", j(renameTax));
+    const delTax = await api("DELETE", `/api/v1/taxes/${tax25.json.data.id}`);
+    assert(delTax.status === 405 && /Deactivate/.test(delTax.json?.message || ""), "a VAT rate cannot be deleted (405, deactivate instead)", j(delTax));
+    const otherTax = await api("POST", "/api/v1/taxes", { name: `Moms B ${stamp}`, rate: "25", isDefault: true, isActive: true });
+    const makeDefault = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { isDefault: true });
+    const taxList2 = await api("GET", "/api/v1/taxes");
+    assert(
+      makeDefault.status === 200 && makeDefault.json?.data?.isDefault === true && taxList2.json.data.filter((t) => t.isDefault).map((t) => t.id).join() === tax25.json.data.id,
+      "setting a new default clears the old one",
+      j(makeDefault)
+    );
+    const offDefault = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { isActive: false });
+    assert(offDefault.status === 409, "the default VAT rate cannot be deactivated", j(offDefault));
+    const unDefault = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { isDefault: false });
+    assert(unDefault.status === 409, "there is always a default VAT rate", j(unDefault));
+    await api("PATCH", `/api/v1/taxes/${otherTax.json.data.id}`, { isDefault: true });
+    const deact = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { isActive: false });
+    assert(deact.status === 200 && deact.json?.data?.isActive === false, "a non-default VAT rate can be deactivated", j(deact));
+    const pickInactive = await mk("Ny vare", 77, "10");
+    assert(pickInactive.status === 409 && /inactive/.test(pickInactive.json?.message || ""), "an inactive VAT rate cannot be picked for a new product", j(pickInactive));
+    const keepInactive = await api("PATCH", `/api/v1/products/${cola.json.data.id}`, { name: "Cola 0,5 l", taxId: tax25.json.data.id });
+    assert(keepInactive.status === 200, "products that already use it keep working", j(keepInactive));
+    await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { isActive: true });
+    const acct = await api("POST", "/api/v1/revenue-accounts", { code: `R${String(stamp).slice(-5)}`, name: "Salg", isDefault: false, isActive: true });
+    const acctEdit = await api("PATCH", `/api/v1/revenue-accounts/${acct.json?.data?.id}`, { name: "Andet" });
+    const acctDel = await api("DELETE", `/api/v1/revenue-accounts/${acct.json?.data?.id}`);
+    const acctOff = await api("PATCH", `/api/v1/revenue-accounts/${acct.json?.data?.id}`, { isActive: false });
+    assert(acctEdit.status === 400 && acctDel.status === 405 && acctOff.status === 200 && acctOff.json?.data?.isActive === false, "revenue accounts: no edit, no delete, can be deactivated", j(acctEdit) + j(acctDel) + j(acctOff));
+    assert((await auditCount(owner.id, "tax")) >= 4, "VAT rate changes are in the audit log");
   } catch (err) {
     console.error("Unexpected error:", err);
     failed++;

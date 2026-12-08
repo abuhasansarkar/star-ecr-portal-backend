@@ -256,19 +256,34 @@ export const createTaxSchema = z.object({
   }),
 });
 
+/**
+ * VAT rates and revenue accounts are create-only: after creation only `isDefault` and `isActive`
+ * can change, because name, code and rate appear on past receipts and in SAF-T.
+ */
+const defaultActiveBody = (label, locked) =>
+  z
+    .object({ isDefault: z.boolean().optional(), isActive: z.boolean().optional() })
+    .passthrough()
+    .superRefine((d, ctx) => {
+      const sent = locked.filter((k) => d[k] !== undefined);
+      if (sent.length) {
+        ctx.addIssue({
+          code: "custom",
+          path: [sent[0]],
+          message: `${sent.join(", ")} cannot be changed after the ${label} is created. Create a new ${label} and deactivate this one.`,
+        });
+      } else if (d.isDefault === undefined && d.isActive === undefined) {
+        ctx.addIssue({ code: "custom", message: "Send isDefault or isActive." });
+      }
+    })
+    .transform(({ isDefault, isActive }) => ({
+      ...(isDefault !== undefined ? { isDefault } : {}),
+      ...(isActive !== undefined ? { isActive } : {}),
+    }));
+
 export const updateTaxSchema = z.object({
   params: uuidParam,
-  body: z
-    .object({
-      name: z.string().trim().min(1).max(80).optional(),
-      code: z.string().trim().max(32).nullable().optional(),
-      rate: taxRateField.optional(),
-      validFrom: optionalDateStr,
-      validTo: optionalDateStr,
-      isDefault: z.boolean().optional(),
-      isActive: z.boolean().optional(),
-    })
-    .refine((d) => Object.keys(d).length > 0, "At least one tax field is required"),
+  body: defaultActiveBody("VAT rate", ["name", "code", "rate", "validFrom", "validTo"]),
 });
 
 export const createRevenueAccountSchema = z.object({
@@ -282,14 +297,7 @@ export const createRevenueAccountSchema = z.object({
 
 export const updateRevenueAccountSchema = z.object({
   params: uuidParam,
-  body: z
-    .object({
-      code: z.string().trim().min(1).max(24).optional(),
-      name: z.string().trim().min(1).max(160).optional(),
-      isDefault: z.boolean().optional(),
-      isActive: z.boolean().optional(),
-    })
-    .refine((d) => Object.keys(d).length > 0, "At least one revenue account field is required"),
+  body: defaultActiveBody("revenue account", ["code", "name"]),
 });
 
 export const registerHeartbeatSchema = z.object({

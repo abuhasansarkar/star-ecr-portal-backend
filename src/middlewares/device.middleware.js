@@ -36,6 +36,8 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/customers$/],
   ["POST", /^\/customers$/],
   ["GET", new RegExp(`^/customers/${UUID}$`)],
+  // Give a reward / correct points from the till: needs a signed-in staff member with customerBalance.
+  ["POST", new RegExp(`^/customers/${UUID}/points$`)],
   ["GET", /^\/loyalty\/settings$/],
   ["GET", /^\/reports\/x$/],
   ["POST", /^\/reports\/z$/],

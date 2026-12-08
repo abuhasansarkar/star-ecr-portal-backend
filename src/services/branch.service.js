@@ -17,6 +17,7 @@ import {
 } from "../db/schema.js";
 import { eq, ne, and, desc, asc, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
+import { ALL_DAYS, describeSchedule, formatExpiryDay, isExpired, isWithinSchedule, parseStaffExpiry } from "../utils/staffSchedule.js";
 import { env } from "../config/env.js";
 import { dkkToOre, oreToDkk } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
@@ -167,12 +168,12 @@ export async function ensureDefaultRoles(merchantId) {
       {
         merchantId,
         name: "manager",
-        permissionsBlob: JSON.stringify({ sale: true, refund: true, discount: true, shiftClose: true }),
+        permissionsBlob: JSON.stringify(Object.fromEntries(POS_PERMISSION_KEYS.map((k) => [k, true]))),
       },
       {
         merchantId,
         name: "cashier",
-        permissionsBlob: JSON.stringify({ sale: true, refund: false, discount: false, shiftClose: true }),
+        permissionsBlob: JSON.stringify(Object.fromEntries(POS_PERMISSION_KEYS.map((k) => [k, k === "sale" || k === "shiftClose"]))),
       },
     ])
     .onConflictDoNothing();
@@ -207,6 +208,16 @@ export async function updatePosRole(merchantId, roleId, patch) {
   return updated;
 }
 
+/** Access-limit fields from a create/update payload (only the ones sent). */
+function scheduleValues(payload) {
+  const out = {};
+  if (payload.expiresAt !== undefined) out.expiresAt = parseStaffExpiry(payload.expiresAt);
+  if (payload.loginDays !== undefined) out.loginDays = payload.loginDays === ALL_DAYS ? null : payload.loginDays;
+  if (payload.loginFrom !== undefined) out.loginFrom = payload.loginFrom;
+  if (payload.loginTo !== undefined) out.loginTo = payload.loginTo;
+  return out;
+}
+
 function sanitizeStaff(row) {
   const { passwordHash, failedLoginCount, ...safe } = row;
   return safe;
@@ -237,6 +248,7 @@ export async function createStaffAccount(merchantId, payload) {
       username: payload.username.trim().toLowerCase(),
       passwordHash: hashStaffPassword(payload.password),
       active: payload.active ?? true,
+      ...scheduleValues(payload),
     })
     .returning();
 
@@ -261,6 +273,7 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
     updates.lockedUntil = null;
   }
   if (patch.active !== undefined) updates.active = patch.active;
+  Object.assign(updates, scheduleValues(patch));
 
   const [updated] = await db
     .update(posStaffAccounts)
@@ -282,7 +295,27 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
 const STAFF_MAX_FAILED_ATTEMPTS = 5;
 // Lockout duration is 15 minutes (see the INTERVAL literal in loginStaffSession).
 
-export const POS_PERMISSION_KEYS = ["sale", "refund", "discount", "shiftClose"];
+/**
+ * POS role rights. The backend enforces sale, refund, discount, shiftClose and customerBalance;
+ * cashInOut, catalogEdit and systemSettings are enforced by the till (no backend endpoint yet).
+ * fullControl grants every right.
+ */
+export const POS_PERMISSION_KEYS = [
+  "sale",
+  "refund",
+  "discount",
+  "shiftClose",
+  "cashInOut",
+  "customerBalance",
+  "catalogEdit",
+  "systemSettings",
+  "fullControl",
+];
+
+/** True when a role's permissions grant `key` (fullControl grants all). Deny by default. */
+export function roleGrants(perms, key) {
+  return Boolean(perms && typeof perms === "object" && (perms.fullControl === true || perms[key] === true));
+}
 
 /**
  * Enforces a POS role permission when a staffUserId is attached to an operation.
@@ -296,6 +329,7 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
   const [row] = await executor
     .select({
       active: posStaffAccounts.active,
+      expiresAt: posStaffAccounts.expiresAt,
       roleId: posStaffAccounts.roleId,
       permissionsBlob: posRoles.permissionsBlob,
     })
@@ -306,6 +340,9 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
 
   if (!row || !row.active) {
     throw new ApiError(403, "POS staff account is inactive or unavailable.");
+  }
+  if (isExpired(row)) {
+    throw new ApiError(403, `This staff account expired on ${formatExpiryDay(row.expiresAt)}.`);
   }
   if (!row.roleId || !row.permissionsBlob) {
     throw new ApiError(403, `POS staff account has no role assigned, so '${permissionKey}' is not permitted.`);
@@ -318,7 +355,7 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
     throw new ApiError(403, `POS staff role permissions are unreadable, so '${permissionKey}' is not permitted.`);
   }
 
-  if (!perms || perms[permissionKey] !== true) {
+  if (!roleGrants(perms, permissionKey)) {
     throw new ApiError(403, `POS staff role lacks '${permissionKey}' permission.`);
   }
 }
@@ -348,6 +385,14 @@ export async function loginStaffSession(merchantId, { username, password, device
         .where(eq(posStaffAccounts.id, staff.id));
     }
     throw new ApiError(401, "Invalid POS staff credentials or inactive account.");
+  }
+
+  // Checked after the PIN, so these messages never reveal anything to someone guessing.
+  if (isExpired(staff)) {
+    throw new ApiError(403, `This staff account expired on ${formatExpiryDay(staff.expiresAt)}.`);
+  }
+  if (!isWithinSchedule(staff)) {
+    throw new ApiError(403, `${staff.username} may not log in at this time (${describeSchedule(staff)}, Danish time).`);
   }
 
   if (deviceId) {
