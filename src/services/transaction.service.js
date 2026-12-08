@@ -19,6 +19,7 @@ import {
   shifts,
   configAuditLogs,
   syncOutboundQueue,
+  productLinks,
 } from "../db/schema.js";
 import { eq, and, gte, lte, desc, asc, inArray, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
@@ -72,6 +73,7 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
     result.lines = lines.map((l) => ({
       id: l.id,
       sequenceNo: l.sequenceNo,
+      parentLineId: l.parentLineId ?? null,
       productId: l.productId,
       productCode: l.productCode,
       productName: l.productName,
@@ -163,6 +165,48 @@ async function validateActiveStaffSession(tx, merchantId, staffSessionId, staffU
   }
 }
 
+/**
+ * Adds linked products (bottle deposit, packaging) after the line they belong to, with the same
+ * quantity, at their own catalog price. A till that adds them itself marks them with
+ * `linkedFromLineNo`; those are kept as sent and not added twice. Returns the lines to price, each
+ * with `payloadNo` (1-based position in the request, if any) and `parentPayloadNo`.
+ */
+async function expandLinkedLines(tx, merchantId, requestLines) {
+  requestLines.forEach((line, idx) => {
+    const parentNo = line.linkedFromLineNo;
+    if (parentNo === undefined) return;
+    const parent = requestLines[parentNo - 1];
+    if (!parent || parentNo === idx + 1 || parent.linkedFromLineNo !== undefined) {
+      throw new ApiError(400, `Line ${idx + 1}: linkedFromLineNo must point to another, non-linked line of this sale.`);
+    }
+  });
+  const parentProductIds = [...new Set(requestLines.filter((l) => l.productId && l.linkedFromLineNo === undefined).map((l) => l.productId))];
+  const linksByParent = new Map();
+  if (parentProductIds.length) {
+    const rows = await tx
+      .select({ productId: productLinks.productId, linkedProductId: productLinks.linkedProductId })
+      .from(productLinks)
+      .where(and(eq(productLinks.merchantId, merchantId), inArray(productLinks.productId, parentProductIds)))
+      .orderBy(asc(productLinks.sort));
+    for (const r of rows) {
+      if (!linksByParent.has(r.productId)) linksByParent.set(r.productId, []);
+      linksByParent.get(r.productId).push(r.linkedProductId);
+    }
+  }
+  const out = [];
+  requestLines.forEach((line, idx) => {
+    const payloadNo = idx + 1;
+    out.push({ ...line, payloadNo, parentPayloadNo: line.linkedFromLineNo ?? null });
+    if (!line.productId || line.linkedFromLineNo !== undefined) return;
+    const sentByTill = new Set(requestLines.filter((l) => l.linkedFromLineNo === payloadNo).map((l) => l.productId));
+    for (const linkedProductId of linksByParent.get(line.productId) ?? []) {
+      if (sentByTill.has(linkedProductId)) continue;
+      out.push({ productId: linkedProductId, quantity: line.quantity, discount: 0, autoLinked: true, payloadNo: null, parentPayloadNo: payloadNo });
+    }
+  });
+  return out;
+}
+
 export async function createPosTransaction(merchantId, payload) {
   await ensureDefaultPaymentMethods(merchantId);
 
@@ -214,7 +258,8 @@ export async function createPosTransaction(merchantId, payload) {
       }
     }
 
-    const productIds = payload.lines.map((l) => l.productId).filter(Boolean);
+    const saleLines = await expandLinkedLines(tx, merchantId, payload.lines);
+    const productIds = [...new Set(saleLines.map((l) => l.productId).filter(Boolean))];
     const productMap = new Map();
     if (productIds.length > 0) {
       const dbProducts = await tx
@@ -223,6 +268,18 @@ export async function createPosTransaction(merchantId, payload) {
         .where(and(eq(products.merchantId, merchantId), inArray(products.id, productIds)));
       for (const p of dbProducts) productMap.set(p.id, p);
     }
+    // Auto-added products that were deleted or switched off since the link was made are skipped.
+    const lines = saleLines.filter((l) => {
+      if (!l.autoLinked) return true;
+      const p = productMap.get(l.productId);
+      return p && !p.deletedAt && p.isActive;
+    });
+    const lineIdByPayloadNo = new Map();
+    const lineIds = lines.map((l) => {
+      const id = crypto.randomUUID();
+      if (l.payloadNo) lineIdByPayloadNo.set(l.payloadNo, id);
+      return id;
+    });
 
     const merchantMethods = await tx
       .select()
@@ -236,8 +293,8 @@ export async function createPosTransaction(merchantId, payload) {
     let totalGrossOre = 0;
     const computedLines = [];
 
-    for (let i = 0; i < payload.lines.length; i++) {
-      const line = payload.lines[i];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const dbProduct = line.productId ? productMap.get(line.productId) : null;
       if (line.productId && !dbProduct) {
         throw new ApiError(404, `Product ${line.productId} not found for this merchant.`);
@@ -295,6 +352,8 @@ export async function createPosTransaction(merchantId, payload) {
       totalGrossOre += lineGrossOre;
 
       computedLines.push({
+        id: lineIds[i],
+        parentLineId: line.parentPayloadNo ? lineIdByPayloadNo.get(line.parentPayloadNo) ?? null : null,
         merchantId,
         sequenceNo: i + 1,
         productId: dbProduct?.id ?? null,
@@ -715,6 +774,17 @@ async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments
       }
       return { line, qtyMilli };
     });
+    // A refunded drink takes its auto-added linked lines (bottle deposit) with it, same share.
+    for (const req of [...requests]) {
+      for (const child of origLines.filter((l) => l.parentLineId === req.line.id)) {
+        if (seen.has(child.id)) continue;
+        const qtyMilli = Math.min(remainingMilli(child), Math.round((child.quantityMilli * req.qtyMilli) / req.line.quantityMilli));
+        if (qtyMilli > 0) {
+          seen.add(child.id);
+          requests.push({ line: child, qtyMilli });
+        }
+      }
+    }
   } else {
     requests = origLines.filter((l) => remainingMilli(l) > 0).map((l) => ({ line: l, qtyMilli: remainingMilli(l) }));
     if (requests.length === 0) throw new ApiError(409, "Transaction has already been refunded.");

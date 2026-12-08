@@ -21,6 +21,7 @@ import inventoryRoutes from "./inventory.routes.js";
 import customerRoutes from "./customer.routes.js";
 import loyaltyRoutes from "./loyalty.routes.js";
 import notificationRoutes from "./notification.routes.js";
+import settingsRoutes from "./settings.routes.js";
 import billingRoutes from "./billing.routes.js";
 import { checkDatabaseHealth } from "../config/db.js";
 import { env } from "../config/env.js";
@@ -103,5 +104,6 @@ router.use("/customers", customerRoutes);
 router.use("/loyalty", loyaltyRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/billing", billingRoutes);
+router.use("/settings", settingsRoutes);
 
 export default router;

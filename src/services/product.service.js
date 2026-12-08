@@ -7,12 +7,20 @@ import {
   branches,
   productPriceHistory,
   productChangeLogs,
+  productLinks,
+  syncOutboundQueue,
+  user,
 } from "../db/schema.js";
+import { recordConfigAudit } from "../utils/audit.js";
 import { eq, and, or, ilike, isNull, gt, inArray, asc, desc, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
 import {
   QUICK_KEY_LIMIT,
+  LOW_MARGIN_THRESHOLD_PCT,
+  MAX_PRICE_ORE,
+  MAX_SEQUENCE,
+  MAX_UNIT_LENGTH,
   dkkToOre,
   oreToDkk,
   taxRateToBps,
@@ -22,6 +30,7 @@ import {
   parseMoneyInputToDkk,
 } from "../utils/pricing.js";
 import { ensureDefaultCatalogMeta } from "./catalogMeta.service.js";
+import { getLowMarginPct } from "./settings.service.js";
 import {
   lockMerchantCatalog,
   recordPriceHistorySnapshot,
@@ -174,7 +183,7 @@ function buildProductWhereExpr(merchantId, filters) {
     categoryId,
     starredOnly,
     lowMarginOnly,
-    maxMargin = 60,
+    maxMargin = LOW_MARGIN_THRESHOLD_PCT,
     includeInactive,
   } = filters;
 
@@ -223,6 +232,125 @@ function buildProductWhereExpr(merchantId, filters) {
   return and(...conditions);
 }
 
+/** The merchant's own low-margin level replaces the built-in default on serialized products. */
+function applyMarginThreshold(items, pct) {
+  for (const item of items) item.isLowMargin = item.grossMarginPct < pct;
+  return items;
+}
+
+/**
+ * Adds `links` (products sold automatically with each product, same quantity) to serialized
+ * products. Tills use it to add e.g. the bottle deposit; the portal shows it in the editor.
+ */
+async function attachLinks(executor, merchantId, items) {
+  if (!items.length) return items;
+  const ids = items.map((i) => i.id);
+  const rows = await executor
+    .select({
+      productId: productLinks.productId,
+      id: products.id,
+      name: products.name,
+      barcode: products.barcode,
+      salePriceOre: products.salePriceOre,
+      isActive: products.isActive,
+      deletedAt: products.deletedAt,
+    })
+    .from(productLinks)
+    .innerJoin(products, eq(products.id, productLinks.linkedProductId))
+    .where(and(eq(productLinks.merchantId, merchantId), inArray(productLinks.productId, ids)))
+    .orderBy(asc(productLinks.sort), asc(products.name));
+  const byProduct = new Map();
+  for (const r of rows) {
+    if (r.deletedAt) continue;
+    if (!byProduct.has(r.productId)) byProduct.set(r.productId, []);
+    byProduct.get(r.productId).push({ id: r.id, name: r.name, barcode: r.barcode, salePrice: oreToDkk(r.salePriceOre), isActive: r.isActive });
+  }
+  for (const item of items) item.links = byProduct.get(item.id) ?? [];
+  return items;
+}
+
+export const MAX_PRODUCT_LINKS = 5;
+
+/**
+ * Replaces the products sold automatically with `productId` (same quantity, own receipt line).
+ * One level only: a product that is itself auto-added cannot have links, and a product with
+ * links cannot be auto-added, so a sale can never loop.
+ */
+export async function setProductLinks(merchantId, productId, linkedProductIds, actorUserId) {
+  const wanted = [...new Set(linkedProductIds)];
+  if (wanted.length > MAX_PRODUCT_LINKS) throw new ApiError(400, `A product can have at most ${MAX_PRODUCT_LINKS} linked products.`);
+  if (wanted.includes(productId)) throw new ApiError(400, "A product cannot be linked to itself.");
+  return db.transaction(async (tx) => {
+    await lockMerchantCatalog(tx, merchantId);
+    const [existing] = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.id, productId), eq(products.merchantId, merchantId), isNull(products.deletedAt)))
+      .limit(1);
+    if (!existing) throw new ApiError(404, "Product not found.");
+
+    if (wanted.length) {
+      const found = await tx
+        .select({ id: products.id, name: products.name })
+        .from(products)
+        .where(and(eq(products.merchantId, merchantId), inArray(products.id, wanted), isNull(products.deletedAt)));
+      if (found.length !== wanted.length) throw new ApiError(400, "One or more linked products do not exist.");
+      const [isChild] = await tx
+        .select({ id: productLinks.id })
+        .from(productLinks)
+        .where(and(eq(productLinks.merchantId, merchantId), eq(productLinks.linkedProductId, productId)))
+        .limit(1);
+      if (isChild) {
+        throw new ApiError(409, `"${existing.name}" is itself added automatically with another product, so it cannot have linked products.`);
+      }
+      const parents = await tx
+        .select({ productId: productLinks.productId })
+        .from(productLinks)
+        .where(and(eq(productLinks.merchantId, merchantId), inArray(productLinks.productId, wanted)))
+        .limit(1);
+      if (parents.length) {
+        const name = found.find((f) => f.id === parents[0].productId)?.name ?? "";
+        throw new ApiError(409, `"${name}" has linked products of its own, so it cannot be added automatically.`);
+      }
+    }
+
+    const before = await tx
+      .select({ linkedProductId: productLinks.linkedProductId })
+      .from(productLinks)
+      .where(and(eq(productLinks.merchantId, merchantId), eq(productLinks.productId, productId)))
+      .orderBy(asc(productLinks.sort));
+    await tx.delete(productLinks).where(and(eq(productLinks.merchantId, merchantId), eq(productLinks.productId, productId)));
+    if (wanted.length) {
+      await tx.insert(productLinks).values(wanted.map((linkedProductId, sort) => ({ merchantId, productId, linkedProductId, sort })));
+    }
+    // New version so tills pick up the changed links on their next sync.
+    const [updated] = await tx
+      .update(products)
+      .set({ updatedAt: new Date(), version: sql`nextval('catalog_sync_version_seq')` })
+      .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
+      .returning();
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "product_links",
+      entityId: productId,
+      action: "update",
+      oldValues: { productId, name: existing.name, linkedProductIds: before.map((b) => b.linkedProductId) },
+      newValues: { productId, name: existing.name, linkedProductIds: wanted },
+    });
+    await tx.insert(syncOutboundQueue).values({
+      merchantId,
+      entityType: "product",
+      entityId: productId,
+      operation: "update",
+      payload: JSON.stringify({ ...updated, linkedProductIds: wanted }),
+      status: "pending",
+    });
+    const [product] = await attachLinks(tx, merchantId, [await fetchJoinedProduct(tx, merchantId, productId)]);
+    return product;
+  });
+}
+
 export async function listProducts(merchantId, filters) {
   const {
     sortBy = "sequence",
@@ -231,7 +359,8 @@ export async function listProducts(merchantId, filters) {
     limit = 50,
   } = filters;
 
-  const whereExpr = buildProductWhereExpr(merchantId, filters);
+  const lowMarginPct = await getLowMarginPct(merchantId);
+  const whereExpr = buildProductWhereExpr(merchantId, { ...filters, maxMargin: filters.maxMargin ?? lowMarginPct });
   const sortCol = getSortColumn(sortBy);
   const orderExpr = sortDir === "desc" ? desc(sortCol) : asc(sortCol);
   const offset = (page - 1) * limit;
@@ -300,8 +429,10 @@ export async function listProducts(merchantId, filters) {
   const starredCount = summaryRows[0]?.starredCount || 0;
   const avgGrossMargin = Number(summaryRows[0]?.avgGrossMargin || 0);
 
+  const items = applyMarginThreshold(rows.map(mapJoinedProduct), lowMarginPct);
+  await attachLinks(db, merchantId, items);
   return {
-    items: rows.map(mapJoinedProduct),
+    items,
     pagination: {
       page,
       limit,
@@ -313,6 +444,7 @@ export async function listProducts(merchantId, filters) {
       avgGrossMargin,
       starredCount,
       quickKeyLimit: QUICK_KEY_LIMIT,
+      lowMarginPct,
     },
     categoryCounts: categoryRows,
   };
@@ -323,6 +455,19 @@ export async function getProductById(merchantId, productId) {
   if (!product) {
     throw new ApiError(404, "Product not found.");
   }
+  const [lowMarginPct, [lastChange]] = await Promise.all([
+    getLowMarginPct(merchantId),
+    db
+      .select({ at: productChangeLogs.createdAt, action: productChangeLogs.action, byName: user.name, byEmail: user.email })
+      .from(productChangeLogs)
+      .leftJoin(user, eq(user.id, productChangeLogs.createdBy))
+      .where(and(eq(productChangeLogs.merchantId, merchantId), eq(productChangeLogs.productId, productId)))
+      .orderBy(desc(productChangeLogs.createdAt))
+      .limit(1),
+  ]);
+  applyMarginThreshold([product], lowMarginPct);
+  await attachLinks(db, merchantId, [product]);
+  product.lastChange = lastChange ? { at: lastChange.at, action: lastChange.action, byName: lastChange.byName || lastChange.byEmail || null } : null;
   return product;
 }
 
@@ -663,6 +808,9 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
             0,
             Math.round(row.salePriceOre * (1 + operation.percent / 100))
           );
+          if (updates.salePriceOre > MAX_PRICE_ORE) {
+            throw new ApiError(400, `The new sale price of "${row.name}" would exceed 999.999,99 DKK (8 digits).`);
+          }
           break;
         case "sale_price_fixed":
           updates.salePriceOre = dkkToOre(operation.salePrice);
@@ -672,6 +820,9 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
             0,
             Math.round(row.purchasePriceOre * (1 + operation.percent / 100))
           );
+          if (updates.purchasePriceOre > MAX_PRICE_ORE) {
+            throw new ApiError(400, `The new purchase price of "${row.name}" would exceed 999.999,99 DKK (8 digits).`);
+          }
           break;
         case "category":
           updates.categoryId = operation.categoryId;
@@ -1013,7 +1164,8 @@ export async function getSyncDelta(merchantId, sinceVersion = 0, limit = 200) {
     .orderBy(asc(products.version))
     .limit(limit);
 
-  const items = rows.map(mapJoinedProduct);
+  const items = applyMarginThreshold(rows.map(mapJoinedProduct), await getLowMarginPct(merchantId));
+  await attachLinks(db, merchantId, items);
   const latestVersion = items.length > 0 ? items[items.length - 1].version : sinceVersion;
 
   return {
@@ -1130,12 +1282,12 @@ export async function importProductsFromSpreadsheet(
 
     const saleParsed = parseSpreadsheetMoney(raw.salePrice);
     if (!saleParsed.valid) {
-      errors.push("Sale price must be a valid non-negative DKK amount (e.g. 45.00 or 45,00)");
+      errors.push("Sale price must be a valid non-negative DKK amount with at most 8 digits (e.g. 45.00 or 45,00)");
     }
 
     const purchaseParsed = parseSpreadsheetMoney(raw.purchasePrice, 0);
     if (!purchaseParsed.valid) {
-      errors.push("Purchase price must be a valid non-negative DKK amount");
+      errors.push("Purchase price must be a valid non-negative DKK amount with at most 8 digits");
     }
 
     const productCode = raw.productCode ? raw.productCode.trim() : null;
@@ -1144,8 +1296,8 @@ export async function importProductsFromSpreadsheet(
     }
 
     const unit = raw.unit ? raw.unit.trim() : "pcs";
-    if (unit.length > 20) {
-      errors.push("Unit exceeds 20 characters");
+    if (unit.length > MAX_UNIT_LENGTH) {
+      errors.push(`Unit exceeds ${MAX_UNIT_LENGTH} characters`);
     }
 
     const description = raw.description ? raw.description.trim() : "";
@@ -1171,8 +1323,8 @@ export async function importProductsFromSpreadsheet(
     let sequence;
     if (raw.sequence !== undefined && raw.sequence !== "") {
       const seqNum = Number(raw.sequence);
-      if (!Number.isInteger(seqNum) || seqNum < 0) {
-        errors.push("Sequence must be a non-negative integer");
+      if (!Number.isInteger(seqNum) || seqNum < 0 || seqNum > MAX_SEQUENCE) {
+        errors.push("Sequence must be a whole number from 0 to 9999");
       } else {
         sequence = seqNum;
       }

@@ -2,6 +2,7 @@ import {
   listProducts,
   getProductById,
   getProductPriceHistory,
+  setProductLinks,
   createProduct,
   updateProduct,
   bulkUpdateProducts,
@@ -149,6 +150,17 @@ export async function handleImportProducts(req, res, next) {
       ? "Spreadsheet parsed and validated for preview."
       : `Import complete: ${result.summary.createdCount} created, ${result.summary.updatedCount} updated, ${result.summary.skippedCount} skipped.`;
     return res.status(statusCode).json(new ApiResponse(statusCode, result, message));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleSetProductLinks(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const body = req.validated?.body || req.body;
+    const product = await setProductLinks(req.user.id, id, body.linkedProductIds, req.user.id);
+    return res.status(200).json(new ApiResponse(200, product, "Linked products saved"));
   } catch (error) {
     next(error);
   }

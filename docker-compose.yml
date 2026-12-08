@@ -1,3 +1,7 @@
+# Fixed project name: the folder is called "backend", which collides with other projects' compose
+# stacks (same project + service name lets one stack replace the other's containers).
+name: starpay
+
 services:
   postgres:
     image: postgres:16-alpine

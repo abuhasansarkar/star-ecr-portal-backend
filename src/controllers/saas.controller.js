@@ -21,6 +21,7 @@ import {
   markInvoicePaid,
   resumeSubscription,
 } from "../services/billing.service.js";
+import { getMerchantSettings, sendTestNotificationEmail, updateMerchantSettings } from "../services/settings.service.js";
 
 const input = (req) => ({
   body: req.validated?.body ?? req.body,
@@ -59,6 +60,14 @@ export const handleUpdateLoyalty = handle(async (req, { body }) => [200, await u
 export const handleListNotifications = handle(async (req, { query }) => [200, await listNotifications(req.user.id, query), "Notifications"]);
 export const handleReadNotification = handle(async (req, { params }) => [200, await markNotificationRead(req.user.id, params.id), "Marked as read"]);
 export const handleReadAllNotifications = handle(async (req) => [200, await markAllNotificationsRead(req.user.id), "All marked as read"]);
+
+/* Merchant settings */
+export const handleGetMerchantSettings = handle(async (req) => [200, await getMerchantSettings(req.user.id), "Settings"]);
+export const handleUpdateMerchantSettings = handle(async (req, { body }) => [200, await updateMerchantSettings(req.user.id, body, actor(req)), "Settings saved"]);
+export const handleTestNotificationEmail = handle(async (req) => {
+  const result = await sendTestNotificationEmail(req.user.id);
+  return [200, result, result.delivered ? "Test email sent" : result.message];
+});
 
 /* Billing */
 export const handleBillingOverview = handle(async (req) => [200, await getBillingOverview(req.user.id), "Billing"]);

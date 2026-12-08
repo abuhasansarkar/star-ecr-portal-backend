@@ -131,3 +131,27 @@ export const invoiceIdSchema = z.object({ params: id });
 export const adminInvoicesSchema = z.object({
   query: z.object({ status: z.enum(["open", "paid", "void", "all"]).optional().default("open") }),
 });
+
+/* --------------------------------------------------------------- Merchant settings */
+
+export const merchantSettingsSchema = z.object({
+  body: z
+    .object({
+      lowMarginPct: z.coerce.number().int("Use a whole percentage").min(0).max(100).optional(),
+      notificationEmails: z
+        .array(z.string().trim().email("Enter a valid email address").max(254))
+        .max(5, "Up to 5 email addresses")
+        .optional(),
+      emailGroups: z
+        .object({
+          stock: z.boolean().optional(),
+          cash: z.boolean().optional(),
+          registers: z.boolean().optional(),
+          billing: z.boolean().optional(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict()
+    .refine((b) => Object.keys(b).length > 0, { message: "Nothing to update" }),
+});

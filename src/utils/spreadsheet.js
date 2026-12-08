@@ -1,7 +1,7 @@
 import ExcelJS from "exceljs";
 import { parse as parseCsv } from "csv-parse/sync";
 import { ApiError } from "./ApiError.js";
-import { parseMoneyInputToDkk } from "./pricing.js";
+import { parseMoneyInputToDkk, MAX_PRICE_DKK } from "./pricing.js";
 
 export const MAX_IMPORT_ROWS = 2000;
 
@@ -168,7 +168,7 @@ export function parseSpreadsheetMoney(raw, defaultValue = undefined) {
   }
   const clean = typeof raw === "string" ? raw.replace(/\s*(kr\.?|dkk)\s*$/i, "").trim() : raw;
   const parsed = parseMoneyInputToDkk(clean);
-  if (parsed === null || parsed < 0 || parsed > 10000000) {
+  if (parsed === null || parsed < 0 || parsed > MAX_PRICE_DKK) {
     return { valid: false, value: null };
   }
   return { valid: true, value: parsed };

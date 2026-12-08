@@ -51,6 +51,8 @@ export const user = pgTable(
     cvrVerificationMethod: varchar("cvrVerificationMethod", { length: 20 }),
     // Better Auth two-factor plugin (TOTP authenticator app + backup codes).
     twoFactorEnabled: boolean("twoFactorEnabled").default(false),
+    // Set on every new sign-in session (Better Auth database hook); shown on the team page.
+    lastLoginAt: timestamp("lastLoginAt", { withTimezone: true, mode: "date" }),
   },
   (table) => [
     unique("user_email_key").on(table.email),
@@ -453,6 +455,12 @@ export const posStaffAccounts = pgTable(
     active: boolean("active").default(true).notNull(),
     failedLoginCount: integer("failed_login_count").default(0).notNull(),
     lockedUntil: timestamp("locked_until", { withTimezone: true, mode: "date" }),
+    // Optional access limits: account end date, allowed weekdays (bit 0 = Monday … bit 6 = Sunday)
+    // and a daily time window in Europe/Copenhagen ("22:00"-"02:00" crosses midnight).
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    loginDays: integer("login_days"),
+    loginFrom: varchar("login_from", { length: 5 }),
+    loginTo: varchar("login_to", { length: 5 }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
@@ -607,6 +615,8 @@ export const transactionLines = pgTable(
     lineVatRateBps: integer("line_vat_rate_bps").notNull(),
     lineVatOre: integer("line_vat_ore").notNull(),
     lineGrossOre: integer("line_gross_ore").notNull(),
+    // Auto-added linked product (e.g. bottle deposit): the line it belongs to.
+    parentLineId: uuid("parent_line_id"),
   },
   (table) => [
     index("transaction_lines_tx_idx").on(table.transactionId),
@@ -776,9 +786,11 @@ export const teamMembers = pgTable(
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    role: varchar("role", { length: 20 }).notNull(), // manager | accountant
+    role: varchar("role", { length: 20 }).notNull(), // administrator | manager | supervisor | accountant
     invitedByUserId: text("invited_by_user_id").references(() => user.id, { onDelete: "set null" }),
-    disabledAt: timestamp("disabled_at", { withTimezone: true, mode: "date" }),
+    disabledAt: timestamp("disabled_at", { withTimezone: true, mode: "date" }), // removed
+    suspendedAt: timestamp("suspended_at", { withTimezone: true, mode: "date" }), // temporarily disabled
+    accessExpiresAt: timestamp("access_expires_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
@@ -800,7 +812,9 @@ export const teamInvitations = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
     email: text("email").notNull(),
+    name: varchar("name", { length: 100 }),
     role: varchar("role", { length: 20 }).notNull(),
+    accessExpiresAt: timestamp("access_expires_at", { withTimezone: true, mode: "date" }),
     tokenHash: varchar("token_hash", { length: 64 }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
     acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
@@ -1073,6 +1087,7 @@ export const stockMovements = pgTable(
     kind: varchar("kind", { length: 12 }).notNull(),
     quantityMilli: integer("quantity_milli").notNull(), // signed change
     balanceAfterMilli: integer("balance_after_milli").notNull(),
+    unitCostOre: integer("unit_cost_ore"), // buy price per unit excl. VAT (goods received)
     reason: varchar("reason", { length: 200 }),
     transactionId: uuid("transaction_id").references(() => posTransactions.id, { onDelete: "set null" }),
     createdByUserId: text("created_by_user_id"),
@@ -1171,6 +1186,47 @@ export const loyaltySettings = pgTable("loyalty_settings", {
     .default(sql`CURRENT_TIMESTAMP`)
     .notNull(),
 });
+
+/**
+ * Per-merchant portal preferences: low-margin alert level and who gets alert emails.
+ * notificationEmails null = the owner's login email; notificationTypes lists the types switched off.
+ */
+export const merchantSettings = pgTable("merchant_settings", {
+  merchantId: text("merchant_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  lowMarginPct: integer("low_margin_pct").default(60).notNull(),
+  notificationEmails: jsonb("notification_emails"),
+  mutedNotificationTypes: jsonb("muted_notification_types").default(sql`'[]'::jsonb`).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
+    .default(sql`CURRENT_TIMESTAMP`)
+    .notNull(),
+});
+
+/** Products added automatically with another product, same quantity (bottle deposit, packaging). */
+export const productLinks = pgTable(
+  "product_links",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    linkedProductId: uuid("linked_product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    sort: integer("sort").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+      .default(sql`CURRENT_TIMESTAMP`)
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("product_links_pair_idx").on(table.productId, table.linkedProductId),
+    index("product_links_linked_idx").on(table.linkedProductId),
+  ]
+);
 
 /** Append-only points history: earn (sale), reverse (refund), redeem (reward given), adjust. */
 export const loyaltyLedger = pgTable(

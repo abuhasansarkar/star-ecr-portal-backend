@@ -187,6 +187,9 @@ export const createTransactionSchema = z.object({
           isTaxInclusive: z.boolean().optional(),
           vatRate: taxRateField.optional(),
           discount: moneyField.optional().default(0),
+          // Set by a till that already added a linked product (e.g. bottle deposit) itself:
+          // the 1-based number of the line it belongs to. The server then does not add it again.
+          linkedFromLineNo: z.coerce.number().int().min(1).max(1000).optional(),
         })
       )
       .min(1, "Transaction must contain at least one line item"),

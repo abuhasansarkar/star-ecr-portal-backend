@@ -3,6 +3,7 @@ import {
   handleListProducts,
   handleGetProduct,
   handleGetProductPriceHistory,
+  handleSetProductLinks,
   handleCreateProduct,
   handleUpdateProduct,
   handleBulkUpdateProducts,
@@ -20,6 +21,7 @@ import { uploadSingleSpreadsheet } from "../middlewares/upload.middleware.js";
 import {
   listProductsQuerySchema,
   productIdParamSchema,
+  productLinksSchema,
   createProductSchema,
   updateProductSchema,
   deleteProductSchema,
@@ -44,6 +46,7 @@ router.post("/bulk-update", validate(bulkUpdateProductsSchema), handleBulkUpdate
 router.post("/undo", handleUndoProductChange);
 router.post("/seed-demo", handleSeedDemoCatalog);
 router.get("/:id/price-history", validate(productIdParamSchema), handleGetProductPriceHistory);
+router.put("/:id/links", validate(productLinksSchema), handleSetProductLinks);
 router.get("/:id", validate(productIdParamSchema), handleGetProduct);
 router.patch("/:id", validate(updateProductSchema), handleUpdateProduct);
 router.delete("/:id", validate(deleteProductSchema), handleDeleteProduct);
