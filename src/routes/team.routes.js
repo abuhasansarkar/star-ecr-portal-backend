@@ -27,7 +27,8 @@ const router = Router();
 router.get("/invitations/lookup", validate(invitationTokenQuerySchema), handleLookupInvitation);
 router.post("/invitations/accept", validate(acceptInvitationSchema), handleAcceptInvitation);
 
-// Owner only: team members are blocked from /team by their role rules in requireAuth.
+// Owner and administrators (requireAuth blocks every other team role; administrators may not
+// create, change or remove administrators - see assertMayManage in team.service.js).
 router.use(requireAuth, rejectDevices, requireCompletedMerchant);
 router.get("/", handleListTeam);
 router.post("/invitations", validate(createInvitationSchema), handleCreateInvitation);

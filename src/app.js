@@ -102,9 +102,11 @@ const emailSendLimiter = rateLimit({
   },
 });
 
+// Per IP: all tills in a shop usually share one address, so this must allow a busy shift change.
+// Guessing one cashier's PIN is stopped separately: 5 wrong PINs lock that account for 15 minutes.
 const staffLoginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 15,
+  max: 60,
   standardHeaders: true,
   legacyHeaders: false,
   message: {

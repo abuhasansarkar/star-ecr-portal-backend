@@ -59,12 +59,15 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 
 1. **Portal users** sign in through Better Auth (`/api/auth/*`, session cookie). The owner has full access.
    - Team members are deny-by-default (`src/services/team.service.js`).
-   - **Managers** can do everything except owner-only actions (team, billing changes, account identity).
+   - **Administrators** can do everything except billing changes and account identity (CVR, Google onboarding, owner profile). They manage Team & Access, but cannot make anyone an administrator or change, suspend or remove an administrator (only the owner can).
+   - **Managers** run the shop (catalog, sales, staff, devices, reports); no team, billing or identity.
+   - **Supervisors** handle operations (sales, shifts, refunds, stock movements, customers and points, X/Z) plus all reads.
    - **Accountants** can only read, except creating a SAF-T export.
+   - Only the owner and administrators can see Team & Access at all.
 2. **POS devices** send `Authorization: Bearer <device token>` from pairing (`/api/v1/devices/pair`).
    - A device can reach only an allow-list of till endpoints (`src/middlewares/device.middleware.js`).
 3. **StarPay admins** (`user.role = 'admin'`) also reach `/auth/admin/*`, `/auth/crypto-whitelist*` and `/billing/admin/*`.
-4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`). POS role permissions are deny-by-default: `sale`, `refund`, `discount`, `shiftClose` and `customerBalance` are enforced by the API; `cashInOut`, `catalogEdit` and `systemSettings` by the till; `fullControl` grants all. Staff accounts can have an end date (`expiresAt`) and allowed login days/hours (`loginDays` bitmask, `loginFrom`/`loginTo`, Danish time), checked at PIN login.
+4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`; at most 60 attempts per 15 minutes per IP address, and 5 wrong PINs lock that account for 15 minutes; refusals carry a reason code in `errors[0].code`). POS role permissions are deny-by-default: `sale`, `refund`, `discount`, `shiftClose` and `customerBalance` are enforced by the API; `cashInOut`, `catalogEdit` and `systemSettings` by the till; `fullControl` grants all. Staff accounts can have an end date (`expiresAt`) and allowed login days/hours (`loginDays` bitmask, `loginFrom`/`loginTo`, Danish time), checked at PIN login.
 5. **VAT rates and revenue accounts are create-only.** After creation only `isDefault` and `isActive` can change; DELETE returns 405. Inactive ones stay on existing products but cannot be picked for new ones.
 
 ## Integrity rules

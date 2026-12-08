@@ -22,7 +22,6 @@ const normalizeEmail = (e) => String(e || "").trim().toLowerCase();
 
 /** Never available to team members, whatever their role (owner-only account matters). */
 const OWNER_ONLY = [
-  [null, /^\/team(\/|$)/],
   [null, /^\/auth\/cvr-verification(\/|$)/],
   [null, /^\/auth\/complete-google-onboarding$/],
   [null, /^\/auth\/admin(\/|$)/],
@@ -105,6 +104,9 @@ const ROLE_RULES = {
 export function isAllowedForTeamRole(role, method, path) {
   const p = path.length > 1 ? path.replace(/\/+$/, "") : path;
   if (OWNER_ONLY.some(([m, re]) => (!m || m === method) && re.test(p))) return false;
+  // Team & Access: the owner and administrators only (administrators within assertMayManage's limits),
+  // checked before the "all reads" rules so other roles cannot even list the team.
+  if (/^\/team(\/|$)/.test(p)) return role === "administrator";
   const rules = ROLE_RULES[role];
   if (!rules) return false;
   return rules.some(([m, re]) => (!m || m === method) && re.test(p));
@@ -150,7 +152,8 @@ ${accessExpiresAt ? `<p>Din adgang udløber: ${new Date(accessExpiresAt).toLocal
   });
 }
 
-export async function createInvitation(merchantId, { email, name, role, accessExpiresAt }, inviter) {
+export async function createInvitation(merchantId, { email, name, role, accessExpiresAt }, inviter, { actorRole = null } = {}) {
+  assertMayManage(actorRole, { newRole: role });
   await assertWithinPlanLimit(merchantId, "teamMembers");
   const normalized = normalizeEmail(email);
   if (!TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
@@ -313,7 +316,11 @@ export async function listTeam(merchantId) {
   return { members: members.map((m) => ({ ...m, active: !m.disabledAt && !m.suspendedAt })), invitations };
 }
 
-export async function revokeInvitation(merchantId, id) {
+export async function revokeInvitation(merchantId, id, { actorRole = null } = {}) {
+  if (actorRole) {
+    const [pending] = await db.select({ role: teamInvitations.role }).from(teamInvitations).where(and(eq(teamInvitations.id, id), eq(teamInvitations.merchantId, merchantId))).limit(1);
+    assertMayManage(actorRole, { targetRole: pending?.role });
+  }
   const [row] = await db
     .update(teamInvitations)
     .set({ revokedAt: new Date() })
@@ -322,6 +329,18 @@ export async function revokeInvitation(merchantId, id) {
   if (!row) throw new ApiError(404, "Pending invitation not found.");
   await recordConfigAudit(db, { merchantId, entityType: "team_invitation", entityId: id, action: "revoke", newValues: { email: row.email } });
   return { revoked: true, id };
+}
+
+/**
+ * What an administrator may not do in Team & Access (the owner may do everything): give anyone the
+ * administrator role, or change, suspend or remove an administrator - themselves included. That keeps
+ * administrators from promoting themselves or locking out each other; only the owner decides that.
+ * `actorRole` is null for the owner.
+ */
+export function assertMayManage(actorRole, { targetRole = null, newRole = null } = {}) {
+  if (actorRole !== "administrator") return;
+  if (newRole === "administrator") throw new ApiError(403, "Only the account owner can make someone an administrator.");
+  if (targetRole === "administrator") throw new ApiError(403, "Only the account owner can change or remove an administrator.");
 }
 
 async function loadMember(executor, merchantId, id) {
@@ -334,8 +353,8 @@ async function loadMember(executor, merchantId, id) {
   return row;
 }
 
-export async function updateMemberRole(merchantId, id, role) {
-  const { role: saved } = await updateMember(merchantId, id, { role });
+export async function updateMemberRole(merchantId, id, role, options = {}) {
+  const { role: saved } = await updateMember(merchantId, id, { role }, options);
   return { id, role: saved };
 }
 
@@ -344,9 +363,10 @@ export async function updateMemberRole(merchantId, id, role) {
  * Suspending ends their sessions at once; enabling lets them sign in again. Removing is separate
  * (removeMember) and cannot be undone here.
  */
-export async function updateMember(merchantId, id, { role, accessExpiresAt, suspended }) {
+export async function updateMember(merchantId, id, { role, accessExpiresAt, suspended }, { actorRole = null } = {}) {
   return db.transaction(async (tx) => {
     const member = await loadMember(tx, merchantId, id);
+    assertMayManage(actorRole, { targetRole: member.role, newRole: role });
     if (member.disabledAt) throw new ApiError(409, "This person no longer has access.");
     if (role !== undefined && !TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
 
@@ -372,9 +392,10 @@ export async function updateMember(merchantId, id, { role, accessExpiresAt, susp
 }
 
 /** Removes access immediately: membership disabled and every session of that login ended. */
-export async function removeMember(merchantId, id) {
+export async function removeMember(merchantId, id, { actorRole = null } = {}) {
   return db.transaction(async (tx) => {
     const member = await loadMember(tx, merchantId, id);
+    assertMayManage(actorRole, { targetRole: member.role });
     if (member.disabledAt) return { removed: true, id, alreadyRemoved: true };
     await tx.update(teamMembers).set({ disabledAt: new Date(), updatedAt: new Date() }).where(eq(teamMembers.id, id));
     await tx.delete(sessionTable).where(eq(sessionTable.userId, member.userId));

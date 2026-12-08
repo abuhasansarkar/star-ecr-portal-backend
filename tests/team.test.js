@@ -219,6 +219,39 @@ async function run() {
     const extend = await owner("PATCH", `/api/v1/team/members/${supMember?.id}`, { accessExpiresAt: null });
     const afterExtend = await signInSuspended("GET", "/api/v1/products");
     assert(extend.status === 200 && extend.json?.data?.accessExpiresAt === null && afterExtend.status === 200, "clearing the end date gives access again", JSON.stringify([extend.status, afterExtend.status]));
+    // ---------- Administrators manage the team, but not other administrators ----------
+    const invAda = await owner("POST", "/api/v1/team/invitations", { email: `team_ad_${stamp}@example.test`, name: "Ada Admin", role: "administrator" });
+    await anon("POST", "/api/v1/team/invitations/accept", { token: tokenOf(invAda.json.data.devLink), name: "Ada Admin", password: "Admin#Pass2026" });
+    const adaLogin = await signIn(`team_ad_${stamp}@example.test`, "Admin#Pass2026");
+    const ada = client(adaLogin.cookie);
+    const adaTeam = await ada("GET", "/api/v1/team");
+    assert(adaTeam.status === 200 && adaTeam.json?.data?.members?.some((m) => m.role === "administrator"), "an administrator opens Team & Access", JSON.stringify(adaTeam.status));
+    const adaInvite = await ada("POST", "/api/v1/team/invitations", { email: `team_by_ada_${stamp}@example.test`, name: "Mikkel Medarbejder", role: "accountant" });
+    assert(adaInvite.status === 201, "an administrator invites a team member", JSON.stringify(adaInvite.json?.message));
+    const adaInvRow = (await executeQuery(`SELECT invited_by_user_id FROM team_invitations WHERE id = $1`, [adaInvite.json?.data?.id])).rows[0];
+    assert(adaInvRow?.invited_by_user_id === adaLogin.userId, "the invitation records the administrator as the inviter");
+    const adaInviteAdmin = await ada("POST", "/api/v1/team/invitations", { email: `team_ad2_${stamp}@example.test`, name: "Anden Admin", role: "administrator" });
+    assert(adaInviteAdmin.status === 403 && /Only the account owner/.test(adaInviteAdmin.json?.message || ""), "an administrator cannot invite another administrator", JSON.stringify([adaInviteAdmin.status, adaInviteAdmin.json?.message]));
+    const adaRevoke = await ada("POST", `/api/v1/team/invitations/${adaInvite.json?.data?.id}/revoke`);
+    assert(adaRevoke.status === 200, "an administrator withdraws an invitation");
+    const members = (await owner("GET", "/api/v1/team")).json.data.members;
+    const adaMember = members.find((m) => m.email === `team_ad_${stamp}@example.test`);
+    const supRow = members.find((m) => m.email === `team_s_${stamp}@example.test`);
+    const adaEdit = await ada("PATCH", `/api/v1/team/members/${supRow?.id}`, { role: "supervisor", accessExpiresAt: null });
+    assert(adaEdit.status === 200 && adaEdit.json?.data?.role === "supervisor", "an administrator changes another member's role", JSON.stringify(adaEdit.json?.message));
+    const adaPromote = await ada("PATCH", `/api/v1/team/members/${supRow?.id}`, { role: "administrator" });
+    const adaPromoteRole = await ada("PATCH", `/api/v1/team/members/${supRow?.id}/role`, { role: "administrator" });
+    const adaSelf = await ada("PATCH", `/api/v1/team/members/${adaMember?.id}`, { accessExpiresAt: null });
+    const adaSelfRemove = await ada("POST", `/api/v1/team/members/${adaMember?.id}/remove`);
+    assert(
+      [adaPromote, adaPromoteRole, adaSelf, adaSelfRemove].every((r) => r.status === 403),
+      "an administrator cannot make anyone an administrator or change or remove an administrator",
+      JSON.stringify([adaPromote, adaPromoteRole, adaSelf, adaSelfRemove].map((r) => r.status))
+    );
+    const ownerDemote = await owner("PATCH", `/api/v1/team/members/${adaMember?.id}`, { role: "manager" });
+    const adaAfter = await ada("GET", "/api/v1/team");
+    assert(ownerDemote.status === 200 && adaAfter.status === 403, "the owner can change an administrator, who then loses Team & Access", JSON.stringify([ownerDemote.status, adaAfter.status]));
+
     const supAudit = await executeQuery(`SELECT action, old_values, new_values FROM config_audit_logs WHERE entity_type = 'team_member' AND entity_id = $1 ORDER BY id`, [supLogin.userId]);
     const supActions = supAudit.rows.map((r) => r.action);
     assert(["join", "suspend", "enable", "update"].every((a) => supActions.includes(a)), "suspend, enable and edits are audit-logged", JSON.stringify(supActions));

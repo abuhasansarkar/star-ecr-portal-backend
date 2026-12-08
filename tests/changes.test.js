@@ -303,6 +303,12 @@ async function run() {
     // ================= Item 19a: test cashier login explains every outcome =================
     const login = (username, password, deviceId) => api("POST", "/api/v1/staff/sessions/login", { username, password, ...(deviceId ? { deviceId } : {}) });
     const codeOf = (r) => r.json?.errors?.[0]?.code;
+    const limitProbe = await fetch(`${BASE}/api/v1/staff/sessions/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: ORIGIN, Cookie: owner.cookie },
+      body: JSON.stringify({ username: `probe${stamp}`, password: "0000" }),
+    });
+    assert(limitProbe.headers.get("ratelimit-limit") === "60", "a shop's tills may make 60 cashier logins per 15 minutes from one address", String(limitProbe.headers.get("ratelimit-limit")));
     const unknownUser = await login(`nobody${stamp}`, "1234");
     const wrongPin = await login(`kasse${stamp}`, "9999");
     assert(unknownUser.status === 401 && wrongPin.status === 401 && codeOf(unknownUser) === "STAFF_BAD_CREDENTIALS" && codeOf(wrongPin) === "STAFF_BAD_CREDENTIALS",
@@ -373,7 +379,11 @@ async function run() {
       // [role, method, path, expected]
       ["administrator", "PATCH", "/taxes/x", true],
       ["administrator", "POST", "/billing/subscription", false],
-      ["administrator", "POST", "/team/invitations", false],
+      ["administrator", "POST", "/team/invitations", true],
+      ["administrator", "GET", "/team", true],
+      ["manager", "GET", "/team", false],
+      ["supervisor", "GET", "/team", false],
+      ["accountant", "GET", "/team", false],
       ["administrator", "PATCH", "/auth/me", false],
       ["manager", "POST", "/products", true],
       ["manager", "POST", "/shifts/open", true],
