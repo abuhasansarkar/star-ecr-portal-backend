@@ -29,6 +29,14 @@ export async function requireAuth(req, res, next) {
     if (!membership) {
       return next(new ApiError(403, "Your access to this company has been removed. Ask the account owner."));
     }
+    // Check if member is suspended
+    if (membership.suspendedAt) {
+      return next(new ApiError(403, "Your access has been temporarily disabled. Contact the account owner."));
+    }
+    // Check if member's access has expired
+    if (membership.accessExpiresAt && new Date(membership.accessExpiresAt).getTime() <= Date.now()) {
+      return next(new ApiError(403, "Your access to this company has expired. Contact the account owner."));
+    }
     const path = req.originalUrl.split("?")[0].replace(/^\/api\/v1/, "") || "/";
     if (!isAllowedForTeamRole(membership.role, req.method, path)) {
       return next(new ApiError(403, `Your role (${membership.role}) does not allow this. Ask the account owner.`));

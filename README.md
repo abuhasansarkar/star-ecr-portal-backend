@@ -64,7 +64,8 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 2. **POS devices** send `Authorization: Bearer <device token>` from pairing (`/api/v1/devices/pair`).
    - A device can reach only an allow-list of till endpoints (`src/middlewares/device.middleware.js`).
 3. **StarPay admins** (`user.role = 'admin'`) also reach `/auth/admin/*`, `/auth/crypto-whitelist*` and `/billing/admin/*`.
-4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`). POS role permissions (`sale`, `refund`, `discount`, `shiftClose`) are deny-by-default.
+4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`). POS role permissions are deny-by-default: `sale`, `refund`, `discount`, `shiftClose` and `customerBalance` are enforced by the API; `cashInOut`, `catalogEdit` and `systemSettings` by the till; `fullControl` grants all. Staff accounts can have an end date (`expiresAt`) and allowed login days/hours (`loginDays` bitmask, `loginFrom`/`loginTo`, Danish time), checked at PIN login.
+5. **VAT rates and revenue accounts are create-only.** After creation only `isDefault` and `isActive` can change; DELETE returns 405. Inactive ones stay on existing products but cannot be picked for new ones.
 
 ## Integrity rules
 

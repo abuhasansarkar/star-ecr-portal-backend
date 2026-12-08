@@ -8,6 +8,7 @@ import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
 import { copenhagenClock } from "../src/utils/staffSchedule.js";
+import { isAllowedForTeamRole } from "../src/services/team.service.js";
 
 const PORT = 5080;
 const BASE = `http://localhost:${PORT}`;
@@ -115,6 +116,7 @@ async function run() {
     assert(cola.json?.data?.isLowMargin === true, "50% margin is low at the default 60%");
     const setPct = await api("PATCH", "/api/v1/settings/merchant", { lowMarginPct: 45 });
     assert(setPct.status === 200 && setPct.json?.data?.lowMarginPct === 45, "owner sets the low-margin level to 45%", j(setPct));
+    assert(setPct.json?.data?.usesOwnerEmail === true && setPct.json.data.notificationEmails[0] === `chg_${stamp}@example.test`, "saving the margin level keeps alert emails going to the owner", j(setPct));
     const colaAgain = await api("GET", `/api/v1/products/${cola.json.data.id}`);
     assert(colaAgain.json?.data?.isLowMargin === false, "the product is no longer low margin at 45%");
     const lowList = await api("GET", "/api/v1/products?lowMarginOnly=true&limit=200");
@@ -210,8 +212,10 @@ async function run() {
     assert(notificationGroupOf("out_of_stock") === "stock" && notificationGroupOf("invoice_overdue") === "billing", "alert types belong to the right groups");
     const tooManyMails = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: ["a@x.dk", "b@x.dk", "c@x.dk", "d@x.dk", "e@x.dk", "f@x.dk"] });
     assert(tooManyMails.status === 400, "at most 5 recipients");
-    const backToOwner = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: [] });
-    assert(backToOwner.json?.data?.usesOwnerEmail === true && backToOwner.json.data.notificationEmails[0] === `chg_${stamp}@example.test`, "an empty list goes back to the owner's email");
+    const noMail = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: [] });
+    assert(noMail.json?.data?.usesOwnerEmail === false && noMail.json.data.notificationEmails.length === 0, "an empty list turns alert emails off", j(noMail));
+    const noMailTest = await api("POST", "/api/v1/settings/merchant/test-email");
+    assert(noMailTest.status === 200 && noMailTest.json?.data?.delivered === false && noMailTest.json.data.recipients.length === 0, "the test email says there are no recipients", j(noMailTest));
     const testMail = await api("POST", "/api/v1/settings/merchant/test-email");
     assert(testMail.status === 200 && testMail.json?.data?.delivered === false, "test email answers clearly when no mail server is configured", j(testMail));
 
@@ -327,6 +331,78 @@ async function run() {
     const acctOff = await api("PATCH", `/api/v1/revenue-accounts/${acct.json?.data?.id}`, { isActive: false });
     assert(acctEdit.status === 400 && acctDel.status === 405 && acctOff.status === 200 && acctOff.json?.data?.isActive === false, "revenue accounts: no edit, no delete, can be deactivated", j(acctEdit) + j(acctDel) + j(acctOff));
     assert((await auditCount(owner.id, "tax")) >= 4, "VAT rate changes are in the audit log");
+
+    // ================= Item 22: team role matrix =================
+    const can = (role, method, path) => isAllowedForTeamRole(role, method, path);
+    const matrix = [
+      // [role, method, path, expected]
+      ["administrator", "PATCH", "/taxes/x", true],
+      ["administrator", "POST", "/billing/subscription", false],
+      ["administrator", "POST", "/team/invitations", false],
+      ["administrator", "PATCH", "/auth/me", false],
+      ["manager", "POST", "/products", true],
+      ["manager", "POST", "/shifts/open", true],
+      ["manager", "POST", "/payments/intents", true],
+      ["manager", "PATCH", "/taxes/x", true],
+      ["manager", "POST", "/billing/subscription", false],
+      ["supervisor", "POST", "/transactions", true],
+      ["supervisor", "POST", "/shifts/open", true],
+      ["supervisor", "POST", "/shifts/x/close", true],
+      ["supervisor", "POST", "/payments/intents", true],
+      ["supervisor", "POST", "/customers/x/points", true],
+      ["supervisor", "POST", "/reports/z", true],
+      ["supervisor", "POST", "/notifications/read-all", true],
+      ["supervisor", "POST", "/products", false],
+      ["supervisor", "PATCH", "/taxes/x", false],
+      ["supervisor", "POST", "/staff", false],
+      ["supervisor", "PATCH", "/settings/merchant", false],
+      ["supervisor", "POST", "/devices/pairing-codes", false],
+      ["accountant", "GET", "/transactions", true],
+      ["accountant", "POST", "/compliance/saft-exports", true],
+      ["accountant", "POST", "/transactions", false],
+    ];
+    const wrong = matrix.filter(([r, m, p, want]) => can(r, m, p) !== want);
+    assert(wrong.length === 0, "team roles: administrator, manager, supervisor and accountant rights match the plan", JSON.stringify(wrong));
+
+    // ================= Item 28: activity log =================
+    const log = await api("GET", "/api/v1/compliance/audit-logs?limit=200");
+    const rows = log.json?.data ?? [];
+    assert(log.status === 200 && rows.length > 0 && rows.every((r) => r.merchantId === owner.id), "the activity log lists only this merchant's changes", j(log));
+    assert(rows.some((r) => r.actorUserId === owner.id && r.actorName === "Changes Tester"), "each entry carries the name of who made it", JSON.stringify(rows[0]));
+    const byActor = await api("GET", `/api/v1/compliance/audit-logs?actorUserId=${encodeURIComponent(owner.id)}&limit=200`);
+    assert(byActor.status === 200 && byActor.json.data.length > 0 && byActor.json.data.every((r) => r.actorUserId === owner.id), "filtering by a (non-UUID) login id works", j(byActor));
+    const upper = await api("GET", `/api/v1/compliance/audit-logs?search=${encodeURIComponent(`MOMS ${stamp}`)}`);
+    assert(upper.status === 200 && upper.json.data.some((r) => r.entityType === "tax"), "search ignores upper/lower case", j(upper));
+    const byName = await api("GET", "/api/v1/compliance/audit-logs?search=changes%20tester&limit=5");
+    assert(byName.status === 200 && byName.json.data.length > 0, "search also matches the person's name", j(byName));
+    const wildcard = await api("GET", "/api/v1/compliance/audit-logs?search=%25_%25");
+    assert(wildcard.status === 200 && wildcard.json.data.length === 0, "% and _ in the search are taken literally", j(wildcard));
+    const byArea = await api("GET", "/api/v1/compliance/audit-logs?entityType=tax&limit=200");
+    assert(byArea.status === 200 && byArea.json.data.length > 0 && byArea.json.data.every((r) => r.entityType === "tax"), "filtering by area works", j(byArea));
+    const logDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Copenhagen" }).format(new Date());
+    const todayRows = await api("GET", `/api/v1/compliance/audit-logs?from=${logDay}&to=${logDay}&limit=200`);
+    assert(todayRows.status === 200 && todayRows.json.data.length === rows.length, "a from/to date range is read as whole Danish days", `${todayRows.json?.data?.length} vs ${rows.length}`);
+    const past = await api("GET", "/api/v1/compliance/audit-logs?from=2020-01-01&to=2020-01-31");
+    assert(past.status === 200 && past.json.data.length === 0, "a range in the past is empty", j(past));
+    const backwards = await api("GET", "/api/v1/compliance/audit-logs?from=2026-12-08&to=2026-12-01");
+    assert(backwards.status === 400, "an end date before the start date is refused", j(backwards));
+    const badDate = await api("GET", "/api/v1/compliance/audit-logs?from=2026-12-08T10:00");
+    assert(badDate.status === 400, "a time without a time zone is refused", j(badDate));
+    const facets = await api("GET", "/api/v1/compliance/audit-logs/facets");
+    assert(
+      facets.status === 200 && facets.json.data.entityTypes.includes("tax") && facets.json.data.actors.some((a) => a.id === owner.id && a.name === "Changes Tester"),
+      "the filter lists give the areas and the people in the log",
+      j(facets)
+    );
+    const csvRes = await fetch(`${BASE}/api/v1/compliance/audit-logs?format=csv&entityType=tax`, { headers: { Origin: ORIGIN, Cookie: owner.cookie } });
+    const csv = await csvRes.text();
+    const csvLines = csv.replace(/^﻿/, "").trim().split(/\r?\n/);
+    assert(
+      csvRes.status === 200 && /text\/csv/.test(csvRes.headers.get("content-type") || "") && /aktivitetslog-/.test(csvRes.headers.get("content-disposition") || "") &&
+        csvLines[0].startsWith("Tidspunkt;Bruger") && csvLines.length === byArea.json.data.length + 1,
+      "the CSV export has one line per matching entry, with the person's name",
+      `${csvRes.status} ${csvLines[0]} ${csvLines.length}`
+    );
   } catch (err) {
     console.error("Unexpected error:", err);
     failed++;

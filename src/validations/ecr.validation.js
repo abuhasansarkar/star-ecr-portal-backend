@@ -337,7 +337,37 @@ export const complianceListQuerySchema = z.object({
   query: z.object({
     page: z.coerce.number().int().min(1).optional(),
     limit: z.coerce.number().int().min(1).max(200).optional(),
+    entityType: z.string().max(50).optional(),
+    actorUserId: z.string().uuid().optional(),
+    from: z.string().datetime({ offset: true }).optional(),
+    to: z.string().datetime({ offset: true }).optional(),
+    search: z.string().max(200).optional(),
   }),
+});
+
+const dayOrDatetime = z
+  .string()
+  .refine((v) => /^\d{4}-\d{2}-\d{2}$/.test(v) || (!Number.isNaN(Date.parse(v)) && /([zZ]|[+-]\d{2}:?\d{2})$/.test(v)), {
+    message: "Use a date (YYYY-MM-DD) or a date and time with a time zone",
+  });
+
+/** Activity log: actor ids are Better Auth ids (not UUIDs); dates are Danish days. */
+export const auditLogQuerySchema = z.object({
+  query: z
+    .object({
+      page: z.coerce.number().int().min(1).optional(),
+      limit: z.coerce.number().int().min(1).max(200).optional(),
+      entityType: z.string().trim().max(50).optional(),
+      actorUserId: z.string().trim().min(1).max(100).optional(),
+      from: dayOrDatetime.optional(),
+      to: dayOrDatetime.optional(),
+      search: z.string().max(200).optional(),
+      format: z.enum(["json", "csv"]).optional(),
+    })
+    .refine((q) => !q.from || !q.to || q.from.slice(0, 10) <= q.to.slice(0, 10), {
+      message: "The start date must be on or before the end date",
+      path: ["to"],
+    }),
 });
 
 // Card payments

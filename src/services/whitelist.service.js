@@ -1,6 +1,7 @@
 import { db } from "../config/db.js";
 import { cryptoWhitelist } from "../db/schema.js";
 import { eq, and, desc, sql } from "drizzle-orm";
+import { recordConfigAudit } from "../utils/audit.js";
 
 /**
  * The whitelist lets StarPay admins approve a business that has no Danish CVR (signs up with
@@ -19,6 +20,15 @@ const entryFields = {
   isActive: cryptoWhitelist.isActive,
   createdAt: cryptoWhitelist.createdAt,
 };
+
+/**
+ * Whitelist changes are platform decisions, not a merchant's own setup, so they are logged in the
+ * acting admin's activity log. Without an admin (scripts, seeding) there is no one to file it under.
+ */
+async function auditWhitelist(actorUserId, entityId, action, oldValues, newValues) {
+  if (!actorUserId) return;
+  await recordConfigAudit(db, { merchantId: actorUserId, actorUserId, entityType: "crypto_whitelist", entityId: String(entityId), action, oldValues, newValues });
+}
 
 /**
  * Checks if a given email is approved for signup without a Danish CVR.
@@ -59,6 +69,7 @@ export async function addToWhitelist({ email, merchantName, notes = "", country,
     })
     .returning(entryFields);
 
+  await auditWhitelist(approvedByUserId, entry.id, "create", null, entry);
   return entry;
 }
 
@@ -72,7 +83,10 @@ export async function getWhitelistedEmails() {
 /**
  * Updates an existing entry by ID (activate/deactivate, or correct the business details).
  */
-export async function updateWhitelistEntry(id, { isActive, merchantName, notes, country, registrationNumber }) {
+export async function updateWhitelistEntry(id, { isActive, merchantName, notes, country, registrationNumber }, actorUserId = null) {
+  const before = await db.select().from(cryptoWhitelist).where(eq(cryptoWhitelist.id, id)).limit(1);
+  if (!before.length) return null;
+
   const patch = { updatedAt: new Date() };
   if (typeof isActive === "boolean") patch.isActive = isActive;
   if (typeof merchantName === "string") patch.merchantName = merchantName;
@@ -82,14 +96,19 @@ export async function updateWhitelistEntry(id, { isActive, merchantName, notes, 
 
   const [updated] = await db.update(cryptoWhitelist).set(patch).where(eq(cryptoWhitelist.id, id)).returning(entryFields);
 
+  await auditWhitelist(actorUserId, id, "update", before[0], updated);
   return updated || null;
 }
 
 /**
  * Deletes an entry by ID.
  */
-export async function deleteWhitelistEntry(id) {
+export async function deleteWhitelistEntry(id, actorUserId = null) {
+  const before = await db.select().from(cryptoWhitelist).where(eq(cryptoWhitelist.id, id)).limit(1);
+  if (!before.length) return null;
+
   const [deleted] = await db.delete(cryptoWhitelist).where(eq(cryptoWhitelist.id, id)).returning({ id: cryptoWhitelist.id });
 
+  await auditWhitelist(actorUserId, id, "delete", before[0], null);
   return deleted || null;
 }

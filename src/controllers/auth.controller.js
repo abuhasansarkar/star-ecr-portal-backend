@@ -18,6 +18,7 @@ import { ApiResponse } from "../utils/ApiResponse.js";
 import { db } from "../config/db.js";
 import { user as userTable } from "../db/schema.js";
 import { eq, ne, and } from "drizzle-orm";
+import { recordConfigAudit } from "../utils/audit.js";
 
 async function assertRealCvrEligible(cvr, excludeUserId = null) {
   const cvrRecord = await lookupCvr(cvr);
@@ -314,7 +315,7 @@ export async function listCryptoWhitelist(req, res, next) {
 export async function updateCryptoWhitelist(req, res, next) {
   try {
     const id = Number(req.validated?.params?.id ?? req.params.id);
-    const updated = await updateWhitelistEntry(id, req.body);
+    const updated = await updateWhitelistEntry(id, req.body, req.user.id);
     if (!updated) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
@@ -330,7 +331,7 @@ export async function updateCryptoWhitelist(req, res, next) {
 export async function deleteCryptoWhitelist(req, res, next) {
   try {
     const id = Number(req.validated?.params?.id ?? req.params.id);
-    const deleted = await deleteWhitelistEntry(id);
+    const deleted = await deleteWhitelistEntry(id, req.user.id);
     if (!deleted) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
@@ -536,15 +537,14 @@ export async function updateMerchantProfile(req, res, next) {
     if (mobileNo !== undefined) patch.mobileNo = mobileNo || null;
     if (countryCode !== undefined) patch.countryCode = countryCode || null;
 
-    const [updatedUser] = await db
-      .update(userTable)
-      .set(patch)
-      .where(eq(userTable.id, userId))
-      .returning();
-
-    if (!updatedUser) {
-      throw new ApiError(404, "User account not found.");
-    }
+    const profile = (u) => ({ name: u.name, mobileNo: u.mobileNo ?? null, countryCode: u.countryCode ?? null });
+    const updatedUser = await db.transaction(async (tx) => {
+      const [before] = await tx.select().from(userTable).where(eq(userTable.id, userId)).limit(1);
+      if (!before) throw new ApiError(404, "User account not found.");
+      const [row] = await tx.update(userTable).set(patch).where(eq(userTable.id, userId)).returning();
+      await recordConfigAudit(tx, { merchantId: userId, entityType: "merchant_profile", entityId: userId, action: "update", oldValues: profile(before), newValues: profile(row) });
+      return row;
+    });
 
     return res.status(200).json(
       new ApiResponse(200, { user: updatedUser }, "Merchant profile updated successfully")

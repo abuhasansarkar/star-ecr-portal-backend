@@ -7,6 +7,7 @@ import {
   removeMember,
   revokeInvitation,
   updateMemberRole,
+  updateMember,
 } from "../services/team.service.js";
 
 const params = (req) => req.validated?.params || req.params;
@@ -32,6 +33,10 @@ export const handleRevokeInvitation = wrap(async (req, res) => {
 });
 
 export const handleUpdateMember = wrap(async (req, res) => {
+  res.status(200).json(new ApiResponse(200, await updateMember(req.user.id, params(req).id, req.body), "Member updated"));
+});
+
+export const handleUpdateMemberRole = wrap(async (req, res) => {
   res.status(200).json(new ApiResponse(200, await updateMemberRole(req.user.id, params(req).id, req.body.role), "Role updated"));
 });
 

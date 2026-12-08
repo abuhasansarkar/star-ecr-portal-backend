@@ -1,8 +1,9 @@
-import { sql } from "drizzle-orm";
+import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
 import { syncAllSubscriptions } from "../services/billing.service.js";
-import { dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
+import { createNotification, dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
+import { teamMembers, user } from "../db/schema.js";
 import { errorFields, log } from "../utils/logger.js";
 
 // Fixed key for pg_try_advisory_lock: only one API instance runs the jobs at a time.
@@ -17,6 +18,41 @@ async function merchantsToCheck() {
     SELECT merchant_id FROM subscriptions
       WHERE status = 'trialing' AND trial_ends_at BETWEEN NOW() AND NOW() + INTERVAL '3 days'`);
   return result.rows.map((r) => r.merchant_id);
+}
+
+/**
+ * Tells the owner (bell + email) when a team member's access end date has passed. One alert per
+ * member and end date (dedupe key), so it is sent once even though the job runs every few minutes;
+ * extending the date and letting it pass again gives a new alert. Sign-in is refused by requireAuth.
+ */
+async function checkExpiredTeamMembers() {
+  const expired = await db
+    .select({ id: teamMembers.id, merchantId: teamMembers.merchantId, accessExpiresAt: teamMembers.accessExpiresAt, name: user.name, email: user.email })
+    .from(teamMembers)
+    .innerJoin(user, eq(user.id, teamMembers.userId))
+    .where(
+      and(
+        isNull(teamMembers.disabledAt),
+        lte(teamMembers.accessExpiresAt, new Date()),
+        gte(teamMembers.accessExpiresAt, new Date(Date.now() - 30 * 86_400_000))
+      )
+    )
+    .limit(500);
+  let created = 0;
+  for (const m of expired) {
+    const row = await createNotification(db, {
+      merchantId: m.merchantId,
+      type: "team_access_expired",
+      severity: "warning",
+      title: `Access ended for ${m.name || m.email}`,
+      body: "Their access end date has passed. Extend it or remove them in Team & access.",
+      link: "/dashboard/team",
+      data: { memberId: m.id, name: m.name || m.email, email: m.email, accessExpiresAt: m.accessExpiresAt },
+      dedupeKey: `team_access_expired:${m.id}:${new Date(m.accessExpiresAt).toISOString()}`,
+    });
+    if (row) created++;
+  }
+  return { expired: expired.length, notified: created };
 }
 
 /**
@@ -38,8 +74,9 @@ export async function runJobsOnce() {
           log("warn", "Notification checks failed", { merchantId, ...errorFields(error) });
         });
       }
+      const expiredCheck = await checkExpiredTeamMembers();
       const emails = await dispatchNotificationEmails();
-      return { subscriptions, notificationChecks: { merchants: merchants.length, failed: checkFailures }, emails };
+      return { subscriptions, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, emails };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [JOBS_LOCK_KEY]);
     }

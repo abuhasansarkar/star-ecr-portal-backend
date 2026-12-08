@@ -84,3 +84,10 @@ export function parseStaffExpiry(value) {
 export function formatExpiryDay(expiresAt) {
   return formatDanishDate(new Date(new Date(expiresAt).getTime() - 1));
 }
+
+/** "2026-12-08" → the instant that day starts in Danish time. */
+export function danishDayStart(value) {
+  const [y, m, d] = value.split("-").map(Number);
+  const prev = new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+  return parseStaffExpiry(prev);
+}

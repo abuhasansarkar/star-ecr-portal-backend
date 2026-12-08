@@ -4,6 +4,7 @@ import { emailOTP, twoFactor } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "./db.js";
 import * as schema from "../db/schema.js";
+import { eq } from "drizzle-orm";
 import { sendOtpEmail } from "./mailer.js";
 
 const socialProviders = {};
@@ -112,6 +113,21 @@ export const auth = betterAuth({
       role: { type: "string", defaultValue: "merchant", required: false, input: false },
       cvrVerifiedAt: { type: "date", required: false, input: false },
       cvrVerificationMethod: { type: "string", required: false, input: false },
+    },
+  },
+  databaseHooks: {
+    session: {
+      create: {
+        // Better Auth passes the new session row: every sign-in (password, Google, 2FA) records the time.
+        after: async (session) => {
+          if (!session?.userId) return;
+          await db
+            .update(schema.user)
+            .set({ lastLoginAt: new Date() })
+            .where(eq(schema.user.id, session.userId))
+            .catch(() => undefined); // never fail a sign-in over the "last login" note
+        },
+      },
     },
   },
 });

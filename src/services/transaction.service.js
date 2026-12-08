@@ -17,7 +17,6 @@ import {
   electronicJournalEvents,
   saftExports,
   shifts,
-  configAuditLogs,
   syncOutboundQueue,
   productLinks,
 } from "../db/schema.js";
@@ -1301,18 +1300,6 @@ export async function listSaftExports(merchantId, { page = 1, limit = 100 } = {}
     .from(saftExports)
     .where(eq(saftExports.merchantId, merchantId))
     .orderBy(desc(saftExports.generatedAt))
-    .limit(safeLimit)
-    .offset((safePage - 1) * safeLimit);
-}
-
-export async function listConfigAuditLogs(merchantId, { page = 1, limit = 100 } = {}) {
-  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 200);
-  const safePage = Math.max(Number(page) || 1, 1);
-  return db
-    .select()
-    .from(configAuditLogs)
-    .where(eq(configAuditLogs.merchantId, merchantId))
-    .orderBy(desc(configAuditLogs.id))
     .limit(safeLimit)
     .offset((safePage - 1) * safeLimit);
 }

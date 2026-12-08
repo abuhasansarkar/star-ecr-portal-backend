@@ -10,7 +10,7 @@ import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { escapeHtml } from "../utils/html.js";
 
-export const TEAM_ROLES = ["manager", "accountant"];
+export const TEAM_ROLES = ["administrator", "manager", "supervisor", "accountant"];
 const INVITE_TTL_DAYS = 7;
 
 const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
@@ -32,52 +32,125 @@ const OWNER_ONLY = [
   ["POST", /^\/billing(\/|$)/],
 ];
 
-/** Writes an accountant may do (everything else they can only read). */
-const ACCOUNTANT_WRITES = [["POST", /^\/compliance\/saft-exports$/]];
+/** Per-role permission rules: each role has a list of (method, path-regex) it MAY call.
+ *  Order: first match wins. Owner-only routes are checked first and always denied.
+ *  The owner (merchant) bypasses this function entirely.
+ */
+const ROLE_RULES = {
+  administrator: [
+    // Administrator: everything except OWNER_ONLY (billing, team, company identity, CVR, other admins)
+    [null, /./], // allow all other routes
+  ],
+  manager: [
+    // Manager: runs the shop - catalog, sales, refunds, shifts, staff, devices, reports
+    ["GET", /./], // all reads
+    ["POST", /^\/products/],
+    ["PATCH", /^\/products/],
+    ["DELETE", /^\/products/],
+    ["POST", /^\/categories/],
+    ["PATCH", /^\/categories/],
+    ["DELETE", /^\/categories/],
+    ["POST", /^\/transactions/],
+    ["POST", /^\/inventory/],
+    ["PATCH", /^\/inventory/],
+    ["POST", /^\/staff/],
+    ["PATCH", /^\/staff/],
+    ["POST", /^\/devices/],
+    ["PATCH", /^\/devices/],
+    ["GET", /^\/reports/],
+    ["POST", /^\/reports/],
+    ["GET", /^\/analytics/],
+    ["GET", /^\/customers/],
+    ["PATCH", /^\/customers/],
+    ["POST", /^\/customers/],
+    ["POST", /^\/settings/],
+    ["PATCH", /^\/settings/],
+    ["GET", /^\/compliance/],
+    // Day-to-day operations and shop set-up.
+    ["POST", /^\/shifts/],
+    ["POST", /^\/payments/],
+    ["POST", /^\/notifications/],
+    [null, /^\/payment-methods/],
+    [null, /^\/branches/],
+    [null, /^\/registers/],
+    [null, /^\/taxes/],
+    [null, /^\/revenue-accounts/],
+    ["PUT", /^\/loyalty/],
+  ],
+  supervisor: [
+    // Supervisor: operations - sales, shifts, refunds, stock movements, customers & points, X/Z, notifications, all reads
+    ["GET", /./], // all reads
+    ["POST", /^\/transactions/],
+    ["POST", /^\/inventory/],
+    ["PATCH", /^\/inventory/],
+    ["GET", /^\/customers/],
+    ["PATCH", /^\/customers/],
+    ["POST", /^\/customers\//], // points endpoints
+    ["GET", /^\/reports/],
+    ["POST", /^\/reports/],
+    ["GET", /^\/analytics/],
+    ["POST", /^\/notifications/], // mark read, etc.
+    ["POST", /^\/shifts/], // open / close shifts
+    ["POST", /^\/payments/], // card terminal payments
+  ],
+  accountant: [
+    // Accountant: read-only + SAF-T export
+    ["GET", /./],
+    ["HEAD", /./],
+    ["POST", /^\/compliance\/saft-exports$/],
+  ],
+};
 
 /** Decides whether a team member with `role` may call `method path` (path relative to /api/v1). */
 export function isAllowedForTeamRole(role, method, path) {
   const p = path.length > 1 ? path.replace(/\/+$/, "") : path;
   if (OWNER_ONLY.some(([m, re]) => (!m || m === method) && re.test(p))) return false;
-  if (role === "manager") return true;
-  if (role === "accountant") {
-    if (method === "GET" || method === "HEAD") return true;
-    return ACCOUNTANT_WRITES.some(([m, re]) => m === method && re.test(p));
-  }
-  return false;
+  const rules = ROLE_RULES[role];
+  if (!rules) return false;
+  return rules.some(([m, re]) => (!m || m === method) && re.test(p));
 }
 
 /** Active membership for a signed-in team user, with the merchant (owner) account row. */
 export async function resolveTeamMembership(userId) {
   const [row] = await db
-    .select({ role: teamMembers.role, merchantId: teamMembers.merchantId })
+    .select({ role: teamMembers.role, merchantId: teamMembers.merchantId, suspendedAt: teamMembers.suspendedAt, accessExpiresAt: teamMembers.accessExpiresAt })
     .from(teamMembers)
     .where(and(eq(teamMembers.userId, userId), isNull(teamMembers.disabledAt)))
     .limit(1);
   if (!row) return null;
   const [owner] = await db.select().from(user).where(eq(user.id, row.merchantId)).limit(1);
   if (!owner) return null;
-  return { role: row.role, owner };
+  return { role: row.role, owner, suspendedAt: row.suspendedAt, accessExpiresAt: row.accessExpiresAt };
 }
 
 // ---------------------------------------------------------------------------
 // Invitations
 // ---------------------------------------------------------------------------
 
-async function sendInviteEmail({ email, link, companyName, role, inviterName }) {
-  const roleText = role === "manager" ? "leder (manager)" : "bogholder (accountant)";
+async function sendInviteEmail({ email, link, companyName, role, inviterName, accessExpiresAt }) {
+  const roleLabels = {
+    administrator: "administrator",
+    manager: "leder (manager)",
+    supervisor: "supervisor",
+    accountant: "bogholder (accountant)",
+  };
+  const roleText = roleLabels[role] || role;
   const company = companyName || "en virksomhed";
+  const accessText = accessExpiresAt
+    ? `\n\nDin adgang udløber: ${new Date(accessExpiresAt).toLocaleDateString("da-DK")}.`
+    : "";
   return sendMail({
     to: email,
     subject: `Invitation til StarPay fra ${company}`,
-    text: `${inviterName || "Ejeren"} har inviteret dig til ${company} på StarPay som ${roleText}.\n\nOpret din adgang her (gyldig i ${INVITE_TTL_DAYS} dage):\n${link}\n\nHvis du ikke forventede denne mail, kan du ignorere den.`,
+    text: `${inviterName || "Ejeren"} har inviteret dig til ${company} på StarPay som ${roleText}.${accessText}\n\nOpret din adgang her (gyldig i ${INVITE_TTL_DAYS} dage):\n${link}\n\nHvis du ikke forventede denne mail, kan du ignorere den.`,
     html: `<p>${escapeHtml(inviterName || "Ejeren")} har inviteret dig til <strong>${escapeHtml(company)}</strong> på StarPay som ${escapeHtml(roleText)}.</p>
+${accessExpiresAt ? `<p>Din adgang udløber: ${new Date(accessExpiresAt).toLocaleDateString("da-DK")}.</p>` : ""}
 <p><a href="${escapeHtml(link)}">Opret din adgang</a> (linket er gyldigt i ${INVITE_TTL_DAYS} dage).</p>
 <p style="color:#666">Hvis du ikke forventede denne mail, kan du ignorere den.</p>`,
   });
 }
 
-export async function createInvitation(merchantId, { email, role }, inviter) {
+export async function createInvitation(merchantId, { email, name, role, accessExpiresAt }, inviter) {
   await assertWithinPlanLimit(merchantId, "teamMembers");
   const normalized = normalizeEmail(email);
   if (!TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
@@ -104,25 +177,27 @@ export async function createInvitation(merchantId, { email, role }, inviter) {
       );
     const [inserted] = await tx
       .insert(teamInvitations)
-      .values({ merchantId, email: normalized, role, tokenHash: sha256(token), expiresAt, invitedByUserId: inviter?.id ?? merchantId })
+      .values({ merchantId, email: normalized, name: name?.trim() || null, role, tokenHash: sha256(token), expiresAt, invitedByUserId: inviter?.id ?? merchantId, accessExpiresAt: accessExpiresAt ? new Date(accessExpiresAt) : null })
       .returning();
     await recordConfigAudit(tx, {
       merchantId,
       entityType: "team_invitation",
       entityId: inserted.id,
       action: "create",
-      newValues: { email: normalized, role },
+      newValues: { email: normalized, name: inserted.name, role, accessExpiresAt: inserted.accessExpiresAt },
     });
     return inserted;
   });
 
   const link = `${env.CLIENT_URL.replace(/\/+$/, "")}/accept-invite?token=${encodeURIComponent(token)}`;
-  const { delivered } = await sendInviteEmail({ email: normalized, link, companyName: owner?.companyName, role, inviterName: inviter?.name || owner?.name });
+  const { delivered } = await sendInviteEmail({ email: normalized, link, companyName: owner?.companyName, role, inviterName: inviter?.name || owner?.name, accessExpiresAt: row.accessExpiresAt });
   return {
     id: row.id,
     email: normalized,
+    name: row.name,
     role,
     expiresAt,
+    accessExpiresAt: row.accessExpiresAt,
     delivered,
     // Only outside production without a mail server (local development and tests).
     ...(env.NODE_ENV !== "production" && !isMailerConfigured() ? { devLink: link } : {}),
@@ -146,7 +221,7 @@ async function findUsableInvitation(executor, token) {
 export async function lookupInvitation(token) {
   const inv = await findUsableInvitation(db, token);
   const [owner] = await db.select({ companyName: user.companyName }).from(user).where(eq(user.id, inv.merchantId)).limit(1);
-  return { email: inv.email, role: inv.role, companyName: owner?.companyName ?? null, expiresAt: inv.expiresAt };
+  return { email: inv.email, name: inv.name, role: inv.role, companyName: owner?.companyName ?? null, expiresAt: inv.expiresAt, accessExpiresAt: inv.accessExpiresAt };
 }
 
 /** Invitee sets name + password; their own login is created and linked to the merchant. */
@@ -171,7 +246,7 @@ export async function acceptInvitation({ token, name, password }) {
     await db.transaction(async (tx) => {
       // The invitation link proved the address; team logins carry no company data of their own.
       await tx.update(user).set({ role: "team", emailVerified: true, updatedAt: new Date() }).where(eq(user.id, createdUserId));
-      await tx.insert(teamMembers).values({ merchantId: inv.merchantId, userId: createdUserId, role: inv.role, invitedByUserId: inv.invitedByUserId });
+      await tx.insert(teamMembers).values({ merchantId: inv.merchantId, userId: createdUserId, role: inv.role, invitedByUserId: inv.invitedByUserId, accessExpiresAt: inv.accessExpiresAt });
       await tx.delete(sessionTable).where(eq(sessionTable.userId, createdUserId));
       await recordConfigAudit(tx, {
         merchantId: inv.merchantId,
@@ -179,7 +254,7 @@ export async function acceptInvitation({ token, name, password }) {
         entityType: "team_member",
         entityId: createdUserId,
         action: "join",
-        newValues: { email: inv.email, role: inv.role },
+        newValues: { email: inv.email, role: inv.role, accessExpiresAt: inv.accessExpiresAt },
       });
     });
   } catch (error) {
@@ -189,7 +264,7 @@ export async function acceptInvitation({ token, name, password }) {
     if (error instanceof ApiError) throw error;
     throw new ApiError(400, error?.body?.message || error?.message || "Could not create your account.");
   }
-  return { email: inv.email, role: inv.role };
+  return { email: inv.email, role: inv.role, accessExpiresAt: inv.accessExpiresAt };
 }
 
 // ---------------------------------------------------------------------------
@@ -203,10 +278,13 @@ export async function listTeam(merchantId) {
       userId: teamMembers.userId,
       role: teamMembers.role,
       disabledAt: teamMembers.disabledAt,
+      suspendedAt: teamMembers.suspendedAt,
+      accessExpiresAt: teamMembers.accessExpiresAt,
       createdAt: teamMembers.createdAt,
       name: user.name,
       email: user.email,
       twoFactorEnabled: user.twoFactorEnabled,
+      lastLoginAt: user.lastLoginAt,
     })
     .from(teamMembers)
     .innerJoin(user, eq(user.id, teamMembers.userId))
@@ -216,8 +294,10 @@ export async function listTeam(merchantId) {
     .select({
       id: teamInvitations.id,
       email: teamInvitations.email,
+      name: teamInvitations.name,
       role: teamInvitations.role,
       expiresAt: teamInvitations.expiresAt,
+      accessExpiresAt: teamInvitations.accessExpiresAt,
       createdAt: teamInvitations.createdAt,
     })
     .from(teamInvitations)
@@ -230,7 +310,7 @@ export async function listTeam(merchantId) {
       )
     )
     .orderBy(desc(teamInvitations.createdAt));
-  return { members: members.map((m) => ({ ...m, active: !m.disabledAt })), invitations };
+  return { members: members.map((m) => ({ ...m, active: !m.disabledAt && !m.suspendedAt })), invitations };
 }
 
 export async function revokeInvitation(merchantId, id) {
@@ -255,14 +335,39 @@ async function loadMember(executor, merchantId, id) {
 }
 
 export async function updateMemberRole(merchantId, id, role) {
-  if (!TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
+  const { role: saved } = await updateMember(merchantId, id, { role });
+  return { id, role: saved };
+}
+
+/**
+ * Edit a member: role, access end date (set, extend or clear) and temporary suspension.
+ * Suspending ends their sessions at once; enabling lets them sign in again. Removing is separate
+ * (removeMember) and cannot be undone here.
+ */
+export async function updateMember(merchantId, id, { role, accessExpiresAt, suspended }) {
   return db.transaction(async (tx) => {
     const member = await loadMember(tx, merchantId, id);
     if (member.disabledAt) throw new ApiError(409, "This person no longer has access.");
-    if (member.role === role) return { id, role };
-    await tx.update(teamMembers).set({ role, updatedAt: new Date() }).where(eq(teamMembers.id, id));
-    await recordConfigAudit(tx, { merchantId, entityType: "team_member", entityId: member.userId, action: "update", oldValues: { role: member.role }, newValues: { role } });
-    return { id, role };
+    if (role !== undefined && !TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
+
+    const updates = {};
+    if (role !== undefined && role !== member.role) updates.role = role;
+    if (accessExpiresAt !== undefined) {
+      const next = accessExpiresAt ? new Date(accessExpiresAt) : null;
+      if ((next?.getTime() ?? null) !== (member.accessExpiresAt ? new Date(member.accessExpiresAt).getTime() : null)) updates.accessExpiresAt = next;
+    }
+    if (suspended === true && !member.suspendedAt) updates.suspendedAt = new Date();
+    if (suspended === false && member.suspendedAt) updates.suspendedAt = null;
+
+    const after = { role: member.role, accessExpiresAt: member.accessExpiresAt, suspendedAt: member.suspendedAt, ...updates };
+    if (Object.keys(updates).length) {
+      await tx.update(teamMembers).set({ ...updates, updatedAt: new Date() }).where(eq(teamMembers.id, id));
+      if (updates.suspendedAt) await tx.delete(sessionTable).where(eq(sessionTable.userId, member.userId));
+      const action = "suspendedAt" in updates ? (updates.suspendedAt ? "suspend" : "enable") : "update";
+      const pick = (o) => Object.fromEntries(Object.keys(updates).map((k) => [k, o[k] ?? null]));
+      await recordConfigAudit(tx, { merchantId, entityType: "team_member", entityId: member.userId, action, oldValues: pick(member), newValues: pick(after) });
+    }
+    return { id, role: after.role, accessExpiresAt: after.accessExpiresAt ?? null, suspendedAt: after.suspendedAt ?? null };
   });
 }
 

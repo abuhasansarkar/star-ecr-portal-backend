@@ -28,10 +28,10 @@ import {
   generateSaftExport,
   getSaftExportDownload,
   listSaftExports,
-  listConfigAuditLogs,
   getOutboundSyncQueue,
   ackOutboundSync,
 } from "../services/transaction.service.js";
+import { listConfigAuditLogs, listAuditLogFacets, configAuditLogsCsv } from "../services/auditLog.service.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { ApiError } from "../utils/ApiError.js";
 import { verifyJournalChain } from "../utils/journal.js";
@@ -329,8 +329,26 @@ export async function handleDownloadSaftExport(req, res, next) {
 
 export async function handleListConfigAuditLogs(req, res, next) {
   try {
-    const items = await listConfigAuditLogs(req.user.id, req.validated?.query || req.query);
+    const query = req.validated?.query || req.query;
+    if (query.format === "csv") {
+      const csv = await configAuditLogsCsv(req.user.id, query);
+      const day = new Date().toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="aktivitetslog-${day}.csv"`);
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(csv);
+    }
+    const items = await listConfigAuditLogs(req.user.id, query);
     return res.status(200).json(new ApiResponse(200, items, "Configuration audit logs retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleAuditLogFacets(req, res, next) {
+  try {
+    const facets = await listAuditLogFacets(req.user.id);
+    return res.status(200).json(new ApiResponse(200, facets, "Activity log filters retrieved"));
   } catch (error) {
     next(error);
   }

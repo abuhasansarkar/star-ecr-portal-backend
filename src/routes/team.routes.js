@@ -7,6 +7,7 @@ import {
   handleRemoveMember,
   handleRevokeInvitation,
   handleUpdateMember,
+  handleUpdateMemberRole,
 } from "../controllers/team.controller.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
 import { rejectDevices } from "../middlewares/device.middleware.js";
@@ -17,6 +18,7 @@ import {
   invitationTokenQuerySchema,
   teamIdParamSchema,
   updateMemberSchema,
+  updateMemberFullSchema,
 } from "../validations/team.validation.js";
 
 const router = Router();
@@ -30,7 +32,8 @@ router.use(requireAuth, rejectDevices, requireCompletedMerchant);
 router.get("/", handleListTeam);
 router.post("/invitations", validate(createInvitationSchema), handleCreateInvitation);
 router.post("/invitations/:id/revoke", validate(teamIdParamSchema), handleRevokeInvitation);
-router.patch("/members/:id", validate(updateMemberSchema), handleUpdateMember);
+router.patch("/members/:id", validate(updateMemberFullSchema), handleUpdateMember);
+router.patch("/members/:id/role", validate(updateMemberSchema), handleUpdateMemberRole);
 router.post("/members/:id/remove", validate(teamIdParamSchema), handleRemoveMember);
 
 export default router;

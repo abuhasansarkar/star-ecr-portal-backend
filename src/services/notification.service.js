@@ -2,10 +2,11 @@ import { and, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
-import { notifications, posRegisters, subscriptions, user } from "../db/schema.js";
+import { notifications, posRegisters, subscriptions, user, products } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { escapeHtml } from "../utils/html.js";
 import { getNotificationDelivery, notificationGroupOf } from "./settings.service.js";
+import { calculateProductMetrics } from "../utils/pricing.js";
 import { errorFields, log } from "../utils/logger.js";
 
 export const NOTIFICATION_TYPES = [
@@ -17,6 +18,8 @@ export const NOTIFICATION_TYPES = [
   "trial_expired",
   "invoice_issued",
   "invoice_overdue",
+  "low_margin",
+  "team_access_expired",
 ];
 
 function serialize(row) {
@@ -97,6 +100,36 @@ export async function runNotificationChecks(merchantId, { force = false } = {}) 
       });
     }
   }
+
+  // Low margin products check.
+  const { getLowMarginPct } = await import("./settings.service.js");
+  const lowMarginPct = await getLowMarginPct(merchantId);
+  const lowMarginProducts = await db
+    .select({ id: products.id, name: products.name, salePriceOre: products.salePriceOre, purchasePriceOre: products.purchasePriceOre, taxRateBps: products.taxRateBps, isTaxInclusive: products.isTaxInclusive })
+    .from(products)
+    .where(and(eq(products.merchantId, merchantId), eq(products.isActive, true), isNull(products.deletedAt), eq(products.trackStock, true)))
+    .limit(200);
+  for (const p of lowMarginProducts) {
+    if (p.purchasePriceOre <= 0 || p.salePriceOre <= 0) continue;
+    const metrics = calculateProductMetrics({
+      salePriceOre: p.salePriceOre,
+      purchasePriceOre: p.purchasePriceOre,
+      taxRateBps: p.taxRateBps,
+      isTaxInclusive: p.isTaxInclusive,
+    });
+    if (metrics.grossMarginPct < lowMarginPct) {
+      await createNotification(db, {
+        merchantId,
+        type: "low_margin",
+        severity: "warning",
+        title: `Low margin: ${p.name}`,
+        body: `Gross margin is ${metrics.grossMarginPct.toFixed(1)}% (threshold: ${lowMarginPct}%).`,
+        link: `/dashboard/products`,
+        data: { productId: p.id, name: p.name, margin: metrics.grossMarginPct, threshold: lowMarginPct },
+        dedupeKey: `low_margin:${p.id}:${lowMarginPct}`,
+      });
+    }
+  }
 }
 
 export async function listNotifications(merchantId, { unreadOnly = false, limit = 30 } = {}) {
@@ -142,6 +175,7 @@ export async function markAllNotificationsRead(merchantId) {
  * switched on in Portal Settings; anything outside the groups only when it is critical.
  */
 function isEmailWorthy(n, emailGroups) {
+  if (n.type === "team_access_expired") return true; // who can reach the account is always worth an email
   const group = notificationGroupOf(n.type);
   if (group) return Boolean(emailGroups?.[group]);
   return n.severity === "critical";
@@ -160,6 +194,8 @@ function danishSubject(n) {
     case "trial_expired": return "Din gratis prøveperiode er slut";
     case "invoice_issued": return `Faktura ${d.invoiceNumber ?? ""}: ${String(d.amount ?? "").replace(".", ",")} kr. inkl. moms`;
     case "invoice_overdue": return `Faktura ${d.invoiceNumber ?? ""} er forfalden`;
+    case "low_margin": return `Lav avance: ${d.name ?? ""} (${String(Number(d.margin ?? 0).toFixed(1)).replace(".", ",")} %)`;
+    case "team_access_expired": return `Adgangen for ${d.name ?? ""} er udløbet`;
     default: return n.title;
   }
 }

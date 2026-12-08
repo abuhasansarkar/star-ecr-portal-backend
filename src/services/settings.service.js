@@ -10,6 +10,7 @@ export const NOTIFICATION_GROUPS = {
   cash: ["shift_difference"],
   registers: ["register_offline"],
   billing: ["trial_ending", "trial_expired", "invoice_issued", "invoice_overdue"],
+  margin: ["low_margin"],
 };
 export const NOTIFICATION_GROUP_KEYS = Object.keys(NOTIFICATION_GROUPS);
 /** Every group is emailed until the owner switches it off. */
@@ -21,12 +22,14 @@ export function notificationGroupOf(type) {
 }
 
 function serialize(row, ownerEmail) {
-  const emails = Array.isArray(row?.notificationEmails) ? row.notificationEmails : null;
+  // null = never chosen: alerts go to the owner's login email. A saved list is used as is,
+  // so an empty list means "send no alert emails" (other settings never change this).
+  const chosen = Array.isArray(row?.notificationEmails) ? row.notificationEmails : null;
   const muted = Array.isArray(row?.mutedNotificationTypes) ? row.mutedNotificationTypes : DEFAULT_MUTED;
   return {
     lowMarginPct: row?.lowMarginPct ?? LOW_MARGIN_THRESHOLD_PCT,
-    notificationEmails: emails && emails.length ? emails : ownerEmail ? [ownerEmail] : [],
-    usesOwnerEmail: !(emails && emails.length),
+    notificationEmails: chosen ?? (ownerEmail ? [ownerEmail] : []),
+    usesOwnerEmail: chosen === null && Boolean(ownerEmail),
     emailGroups: Object.fromEntries(NOTIFICATION_GROUP_KEYS.map((g) => [g, !muted.includes(g)])),
     updatedAt: row?.updatedAt ?? null,
   };
@@ -63,7 +66,7 @@ export async function getNotificationDelivery(merchantId, ownerEmail, executor =
   return { recipients: s.notificationEmails, emailGroups: s.emailGroups };
 }
 
-/** Partial update; `notificationEmails: []` goes back to the owner's login email. */
+/** Partial update; `notificationEmails: []` turns alert emails off (the bell still shows them). */
 export async function updateMerchantSettings(merchantId, patch, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
     const before = await loadRow(tx, merchantId);
@@ -72,7 +75,7 @@ export async function updateMerchantSettings(merchantId, patch, actorUserId = me
     if (patch.lowMarginPct !== undefined) values.lowMarginPct = patch.lowMarginPct;
     if (patch.notificationEmails !== undefined) {
       const unique = [...new Set(patch.notificationEmails.map((e) => e.trim().toLowerCase()))];
-      values.notificationEmails = unique.length ? unique : null;
+      values.notificationEmails = unique;
     }
     if (patch.emailGroups !== undefined) {
       const current = serialize(before, ownerEmail).emailGroups;
@@ -105,8 +108,7 @@ export async function sendTestNotificationEmail(merchantId) {
   const { sendMail, isMailerConfigured } = await import("../config/mailer.js");
   const settings = await getMerchantSettings(merchantId);
   if (!settings.notificationEmails.length) {
-    const { ApiError } = await import("../utils/ApiError.js");
-    throw new ApiError(400, "Add at least one email address first.");
+    return { delivered: false, recipients: [], message: "No email recipients configured. Add at least one email address first." };
   }
   if (!isMailerConfigured()) {
     return { delivered: false, recipients: settings.notificationEmails, message: "Email is not configured on the server yet, so nothing was sent." };

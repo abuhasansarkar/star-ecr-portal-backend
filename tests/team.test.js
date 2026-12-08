@@ -5,6 +5,7 @@ import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
+import { runJobsOnce } from "../src/jobs/scheduler.js";
 
 const PORT = 5073;
 const BASE = `http://localhost:${PORT}`;
@@ -45,7 +46,8 @@ async function signIn(email, password) {
     headers: { "Content-Type": "application/json", Origin: ORIGIN },
     body: JSON.stringify({ email, password }),
   });
-  return { status: res.status, cookie: res.headers.get("set-cookie") };
+  const body = await res.clone().json().catch(() => null);
+  return { status: res.status, cookie: res.headers.get("set-cookie"), userId: body?.user?.id };
 }
 
 async function createOwner(email, cvr) {
@@ -79,11 +81,11 @@ async function run() {
     // ---------- Invite ----------
     const mgrEmail = `team_m_${stamp}@example.test`;
     const accEmail = `team_a_${stamp}@example.test`;
-    const inv1 = await owner("POST", "/api/v1/team/invitations", { email: mgrEmail.toUpperCase(), role: "manager" });
+    const inv1 = await owner("POST", "/api/v1/team/invitations", { email: mgrEmail.toUpperCase(), name: "Test Person", role: "manager" });
     assert(inv1.status === 201 && inv1.json?.data?.email === mgrEmail && inv1.json?.data?.devLink?.includes("/accept-invite?token="), "owner invites a manager (email normalised, dev link without a mail server)", JSON.stringify(inv1.json));
-    const inv2 = await owner("POST", "/api/v1/team/invitations", { email: accEmail, role: "accountant" });
-    const badRole = await owner("POST", "/api/v1/team/invitations", { email: `x_${stamp}@example.test`, role: "admin" });
-    const existingEmail = await owner("POST", "/api/v1/team/invitations", { email: `team_x_${stamp}@example.test`, role: "manager" });
+    const inv2 = await owner("POST", "/api/v1/team/invitations", { email: accEmail, name: "Test Person", role: "accountant" });
+    const badRole = await owner("POST", "/api/v1/team/invitations", { email: `x_${stamp}@example.test`, name: "Test Person", role: "admin" });
+    const existingEmail = await owner("POST", "/api/v1/team/invitations", { email: `team_x_${stamp}@example.test`, name: "Test Person", role: "manager" });
     assert(inv2.status === 201 && badRole.status === 400 && existingEmail.status === 409, "roles are validated and existing accounts cannot be invited");
     const stored = await executeQuery(`SELECT token_hash FROM team_invitations WHERE id = $1`, [inv1.json.data.id]);
     assert(stored.rows[0]?.token_hash?.length === 64 && !stored.rows[0].token_hash.includes(tokenOf(inv1.json.data.devLink)), "only a hash of the invitation token is stored");
@@ -122,7 +124,7 @@ async function run() {
     assert(audit.rows[0]?.actor_user_id === u?.id && audit.rows[0]?.merchant_id !== u?.id, "the audit log names the manager, not the owner", JSON.stringify(audit.rows[0]));
     const mgrBlocked = await Promise.all([
       mgr("GET", "/api/v1/team"),
-      mgr("POST", "/api/v1/team/invitations", { email: `y_${stamp}@example.test`, role: "manager" }),
+      mgr("POST", "/api/v1/team/invitations", { email: `y_${stamp}@example.test`, name: "Test Person", role: "manager" }),
       mgr("PATCH", "/api/v1/auth/me", { name: "Hijack" }),
       mgr("POST", "/api/v1/auth/cvr-verification/send"),
     ]);
@@ -166,16 +168,60 @@ async function run() {
     assert(reMe.status === 403, "a removed member can no longer reach the company's data");
 
     // ---------- Revoke a pending invitation ----------
-    const inv3 = await owner("POST", "/api/v1/team/invitations", { email: `team_r_${stamp}@example.test`, role: "accountant" });
+    const inv3 = await owner("POST", "/api/v1/team/invitations", { email: `team_r_${stamp}@example.test`, name: "Test Person", role: "accountant" });
     const revoke = await owner("POST", `/api/v1/team/invitations/${inv3.json?.data?.id}/revoke`);
     const useRevoked = await anon("POST", "/api/v1/team/invitations/accept", { token: tokenOf(inv3.json.data.devLink), name: "Revoked", password: accPassword });
     assert(revoke.status === 200 && useRevoked.status === 410, "a withdrawn invitation cannot be used");
-    const inv4 = await owner("POST", "/api/v1/team/invitations", { email: `team_e_${stamp}@example.test`, role: "accountant" });
+    const inv4 = await owner("POST", "/api/v1/team/invitations", { email: `team_e_${stamp}@example.test`, name: "Test Person", role: "accountant" });
     await executeQuery(`UPDATE team_invitations SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, [inv4.json?.data?.id]);
     const expired = await anon("GET", `/api/v1/team/invitations/lookup?token=${encodeURIComponent(tokenOf(inv4.json.data.devLink))}`);
     assert(expired.status === 410, "an expired invitation is rejected");
     const junk = await anon("GET", `/api/v1/team/invitations/lookup?token=${"x".repeat(43)}`);
     assert(junk.status === 404, "an unknown invitation token is rejected");
+
+    // ---------- Name, access end date, suspend / enable, last login ----------
+    const noName = await owner("POST", "/api/v1/team/invitations", { email: `team_n_${stamp}@example.test`, role: "manager" });
+    const pastEnd = await owner("POST", "/api/v1/team/invitations", { email: `team_n_${stamp}@example.test`, name: "Per Fortid", role: "manager", accessExpiresAt: "2020-01-01T00:00:00.000Z" });
+    assert(noName.status === 400 && pastEnd.status === 400, "an invitation needs a name and a future access end date", JSON.stringify([noName.status, pastEnd.status]));
+    const until = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const inv5 = await owner("POST", "/api/v1/team/invitations", { email: `team_s_${stamp}@example.test`, name: "Sara Supervisor", role: "supervisor", accessExpiresAt: until });
+    const look5 = await anon("GET", `/api/v1/team/invitations/lookup?token=${encodeURIComponent(tokenOf(inv5.json.data.devLink))}`);
+    assert(inv5.status === 201 && look5.json?.data?.name === "Sara Supervisor" && look5.json?.data?.accessExpiresAt === until, "the invitation keeps the name and access end date for the accept page", JSON.stringify(look5.json?.data));
+    const pending = (await owner("GET", "/api/v1/team")).json?.data?.invitations?.find((i) => i.id === inv5.json.data.id);
+    assert(pending?.name === "Sara Supervisor", "pending invitations show the name");
+    const supPassword = "Super#Pass2026";
+    await anon("POST", "/api/v1/team/invitations/accept", { token: tokenOf(inv5.json.data.devLink), name: "Sara Supervisor", password: supPassword });
+    const supLogin = await signIn(`team_s_${stamp}@example.test`, supPassword);
+    const sup = client(supLogin.cookie);
+    const supMember = (await owner("GET", "/api/v1/team")).json?.data?.members?.find((m) => m.email === `team_s_${stamp}@example.test`);
+    assert(supMember?.role === "supervisor" && supMember?.accessExpiresAt === until && supMember?.lastLoginAt, "the member gets the role, the access end date and a last-login time", JSON.stringify(supMember));
+    const suspend = await owner("PATCH", `/api/v1/team/members/${supMember?.id}`, { suspended: true });
+    const whileSuspended = await sup("GET", "/api/v1/products");
+    const signInSuspended = client((await signIn(`team_s_${stamp}@example.test`, supPassword)).cookie);
+    const suspendedRead = await signInSuspended("GET", "/api/v1/products");
+    assert(
+      suspend.status === 200 && suspend.json?.data?.suspendedAt && whileSuspended.status === 401 && suspendedRead.status === 403 && /temporarily disabled/.test(suspendedRead.json?.message || ""),
+      "suspending ends their sessions and blocks them with a clear message",
+      JSON.stringify([suspend.status, whileSuspended.status, suspendedRead.status, suspendedRead.json?.message])
+    );
+    const enable = await owner("PATCH", `/api/v1/team/members/${supMember?.id}`, { suspended: false });
+    const afterEnable = await signInSuspended("GET", "/api/v1/products");
+    assert(enable.status === 200 && enable.json?.data?.suspendedAt === null && afterEnable.status === 200, "a suspended member can be enabled again", JSON.stringify([enable.status, enable.json?.message, afterEnable.status]));
+    const roleOnly = await owner("PATCH", `/api/v1/team/members/${supMember?.id}/role`, { role: "manager" });
+    assert(roleOnly.status === 200 && roleOnly.json?.data?.role === "manager", "the role-only route still works");
+    await executeQuery(`UPDATE team_members SET access_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1`, [supMember?.id]);
+    const expiredRead = await signInSuspended("GET", "/api/v1/products");
+    assert(expiredRead.status === 403 && /expired/.test(expiredRead.json?.message || ""), "a member past the access end date is refused", JSON.stringify([expiredRead.status, expiredRead.json?.message]));
+    await runJobsOnce();
+    await runJobsOnce();
+    const expiryAlerts = await executeQuery(`SELECT data FROM notifications WHERE type = 'team_access_expired' AND data->>'memberId' = $1`, [supMember?.id]);
+    assert(expiryAlerts.rows.length === 1 && expiryAlerts.rows[0].data.name === "Sara Supervisor", "the owner gets one alert when a member's access ends", JSON.stringify(expiryAlerts.rows));
+    const extend = await owner("PATCH", `/api/v1/team/members/${supMember?.id}`, { accessExpiresAt: null });
+    const afterExtend = await signInSuspended("GET", "/api/v1/products");
+    assert(extend.status === 200 && extend.json?.data?.accessExpiresAt === null && afterExtend.status === 200, "clearing the end date gives access again", JSON.stringify([extend.status, afterExtend.status]));
+    const supAudit = await executeQuery(`SELECT action, old_values, new_values FROM config_audit_logs WHERE entity_type = 'team_member' AND entity_id = $1 ORDER BY id`, [supLogin.userId]);
+    const supActions = supAudit.rows.map((r) => r.action);
+    assert(["join", "suspend", "enable", "update"].every((a) => supActions.includes(a)), "suspend, enable and edits are audit-logged", JSON.stringify(supActions));
     const audits = await executeQuery(
       `SELECT entity_type, action FROM config_audit_logs WHERE merchant_id = (SELECT merchant_id FROM team_members WHERE id = $1) AND entity_type IN ('team_member','team_invitation')`,
       [mgrMember?.id]

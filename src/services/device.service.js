@@ -49,6 +49,14 @@ export async function createPairingCode(merchantId, { name, branchId = null }, a
     .insert(posPairingCodes)
     .values({ merchantId, branchId, registerName: name, codeHash: hmac(code), expiresAt, createdByUserId: actorUserId })
     .returning({ id: posPairingCodes.id });
+  await recordConfigAudit(db, {
+    merchantId,
+    actorUserId,
+    entityType: "pos_pairing_code",
+    entityId: row.id,
+    action: "create",
+    newValues: { id: row.id, name, branchId, expiresAt },
+  });
   return {
     id: row.id,
     code: `${code.slice(0, 4)}-${code.slice(4)}`,
