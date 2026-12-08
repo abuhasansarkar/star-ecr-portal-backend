@@ -45,13 +45,37 @@ export const stockSettingsSchema = z.object({
     .refine((b) => Object.keys(b).length > 0, "Nothing to change."),
 });
 
+export const bulkStockSettingsSchema = z.object({
+  body: z
+    .object({
+      productIds: z.array(z.string().uuid("Invalid product ID")).min(1, "Select at least one product").max(500),
+      trackStock: z.boolean().optional(),
+      lowStockThreshold: nonNegativeQuantity.optional(),
+    })
+    .refine((b) => b.trackStock !== undefined || b.lowStockThreshold !== undefined, "Choose what to change."),
+});
+
 export const adjustStockSchema = z.object({
   params: productIdParam,
   body: z.object({
     kind: z.enum(["receive", "adjust", "count", "waste"]),
     quantity,
     reason: z.string().trim().max(200).optional(),
-  }),
+    // Goods received only: buy price per unit, incl. or excl. VAT, and whether it becomes the
+    // product's purchase price.
+    unitCost: z
+      .preprocess(
+        (val) => {
+          if (val === null || val === "" || val === undefined) return undefined;
+          const parsed = parseMoneyInputToDkk(val);
+          return parsed === null ? val : parsed;
+        },
+        z.number({ error: "Buy price must be a number (e.g. 12,50)" }).min(0).max(999999.99, "Buy price can have at most 8 digits")
+      )
+      .optional(),
+    costTaxInclusive: z.boolean().optional().default(false),
+    updatePurchasePrice: z.boolean().optional().default(true),
+  }).refine((b) => b.unitCost === undefined || b.kind === "receive", { message: "A buy price can only be given for goods received.", path: ["unitCost"] }),
 });
 
 export const listMovementsSchema = z.object({
@@ -99,7 +123,8 @@ export const changePointsSchema = z.object({
   params: id,
   body: z.object({
     kind: z.enum(["redeem", "adjust"]),
-    points: z.coerce.number().int().min(-1000000).max(1000000),
+    // Redeem: optional, the reward always costs exactly the reward threshold.
+    points: z.coerce.number().int().min(-1000000).max(1000000).optional(),
     reason: z.string().trim().max(200).optional(),
   }),
 });

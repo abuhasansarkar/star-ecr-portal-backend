@@ -5,6 +5,7 @@ import { isMailerConfigured, sendMail } from "../config/mailer.js";
 import { notifications, posRegisters, subscriptions, user } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { escapeHtml } from "../utils/html.js";
+import { getNotificationDelivery, notificationGroupOf } from "./settings.service.js";
 import { errorFields, log } from "../utils/logger.js";
 
 export const NOTIFICATION_TYPES = [
@@ -136,9 +137,15 @@ export async function markAllNotificationsRead(merchantId) {
 // Email delivery of important alerts (run by the background job)
 // ---------------------------------------------------------------------------
 
-/** Alerts worth an email to the owner; the rest (low stock and so on) stay in the portal bell. */
-const EMAIL_TYPES = new Set(["register_offline", "trial_ending", "invoice_issued"]);
-const isEmailWorthy = (n) => n.severity === "critical" || EMAIL_TYPES.has(n.type);
+/**
+ * Alerts in a group (stock, cash, registers, billing) are emailed when the owner has that group
+ * switched on in Portal Settings; anything outside the groups only when it is critical.
+ */
+function isEmailWorthy(n, emailGroups) {
+  const group = notificationGroupOf(n.type);
+  if (group) return Boolean(emailGroups?.[group]);
+  return n.severity === "critical";
+}
 const EMAIL_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
 /** Danish subject line per alert type; the English title is the fallback. */
@@ -197,21 +204,22 @@ export async function dispatchNotificationEmails({ limit = 50 } = {}) {
   const owners = new Map();
   for (const row of claimed.rows) {
     const n = { ...row, merchantId: row.merchant_id, createdAt: new Date(row.created_at) };
-    if (!enabled || !isEmailWorthy(n) || n.createdAt < cutoff) {
+    if (!enabled || n.createdAt < cutoff) {
       skipped++;
       continue;
     }
     if (!owners.has(n.merchantId)) {
       const [owner] = await db.select({ email: user.email, companyName: user.companyName, name: user.name }).from(user).where(eq(user.id, n.merchantId)).limit(1);
-      owners.set(n.merchantId, owner ?? null);
+      const delivery = owner ? await getNotificationDelivery(n.merchantId, owner.email) : null;
+      owners.set(n.merchantId, owner ? { ...owner, ...delivery } : null);
     }
     const owner = owners.get(n.merchantId);
-    if (!owner?.email) {
+    if (!owner?.recipients?.length || !isEmailWorthy(n, owner.emailGroups)) {
       skipped++;
       continue;
     }
     try {
-      const result = await sendMail({ to: owner.email, ...alertEmail(n, owner.companyName || owner.name || "") });
+      const result = await sendMail({ to: owner.recipients.join(", "), ...alertEmail(n, owner.companyName || owner.name || "") });
       if (result?.delivered === false) skipped++;
       else sent++;
     } catch (error) {

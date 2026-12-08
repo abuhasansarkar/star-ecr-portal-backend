@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
-import { products, stockMovements } from "../db/schema.js";
+import { productChangeLogs, products, stockMovements } from "../db/schema.js";
+import { lockMerchantCatalog, recordProductAuditAndSync } from "./catalogSync.js";
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { oreToDkk } from "../utils/pricing.js";
@@ -47,6 +48,7 @@ function serializeMovement(m) {
     kind: m.kind,
     quantity: fromMilli(m.quantityMilli),
     balanceAfter: fromMilli(m.balanceAfterMilli),
+    unitCost: m.unitCostOre === null || m.unitCostOre === undefined ? null : oreToDkk(m.unitCostOre),
     reason: m.reason,
     transactionId: m.transactionId,
     createdByUserId: m.createdByUserId,
@@ -60,7 +62,7 @@ function serializeMovement(m) {
  * crosses the threshold on the way down. Stock may go negative: a sale is never refused because the
  * shelf count drifted; the negative figure tells the merchant to recount.
  */
-export async function applyStockMovement(tx, { merchantId, productId, deltaMilli, kind, reason = null, transactionId = null, actorUserId = null }) {
+export async function applyStockMovement(tx, { merchantId, productId, deltaMilli, kind, reason = null, transactionId = null, actorUserId = null, unitCostOre = null }) {
   const [p] = await tx
     .select()
     .from(products)
@@ -76,7 +78,7 @@ export async function applyStockMovement(tx, { merchantId, productId, deltaMilli
   await tx.update(products).set({ stockQuantityMilli: after }).where(eq(products.id, p.id));
   const [movement] = await tx
     .insert(stockMovements)
-    .values({ merchantId, productId: p.id, kind, quantityMilli: deltaMilli, balanceAfterMilli: after, reason, transactionId, createdByUserId: actorUserId })
+    .values({ merchantId, productId: p.id, kind, quantityMilli: deltaMilli, balanceAfterMilli: after, unitCostOre, reason, transactionId, createdByUserId: actorUserId })
     .returning();
 
   const threshold = p.lowStockThresholdMilli;
@@ -210,12 +212,58 @@ export async function updateStockSettings(merchantId, productId, { trackStock, l
 }
 
 /**
+ * The same stock settings for many products at once (inventory "select all"). Products are locked
+ * in id order; each change is audited like a single update.
+ */
+export async function bulkUpdateStockSettings(merchantId, { productIds, trackStock, lowStockThreshold }, actorUserId = merchantId) {
+  const ids = [...new Set(productIds)].sort();
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt), sql`${products.id} IN (${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)})`))
+      .orderBy(asc(products.id))
+      .for("update");
+    if (rows.length !== ids.length) throw new ApiError(404, "One or more products were not found.");
+    const patch = {};
+    if (trackStock !== undefined) patch.trackStock = trackStock;
+    if (lowStockThreshold !== undefined) patch.lowStockThresholdMilli = lowStockThreshold === null ? null : toMilli(lowStockThreshold);
+    let updated = 0;
+    for (const p of rows) {
+      const changed = Object.entries(patch).some(([k, v]) => p[k] !== v);
+      if (!changed) continue;
+      await tx.update(products).set(patch).where(eq(products.id, p.id));
+      await recordConfigAudit(tx, {
+        merchantId,
+        actorUserId,
+        entityType: "product_stock_settings",
+        entityId: p.id,
+        action: "bulk_update",
+        oldValues: { name: p.name, trackStock: p.trackStock, lowStockThreshold: fromMilli(p.lowStockThresholdMilli) },
+        newValues: { name: p.name, trackStock: patch.trackStock ?? p.trackStock, lowStockThreshold: fromMilli(patch.lowStockThresholdMilli ?? p.lowStockThresholdMilli) },
+      });
+      updated++;
+    }
+    return { selected: rows.length, updated };
+  });
+}
+
+/**
  * Manual stock entry: receive (+), waste (-), adjust (signed correction) or count (set the level
  * to what is on the shelf). Every entry is kept in the movement history with its reason.
  */
-export async function adjustStock(merchantId, productId, { kind, quantity, reason }, actorUserId = merchantId) {
+export async function adjustStock(
+  merchantId,
+  productId,
+  { kind, quantity, reason, unitCost, costTaxInclusive = false, updatePurchasePrice = true },
+  actorUserId = merchantId
+) {
   if (!MANUAL_STOCK_KINDS.includes(kind)) throw new ApiError(400, "Unknown stock movement type.");
+  if (unitCost !== undefined && kind !== "receive") throw new ApiError(400, "A buy price can only be given for goods received.");
   return db.transaction(async (tx) => {
+    // A new purchase price is a catalog write: take the catalog lock before any row lock.
+    const changesCatalog = kind === "receive" && unitCost !== undefined && updatePurchasePrice;
+    if (changesCatalog) await lockMerchantCatalog(tx, merchantId);
     const p = await loadOwnedProduct(tx, merchantId, productId, { lock: true });
     if (!p.trackStock) throw new ApiError(409, "Turn on stock tracking for this product first.");
     const q = toMilli(quantity);
@@ -241,9 +289,36 @@ export async function adjustStock(merchantId, productId, { kind, quantity, reaso
         return { movement: { ...serializeMovement(m), productName: p.name }, item: serializeItem(p) };
       }
     }
-    const movement = await applyStockMovement(tx, { merchantId, productId: p.id, deltaMilli: delta, kind, reason: reason || null, actorUserId });
+    // Buy price is stored excl. VAT, like the product's purchase price.
+    const unitCostOre =
+      unitCost === undefined
+        ? null
+        : costTaxInclusive
+          ? Math.round((unitCost * 100) / (1 + p.taxRateBps / 10000))
+          : Math.round(unitCost * 100);
+    const movement = await applyStockMovement(tx, { merchantId, productId: p.id, deltaMilli: delta, kind, reason: reason || null, actorUserId, unitCostOre });
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "stock_movement",
+      entityId: movement.id,
+      action: kind,
+      oldValues: { productId: p.id, name: p.name, stockQuantity: fromMilli(p.stockQuantityMilli) },
+      newValues: { productId: p.id, name: p.name, stockQuantity: movement.balanceAfter, change: movement.quantity, unitCost: movement.unitCost, reason: reason || null },
+    });
+    let purchasePriceUpdated = false;
+    if (changesCatalog && unitCostOre !== p.purchasePriceOre) {
+      const [updated] = await tx
+        .update(products)
+        .set({ purchasePriceOre: unitCostOre, updatedAt: new Date(), version: sql`nextval('catalog_sync_version_seq')` })
+        .where(eq(products.id, p.id))
+        .returning();
+      await tx.insert(productChangeLogs).values({ merchantId, productId: p.id, action: "update", previousState: p, newState: updated, createdBy: actorUserId });
+      await recordProductAuditAndSync(tx, { merchantId, actorUserId, productRow: updated, operation: "update", previousState: p });
+      purchasePriceUpdated = true;
+    }
     const [fresh] = await tx.select().from(products).where(eq(products.id, p.id));
-    return { movement, item: serializeItem(fresh) };
+    return { movement, item: serializeItem(fresh), purchasePriceUpdated };
   });
 }
 
@@ -260,6 +335,7 @@ export async function listStockMovements(merchantId, { productId, page = 1, limi
         kind: stockMovements.kind,
         quantityMilli: stockMovements.quantityMilli,
         balanceAfterMilli: stockMovements.balanceAfterMilli,
+        unitCostOre: stockMovements.unitCostOre,
         reason: stockMovements.reason,
         transactionId: stockMovements.transactionId,
         createdByUserId: stockMovements.createdByUserId,

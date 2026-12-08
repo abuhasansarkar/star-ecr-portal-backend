@@ -1,5 +1,5 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
-import { adjustStock, listInventory, listStockMovements, updateStockSettings } from "../services/inventory.service.js";
+import { adjustStock, bulkUpdateStockSettings, listInventory, listStockMovements, updateStockSettings } from "../services/inventory.service.js";
 import {
   anonymizeCustomer,
   changePoints,
@@ -43,6 +43,7 @@ const handle = (fn) => async (req, res, next) => {
 /* Inventory */
 export const handleListInventory = handle(async (req, { query }) => [200, await listInventory(req.user.id, query), "Inventory"]);
 export const handleStockSettings = handle(async (req, { params, body }) => [200, await updateStockSettings(req.user.id, params.productId, body, actor(req)), "Stock settings saved"]);
+export const handleBulkStockSettings = handle(async (req, { body }) => [200, await bulkUpdateStockSettings(req.user.id, body, actor(req)), "Stock settings updated"]);
 export const handleAdjustStock = handle(async (req, { params, body }) => [201, await adjustStock(req.user.id, params.productId, body, actor(req)), "Stock updated"]);
 export const handleListMovements = handle(async (req, { query }) => [200, await listStockMovements(req.user.id, query), "Stock movements"]);
 

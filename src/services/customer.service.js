@@ -265,9 +265,17 @@ export async function changePoints(merchantId, id, { kind, points, reason }, act
     if (c.anonymizedAt) throw new ApiError(409, "This customer was erased.");
     let delta;
     if (kind === "redeem") {
-      if (!(points > 0)) throw new ApiError(400, "Points to redeem must be greater than zero.");
-      if (points > c.pointsBalance) throw new ApiError(409, `The customer only has ${c.pointsBalance} points.`);
-      delta = -points;
+      // A reward costs exactly the threshold and can only be given once it is reached.
+      const settings = await getLoyaltySettings(merchantId, tx);
+      const cost = settings.rewardThresholdPoints;
+      if (!(cost > 0)) throw new ApiError(409, "Set a reward threshold in the loyalty settings first.");
+      if (points !== undefined && points !== cost) {
+        throw new ApiError(400, `A reward costs exactly ${cost} points.`);
+      }
+      if (c.pointsBalance < cost) {
+        throw new ApiError(409, `The customer has ${c.pointsBalance} points; the reward needs ${cost}.`);
+      }
+      delta = -cost;
     } else if (kind === "adjust") {
       if (!points) throw new ApiError(400, "A correction cannot be zero.");
       if (!reason?.trim()) throw new ApiError(400, "Give a reason for the correction.");
@@ -275,7 +283,17 @@ export async function changePoints(merchantId, id, { kind, points, reason }, act
     } else {
       throw new ApiError(400, "Unknown points change.");
     }
+    const balanceBefore = c.pointsBalance;
     const entry = await writeLedger(tx, c, { kind, points: delta, reason: reason?.trim() || null, actorUserId });
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "customer_points",
+      entityId: c.id,
+      action: kind,
+      oldValues: { customerId: c.id, pointsBalance: balanceBefore },
+      newValues: { customerId: c.id, pointsBalance: c.pointsBalance, change: delta, reason: reason?.trim() || null },
+    });
     return { entry, customer: serializeCustomer({ ...c }) };
   });
 }

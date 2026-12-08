@@ -12,8 +12,8 @@ export const NOTIFICATION_GROUPS = {
   billing: ["trial_ending", "trial_expired", "invoice_issued", "invoice_overdue"],
 };
 export const NOTIFICATION_GROUP_KEYS = Object.keys(NOTIFICATION_GROUPS);
-/** Low stock can fire many times a day, so it starts in the bell only. */
-const DEFAULT_MUTED = ["stock"];
+/** Every group is emailed until the owner switches it off. */
+const DEFAULT_MUTED = [];
 export const MAX_NOTIFICATION_EMAILS = 5;
 
 export function notificationGroupOf(type) {

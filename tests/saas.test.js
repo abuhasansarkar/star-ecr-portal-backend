@@ -224,12 +224,14 @@ async function run() {
     assert(rest.status === 201 && rest.json?.data?.loyalty?.pointsReversed === 60 && a.pointsBalance === 100 && near(a.totalSpent, 100), "refunding the rest takes back the remaining 60 (balance 100, spend 100)", JSON.stringify([rest.status, rest.json?.data?.loyalty, a?.pointsBalance, a?.totalSpent]));
 
     const tooMany = await api("POST", `/api/v1/customers/${AID}/points`, { kind: "redeem", points: 500 });
-    assert(tooMany.status === 409, "cannot redeem more points than the balance");
+    assert(tooMany.status === 400 && /exactly 100/.test(tooMany.json?.message || ""), "a reward costs exactly the threshold (100), not 500", JSON.stringify([tooMany.status, tooMany.json?.message]));
     const noReason = await api("POST", `/api/v1/customers/${AID}/points`, { kind: "adjust", points: 20 });
     assert(noReason.status === 400, "a correction needs a reason");
     const adj = await api("POST", `/api/v1/customers/${AID}/points`, { kind: "adjust", points: 20, reason: "Kompensation" });
     const red = await api("POST", `/api/v1/customers/${AID}/points`, { kind: "redeem", points: 100, reason: "Gratis kaffe" });
     assert(adj.status === 201 && red.status === 201 && red.json?.data?.customer?.pointsBalance === 20 && red.json.data.entry.points === -100, "adjust +20, redeem 100 → 20 left", JSON.stringify(red.json?.data));
+    const below = await api("POST", `/api/v1/customers/${AID}/points`, { kind: "redeem" });
+    assert(below.status === 409 && /reward needs 100/.test(below.json?.message || ""), "no reward below the threshold (20 of 100 points)", JSON.stringify([below.status, below.json?.message]));
 
     const otherGet = await other("GET", `/api/v1/customers/${AID}`);
     const otherSale = await other("POST", "/api/v1/transactions", { customerId: AID, lines: [freeLine("Kaffe", 10)], payments: cash(10) });

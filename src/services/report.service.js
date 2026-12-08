@@ -98,6 +98,10 @@ async function computeTotals(executor, merchantId, scope, previous) {
       SELECT COALESCE(pm.code, 'UNKNOWN') AS code, COALESCE(pm.description, 'Unknown') AS description,
         COALESCE(pm.is_digital, false) AS is_digital,
         SUM(p.amount_ore)::bigint AS amount_ore,
+        COALESCE(SUM(p.amount_ore) FILTER (WHERE t.original_transaction_id IS NULL), 0)::bigint AS sale_ore,
+        COALESCE(SUM(p.amount_ore) FILTER (WHERE t.original_transaction_id IS NOT NULL), 0)::bigint AS refund_ore,
+        COUNT(DISTINCT p.transaction_id) FILTER (WHERE NOT p.is_change AND t.original_transaction_id IS NULL)::int AS sale_count,
+        COUNT(DISTINCT p.transaction_id) FILTER (WHERE NOT p.is_change AND t.original_transaction_id IS NOT NULL)::int AS refund_count,
         COUNT(DISTINCT p.transaction_id) FILTER (WHERE NOT p.is_change)::int AS count
       FROM transaction_payments p
       JOIN pos_transactions t ON t.id = p.transaction_id
@@ -141,6 +145,7 @@ async function computeTotals(executor, merchantId, scope, previous) {
     })),
     paymentBreakdown: paymentRows.map((r) => ({
       code: r.code, description: r.description, isDigital: Boolean(r.is_digital), amountOre: n(r.amount_ore), count: n(r.count),
+      saleOre: n(r.sale_ore), refundOre: n(r.refund_ore), saleCount: n(r.sale_count), refundCount: n(r.refund_count),
     })),
     grandTotalSalesOre: n(previous?.grandTotalSalesOre) + grossSalesOre,
     grandTotalRefundsOre: n(previous?.grandTotalRefundsOre) + refundsOre,
@@ -196,6 +201,11 @@ export function serializeReport(row, { type = "Z", scopeLabel } = {}) {
     vatBreakdown: vat.map((v) => ({ rate: v.rateBps / 100, net: ore(v.netOre), vat: ore(v.vatOre), gross: ore(v.grossOre) })),
     paymentBreakdown: payments.map((p) => ({
       code: p.code, description: p.description, isDigital: p.isDigital, amount: ore(p.amountOre), count: p.count,
+      // Reports made before the split existed have no sale/refund figures (null).
+      saleAmount: p.saleOre === undefined ? null : ore(p.saleOre),
+      refundAmount: p.refundOre === undefined ? null : ore(p.refundOre),
+      saleCount: p.saleCount ?? null,
+      refundCount: p.refundCount ?? null,
     })),
     grandTotalSales: ore(row.grandTotalSalesOre),
     grandTotalRefunds: ore(row.grandTotalRefundsOre),

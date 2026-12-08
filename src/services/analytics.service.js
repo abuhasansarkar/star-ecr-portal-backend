@@ -79,6 +79,10 @@ export async function getSalesAnalytics(merchantId, { from, to, groupBy = "produ
     const result = await db.execute(sql`
       SELECT pm.id::text AS key, MAX(pm.code) AS code, MAX(pm.description) AS label,
         COUNT(DISTINCT t.id)::int AS transaction_count,
+        COUNT(DISTINCT t.id) FILTER (WHERE t.original_transaction_id IS NULL AND NOT p.is_change)::int AS sale_count,
+        COUNT(DISTINCT t.id) FILTER (WHERE t.original_transaction_id IS NOT NULL AND NOT p.is_change)::int AS refund_count,
+        COALESCE(SUM(p.amount_ore) FILTER (WHERE t.original_transaction_id IS NULL), 0)::bigint AS sale_gross,
+        COALESCE(SUM(p.amount_ore) FILTER (WHERE t.original_transaction_id IS NOT NULL), 0)::bigint AS refund_gross,
         COALESCE(SUM(p.amount_ore), 0)::bigint AS gross
       FROM transaction_payments p
       JOIN pos_transactions t ON t.id = p.transaction_id
@@ -89,7 +93,13 @@ export async function getSalesAnalytics(merchantId, { from, to, groupBy = "produ
     rows = result.rows.map((r) => ({
       key: r.key,
       label: r.label ? `${r.label} (${r.code})` : r.code,
+      code: r.code,
       transactionCount: r.transaction_count,
+      saleCount: r.sale_count,
+      refundCount: r.refund_count,
+      // Money taken in and paid back by this method (refunds negative); grossAmount = the net of both.
+      saleAmount: ore(r.sale_gross),
+      refundAmount: ore(r.refund_gross),
       grossAmount: ore(r.gross),
     }));
   } else {
@@ -220,11 +230,11 @@ export function salesAnalyticsCsv(report) {
   const lineLevel = report.rows.some((r) => "quantity" in r);
   const isPayment = report.groupBy === "payment";
   const headers = isPayment
-    ? ["Betalingsmiddel", "Antal kvitteringer", "Beløb (DKK)"]
+    ? ["Betalingsmiddel", "Antal salg", "Salg (DKK)", "Antal returer", "Retur (DKK)", "Netto (DKK)"]
     : ["Gruppe", "Antal kvitteringer", ...(lineLevel ? ["Antal"] : []), "Netto (DKK)", "Moms (DKK)", "Brutto (DKK)"];
   const rows = report.rows.map((r) =>
     isPayment
-      ? [r.label, r.transactionCount, money(r.grossAmount)]
+      ? [r.label, r.saleCount, money(r.saleAmount), r.refundCount, money(r.refundAmount), money(r.grossAmount)]
       : [r.label, r.transactionCount, ...(lineLevel ? [r.quantity] : []), money(r.netAmount), money(r.vatAmount), money(r.grossAmount)]
   );
   return toCsv(headers, rows);

@@ -175,6 +175,56 @@ async function run() {
     await api("PATCH", `/api/v1/products/${cola.json.data.id}`, { salePrice: "110" });
     const detail = await api("GET", `/api/v1/products/${cola.json.data.id}`);
     assert(detail.json?.data?.lastChange?.byName === "Changes Tester" && detail.json?.data?.lastChange?.action === "update", "product detail shows who changed it last", JSON.stringify(detail.json?.data?.lastChange));
+
+    // ================= Item 8: goods received with buy price =================
+    const beer = await mk("Øl 33 cl", 30, "30", "8");
+    await api("PATCH", `/api/v1/inventory/${beer.json.data.id}`, { trackStock: true });
+    const recvIncl = await api("POST", `/api/v1/inventory/${beer.json.data.id}/movements`, { kind: "receive", quantity: 24, unitCost: "12,50", costTaxInclusive: true });
+    assert(recvIncl.status === 201 && recvIncl.json?.data?.movement?.unitCost === 10 && recvIncl.json?.data?.purchasePriceUpdated === true, "receiving 24 at 12,50 incl. VAT records 10,00 excl. VAT", JSON.stringify(recvIncl.json?.data));
+    const beerAfter = await api("GET", `/api/v1/products/${beer.json.data.id}`);
+    assert(near(beerAfter.json?.data?.purchasePrice, 10) && beerAfter.json.data.version > beer.json.data.version, "…and that is the product's purchase price now (new version for the tills)");
+    const recvKeep = await api("POST", `/api/v1/inventory/${beer.json.data.id}/movements`, { kind: "receive", quantity: 6, unitCost: "9", updatePurchasePrice: false });
+    const beerKeep = await api("GET", `/api/v1/products/${beer.json.data.id}`);
+    assert(recvKeep.status === 201 && recvKeep.json.data.movement.unitCost === 9 && recvKeep.json.data.purchasePriceUpdated === false && near(beerKeep.json.data.purchasePrice, 10), "a buy price can be recorded without changing the product price");
+    const costOnWaste = await api("POST", `/api/v1/inventory/${beer.json.data.id}/movements`, { kind: "waste", quantity: 1, unitCost: "9" });
+    assert(costOnWaste.status === 400, "a buy price is only accepted for goods received");
+    const moves = await api("GET", `/api/v1/inventory/movements?productId=${beer.json.data.id}`);
+    assert(moves.json?.data?.items?.some((m) => m.unitCost === 10 && m.quantity === 24), "the movement history shows the unit cost");
+    assert((await auditCount(owner.id, "stock_movement")) >= 2, "stock movements are in the audit log");
+
+    // ================= Item 10: inventory select all =================
+    const bulk = await api("PATCH", "/api/v1/inventory/bulk", { productIds: [cola.json.data.id, pant.json.data.id, beer.json.data.id], trackStock: true, lowStockThreshold: 5 });
+    assert(bulk.status === 200 && bulk.json?.data?.selected === 3 && bulk.json.data.updated === 3, "bulk: track stock with low level 5 for 3 products", j(bulk));
+    const inv = await api("GET", "/api/v1/inventory?filter=tracked&limit=200");
+    assert([cola, pant].every((p) => inv.json?.data?.items?.find((i) => i.productId === p.json.data.id)?.lowStockThreshold === 5), "the selected products now track stock");
+    const bulkEmpty = await api("PATCH", "/api/v1/inventory/bulk", { productIds: [cola.json.data.id] });
+    assert(bulkEmpty.status === 400, "bulk needs something to change");
+
+    // ================= Item 9: notification recipients =================
+    const notif = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: ["Leder@Example.test", "leder@example.test", "bogholder@example.test"], emailGroups: { stock: false } });
+    assert(notif.status === 200 && notif.json.data.notificationEmails.length === 2 && notif.json.data.notificationEmails[0] === "leder@example.test" && notif.json.data.emailGroups.stock === false && notif.json.data.emailGroups.cash === true, "recipients are saved (deduplicated) and low-stock emails can be switched off", j(notif));
+    const { getNotificationDelivery, notificationGroupOf } = await import("../src/services/settings.service.js");
+    const delivery = await getNotificationDelivery(owner.id, `chg_${stamp}@example.test`);
+    assert(delivery.recipients.join() === "leder@example.test,bogholder@example.test" && delivery.emailGroups.stock === false, "the alert email job uses these recipients and switches");
+    assert(notificationGroupOf("out_of_stock") === "stock" && notificationGroupOf("invoice_overdue") === "billing", "alert types belong to the right groups");
+    const tooManyMails = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: ["a@x.dk", "b@x.dk", "c@x.dk", "d@x.dk", "e@x.dk", "f@x.dk"] });
+    assert(tooManyMails.status === 400, "at most 5 recipients");
+    const backToOwner = await api("PATCH", "/api/v1/settings/merchant", { notificationEmails: [] });
+    assert(backToOwner.json?.data?.usesOwnerEmail === true && backToOwner.json.data.notificationEmails[0] === `chg_${stamp}@example.test`, "an empty list goes back to the owner's email");
+    const testMail = await api("POST", "/api/v1/settings/merchant/test-email");
+    assert(testMail.status === 200 && testMail.json?.data?.delivered === false, "test email answers clearly when no mail server is configured", j(testMail));
+
+    // ================= Items 11 and 16: sale and refund per payment method =================
+    const today = new Date().toISOString().slice(0, 10);
+    const byMethod = await api("GET", `/api/v1/reports/sales?groupBy=payment&from=${today}&to=${today}`);
+    const card = byMethod.json?.data?.rows?.find((r) => r.code === "CARD");
+    const cash = byMethod.json?.data?.rows?.find((r) => r.code === "CASH");
+    // CARD: sale 202 (2 Cola + 2 pant), refund -101; CASH: 101 + 100
+    assert(card && near(card.saleAmount, 202) && near(card.refundAmount, -101) && near(card.grossAmount, 101) && card.saleCount === 1 && card.refundCount === 1, "card: 202,00 sold, 101,00 refunded, 101,00 net", JSON.stringify(card));
+    assert(cash && near(cash.saleAmount, 201) && near(cash.refundAmount, 0) && cash.saleCount === 2, "cash: 201,00 sold, nothing refunded", JSON.stringify(cash));
+    const x = await api("GET", "/api/v1/reports/x");
+    const xCard = x.json?.data?.paymentBreakdown?.find((p) => p.code === "CARD");
+    assert(xCard && near(xCard.saleAmount, 202) && near(xCard.refundAmount, -101) && xCard.refundCount === 1, "the X-report splits each payment method into sales and refunds", JSON.stringify(xCard));
   } catch (err) {
     console.error("Unexpected error:", err);
     failed++;
