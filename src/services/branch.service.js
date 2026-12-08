@@ -360,8 +360,36 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
   }
 }
 
+/** Rights a role's permission blob grants, in POS_PERMISSION_KEYS order (fullControl expands to all). */
+function grantedKeys(permissionsBlob) {
+  let perms = null;
+  try {
+    perms = permissionsBlob ? JSON.parse(permissionsBlob) : null;
+  } catch {
+    perms = null;
+  }
+  return POS_PERMISSION_KEYS.filter((k) => k !== "fullControl" && roleGrants(perms, k));
+}
+
+const REGISTER_OFFLINE_MS = 10 * 60 * 1000;
+
+/**
+ * Cashier login (till, or the portal's "Test cashier login"). Every refusal carries a reason code in
+ * `errors[0].code` so the portal can explain it in the user's language:
+ *   STAFF_BAD_CREDENTIALS (401)  unknown user or wrong PIN - deliberately not told apart
+ *   STAFF_LOCKED (429)           5 wrong PINs; `lockedUntil`
+ *   STAFF_INACTIVE (403)         right PIN, account switched off
+ *   STAFF_EXPIRED (403)          right PIN, past the end date; `expiresAt`
+ *   STAFF_OUTSIDE_HOURS (403)    right PIN, outside allowed days/hours; `loginDays`, `loginFrom`, `loginTo`
+ *   REGISTER_NOT_FOUND (404)     the chosen register is not this merchant's
+ * Who-is-it details (inactive, expired, hours) are only given after a correct PIN, so they reveal
+ * nothing to someone guessing. On success the response also describes the role's rights and the
+ * register, with `warnings` for things that will stop the cashier at the till (no role, no sale right,
+ * register in another branch, register offline).
+ */
 export async function loginStaffSession(merchantId, { username, password, deviceId = null }) {
   const cleanUser = username.trim().toLowerCase();
+  const refuse = (status, message, code, extra = {}) => new ApiError(status, message, [{ code, ...extra }]);
 
   const [staff] = await db
     .select()
@@ -371,10 +399,10 @@ export async function loginStaffSession(merchantId, { username, password, device
 
   // Lockout state lives in the database so it survives restarts and applies across instances.
   if (staff?.lockedUntil && staff.lockedUntil.getTime() > Date.now()) {
-    throw new ApiError(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.");
+    throw refuse(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.", "STAFF_LOCKED", { lockedUntil: staff.lockedUntil });
   }
 
-  if (!staff || !staff.active || !verifyStaffPassword(password, staff.passwordHash)) {
+  if (!staff || !verifyStaffPassword(password, staff.passwordHash)) {
     if (staff) {
       await db
         .update(posStaffAccounts)
@@ -384,25 +412,43 @@ export async function loginStaffSession(merchantId, { username, password, device
         })
         .where(eq(posStaffAccounts.id, staff.id));
     }
-    throw new ApiError(401, "Invalid POS staff credentials or inactive account.");
+    throw refuse(401, "Invalid POS staff credentials or inactive account.", "STAFF_BAD_CREDENTIALS");
   }
 
   // Checked after the PIN, so these messages never reveal anything to someone guessing.
+  if (!staff.active) {
+    throw refuse(403, `The staff account ${staff.username} is switched off. Turn it on under Staff to let them log in.`, "STAFF_INACTIVE");
+  }
   if (isExpired(staff)) {
-    throw new ApiError(403, `This staff account expired on ${formatExpiryDay(staff.expiresAt)}.`);
+    throw refuse(403, `This staff account expired on ${formatExpiryDay(staff.expiresAt)}.`, "STAFF_EXPIRED", { expiresAt: staff.expiresAt });
   }
   if (!isWithinSchedule(staff)) {
-    throw new ApiError(403, `${staff.username} may not log in at this time (${describeSchedule(staff)}, Danish time).`);
+    throw refuse(403, `${staff.username} may not log in at this time (${describeSchedule(staff)}, Danish time).`, "STAFF_OUTSIDE_HOURS", {
+      loginDays: staff.loginDays,
+      loginFrom: staff.loginFrom,
+      loginTo: staff.loginTo,
+    });
   }
 
+  let register = null;
   if (deviceId) {
-    const [dev] = await db
-      .select({ id: posRegisters.id })
+    [register] = await db
+      .select({ id: posRegisters.id, name: posRegisters.name, terminalId: posRegisters.terminalId, branchId: posRegisters.branchId, lastHeartbeatAt: posRegisters.lastHeartbeatAt })
       .from(posRegisters)
       .where(and(eq(posRegisters.id, deviceId), eq(posRegisters.merchantId, merchantId)))
       .limit(1);
-    if (!dev) throw new ApiError(404, "Selected POS register does not exist for this merchant.");
+    if (!register) throw refuse(404, "Selected POS register does not exist for this merchant.", "REGISTER_NOT_FOUND");
   }
+
+  const [role] = staff.roleId
+    ? await db.select({ id: posRoles.id, name: posRoles.name, permissionsBlob: posRoles.permissionsBlob }).from(posRoles).where(eq(posRoles.id, staff.roleId)).limit(1)
+    : [];
+  const rights = grantedKeys(role?.permissionsBlob);
+  const warnings = [];
+  if (!role) warnings.push("NO_ROLE");
+  else if (!rights.includes("sale")) warnings.push("NO_SALE_RIGHT");
+  if (register && staff.branchId && register.branchId && register.branchId !== staff.branchId) warnings.push("REGISTER_OTHER_BRANCH");
+  if (register && (!register.lastHeartbeatAt || Date.now() - new Date(register.lastHeartbeatAt).getTime() > REGISTER_OFFLINE_MS)) warnings.push("REGISTER_OFFLINE");
 
   return db.transaction(async (tx) => {
     if (staff.failedLoginCount > 0 || staff.lockedUntil) {
@@ -427,7 +473,13 @@ export async function loginStaffSession(merchantId, { username, password, device
       data: { username: staff.username },
     });
 
-    return { session: sessionRow, staff: sanitizeStaff(staff) };
+    return {
+      session: sessionRow,
+      staff: sanitizeStaff(staff),
+      role: role ? { id: role.id, name: role.name, rights } : null,
+      register,
+      warnings,
+    };
   });
 }
 

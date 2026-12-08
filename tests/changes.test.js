@@ -300,6 +300,41 @@ async function run() {
     const badTime = await api("POST", "/api/v1/staff", { username: `bt${stamp}`, password: "1111", loginFrom: "25:00", loginTo: "26:00" });
     assert(badTime.status === 400, "an impossible time is rejected");
 
+    // ================= Item 19a: test cashier login explains every outcome =================
+    const login = (username, password, deviceId) => api("POST", "/api/v1/staff/sessions/login", { username, password, ...(deviceId ? { deviceId } : {}) });
+    const codeOf = (r) => r.json?.errors?.[0]?.code;
+    const unknownUser = await login(`nobody${stamp}`, "1234");
+    const wrongPin = await login(`kasse${stamp}`, "9999");
+    assert(unknownUser.status === 401 && wrongPin.status === 401 && codeOf(unknownUser) === "STAFF_BAD_CREDENTIALS" && codeOf(wrongPin) === "STAFF_BAD_CREDENTIALS",
+      "an unknown user and a wrong PIN get the same answer", JSON.stringify([codeOf(unknownUser), codeOf(wrongPin)]));
+    const offStaff = await api("POST", "/api/v1/staff", { username: `sluk${stamp}`, password: "2468", roleId: cashierRoleId, active: false });
+    const offRight = await login(`sluk${stamp}`, "2468");
+    const offWrong = await login(`sluk${stamp}`, "1357");
+    assert(offStaff.status === 201 && offRight.status === 403 && codeOf(offRight) === "STAFF_INACTIVE" && /switched off/.test(offRight.json?.message || "") && offWrong.status === 401,
+      "a switched-off account is named as such, but only with the right PIN", JSON.stringify([offRight.status, codeOf(offRight), offWrong.status]));
+    assert(codeOf(expLogin) === "STAFF_EXPIRED" && expLogin.json.errors[0].expiresAt, "an expired account gives its reason code and date", JSON.stringify(expLogin.json?.errors));
+    assert(codeOf(offLogin) === "STAFF_OUTSIDE_HOURS" && offLogin.json.errors[0].loginDays === notToday, "outside hours gives its reason code and the allowed days", JSON.stringify(offLogin.json?.errors));
+    const lockStaff = await api("POST", "/api/v1/staff", { username: `laas${stamp}`, password: "8642", roleId: cashierRoleId });
+    // Five wrong PINs lock the account (counted in contract.test.js); set that state directly to stay under the per-IP login limit.
+    await executeQuery(`UPDATE pos_staff_accounts SET failed_login_count = 5, locked_until = NOW() + INTERVAL '15 minutes' WHERE id = $1`, [lockStaff.json?.data?.id]);
+    const locked = await login(`laas${stamp}`, "8642");
+    assert(lockStaff.status === 201 && locked.status === 429 && codeOf(locked) === "STAFF_LOCKED" && new Date(locked.json.errors[0].lockedUntil).getTime() > Date.now(),
+      "after 5 wrong PINs the account is locked, with the time it opens again", JSON.stringify([locked.status, locked.json?.errors]));
+    const noReg = await login(`kasse${stamp}`, "1234", "00000000-0000-4000-8000-000000000000");
+    assert(noReg.status === 404 && codeOf(noReg) === "REGISTER_NOT_FOUND", "an unknown register is named", j(noReg));
+    await executeQuery(`UPDATE pos_registers SET last_heartbeat_at = NOW() - INTERVAL '2 hours' WHERE id = $1`, [paired.data?.register?.id]);
+    const onTill = await login(`kasse${stamp}`, "1234", paired.data?.register?.id);
+    const d = onTill.json?.data;
+    assert(
+      onTill.status === 200 && d?.role?.name === "cashier" && JSON.stringify(d.role.rights) === JSON.stringify(["sale", "shiftClose"]) &&
+        d.register?.name === "Kasse C" && d.register.lastHeartbeatAt && d.warnings.includes("REGISTER_OFFLINE") && !d.warnings.includes("NO_ROLE"),
+      "a successful test shows the role's rights, the register and its last contact, and warns when it is offline",
+      JSON.stringify(d && { role: d.role, register: d.register, warnings: d.warnings })
+    );
+    const noRoleStaff = await api("POST", "/api/v1/staff", { username: `uden${stamp}`, password: "1122", roleId: null });
+    const noRole = await login(`uden${stamp}`, "1122");
+    assert(noRoleStaff.status === 201 && noRole.status === 200 && noRole.json.data.role === null && noRole.json.data.warnings.includes("NO_ROLE"), "a cashier without a role is warned about", j(noRole));
+
     // ================= Item 20: taxes and accounts are create-only =================
     const renameTax = await api("PATCH", `/api/v1/taxes/${tax25.json.data.id}`, { rate: "12" });
     assert(renameTax.status === 400 && /cannot be changed/.test(JSON.stringify(renameTax.json)), "a VAT rate's rate cannot be edited", j(renameTax));
