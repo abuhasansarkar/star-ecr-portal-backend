@@ -5,3 +5,6 @@ npm-debug.log*
 !.env.example
 coverage/
 storage/
+
+# local build/lint/test logs
+*_output.txt
