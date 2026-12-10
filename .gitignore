@@ -9,3 +9,4 @@ storage/
 
 # local build/lint/test logs
 *_output.txt
+backups/

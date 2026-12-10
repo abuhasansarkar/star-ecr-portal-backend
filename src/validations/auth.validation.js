@@ -75,6 +75,8 @@ export const merchantSignupSchema = z
       city: z.string().trim().optional(),
       mobileNo: z.string().trim().max(20).optional(),
       countryCode: z.string().trim().max(2).toUpperCase().optional(),
+      // The merchant ticked "I agree to the terms" (stored with the time and TERMS_VERSION).
+      acceptedTerms: z.literal(true, { error: "Accept the terms of service to create an account." }),
     }),
   })
   .superRefine(({ body }, ctx) => requireCompanyAddressWhenNonCrypto(body, ctx));
@@ -90,6 +92,8 @@ export const googleOnboardingSchema = z
       city: z.string().trim().optional(),
       mobileNo: z.string().trim().max(20).optional(),
       countryCode: z.string().trim().max(2).toUpperCase().optional(),
+      // The merchant ticked "I agree to the terms" (stored with the time and TERMS_VERSION).
+      acceptedTerms: z.literal(true, { error: "Accept the terms of service to create an account." }),
     }),
   })
   .superRefine(({ body }, ctx) => requireCompanyAddressWhenNonCrypto(body, ctx));

@@ -179,7 +179,7 @@ async function run() {
     assert(staff.status === 201 || staff.status === 200, "create staff account", staff.json?.message);
     hasKeys(staff.json?.data, ["id", "username", "active", "roleId", "branchId", "lockedUntil"], "PosStaffAccount");
     assert(!("passwordHash" in (staff.json?.data || {})), "staff response never exposes passwordHash");
-    const trainee = await api("POST", "/api/v1/staff", { username: `bo${stamp}`, password: "1111", branchId, roleId: noRefundRole.json?.data?.id, active: true });
+    const trainee = await api("POST", "/api/v1/staff", { username: `bo${stamp}`, password: "3816", branchId, roleId: noRefundRole.json?.data?.id, active: true });
 
     const login = await api("POST", "/api/v1/staff/sessions/login", { username: `anna${stamp}`, password: "4826", deviceId });
     assert(login.status === 200 || login.status === 201, "staff PIN login", login.json?.message);
@@ -192,12 +192,12 @@ async function run() {
     for (let i = 0; i < 5; i++) {
       await api("POST", "/api/v1/staff/sessions/login", { username: `bo${stamp}`, password: "0000", deviceId });
     }
-    const locked = await api("POST", "/api/v1/staff/sessions/login", { username: `bo${stamp}`, password: "1111", deviceId });
+    const locked = await api("POST", "/api/v1/staff/sessions/login", { username: `bo${stamp}`, password: "3816", deviceId });
     assert(locked.status === 423 || locked.status === 429 || locked.status === 401 || locked.status === 403, "correct PIN refused while locked", String(locked.status));
     const staffList = await api("GET", "/api/v1/staff");
     const lockedRow = staffList.json?.data?.find((s) => s.id === trainee.json?.data?.id);
     assert(Boolean(lockedRow?.lockedUntil), "staff list exposes lockedUntil for the UI badge");
-    const unlock = await api("PATCH", `/api/v1/staff/${trainee.json?.data?.id}`, { password: "2222" });
+    const unlock = await api("PATCH", `/api/v1/staff/${trainee.json?.data?.id}`, { password: "2690" });
     assert(unlock.status === 200 && !unlock.json?.data?.lockedUntil, "PIN reset clears the lockout");
 
     // ---------- Shifts ----------

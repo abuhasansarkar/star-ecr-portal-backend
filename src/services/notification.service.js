@@ -2,7 +2,7 @@ import { and, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
-import { notifications, posRegisters, subscriptions, user, products } from "../db/schema.js";
+import { notifications, posRegisters, posDeviceTokens, subscriptions, user, products } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { escapeHtml } from "../utils/html.js";
 import { getNotificationDelivery, notificationGroupOf } from "./settings.service.js";
@@ -20,6 +20,7 @@ export const NOTIFICATION_TYPES = [
   "invoice_overdue",
   "low_margin",
   "team_access_expired",
+  "device_inactive",
 ];
 
 function serialize(row) {
@@ -49,6 +50,9 @@ export async function createNotification(executor, { merchantId, type, severity 
     .returning();
   return row ? serialize(row) : null;
 }
+
+/** A paired device that has not called the API for this many days is reported to the owner. */
+export const DEVICE_INACTIVE_DAYS = 30;
 
 // The checks run from the background job (src/jobs/scheduler.js) and also when the portal asks for
 // notifications, at most once a minute per merchant, so alerts appear even if jobs are switched off.
@@ -80,6 +84,34 @@ export async function runNotificationChecks(merchantId, { force = false } = {}) 
       link: "/dashboard/operations",
       data: { registerId: r.id, name: r.name, terminalId: r.terminalId, lastHeartbeatAt: r.lastHeartbeatAt.toISOString() },
       dedupeKey: `register_offline:${r.id}:${r.lastHeartbeatAt.toISOString()}`,
+    });
+  }
+
+  // Paired devices whose token has not been used for 30 days: forgotten or lost tills keep a valid
+  // token until it is revoked, so tell the owner (one alert per quiet period).
+  const quietSince = new Date(now - DEVICE_INACTIVE_DAYS * 24 * 60 * 60 * 1000);
+  const quietDevices = await db
+    .select({ id: posDeviceTokens.id, lastUsedAt: posDeviceTokens.lastUsedAt, createdAt: posDeviceTokens.createdAt, name: posRegisters.name, terminalId: posRegisters.terminalId })
+    .from(posDeviceTokens)
+    .innerJoin(posRegisters, eq(posDeviceTokens.registerId, posRegisters.id))
+    .where(
+      and(
+        eq(posDeviceTokens.merchantId, merchantId),
+        isNull(posDeviceTokens.revokedAt),
+        sql`COALESCE(${posDeviceTokens.lastUsedAt}, ${posDeviceTokens.createdAt}) < ${quietSince}`
+      )
+    );
+  for (const d of quietDevices) {
+    const since = (d.lastUsedAt ?? d.createdAt).toISOString();
+    await createNotification(db, {
+      merchantId,
+      type: "device_inactive",
+      severity: "warning",
+      title: `Device on ${d.name} has not been used for ${DEVICE_INACTIVE_DAYS} days`,
+      body: `The paired device (${d.terminalId}) last connected ${since}. If it is no longer in use, revoke it under Devices.`,
+      link: "/dashboard/devices",
+      data: { tokenId: d.id, name: d.name, terminalId: d.terminalId, lastUsedAt: since },
+      dedupeKey: `device_inactive:${d.id}:${since}`,
     });
   }
 

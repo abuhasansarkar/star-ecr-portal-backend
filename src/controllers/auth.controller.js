@@ -16,6 +16,7 @@ import { lookupCvr } from "../services/cvr.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { db } from "../config/db.js";
+import { env } from "../config/env.js";
 import { user as userTable } from "../db/schema.js";
 import { eq, ne, and } from "drizzle-orm";
 import { recordConfigAudit } from "../utils/audit.js";
@@ -114,6 +115,8 @@ export async function signupMerchant(req, res, next) {
           // Crypto-only accounts are approved via the admin whitelist; real CVRs must prove ownership.
           cvrVerifiedAt: isCrypto ? new Date() : null,
           cvrVerificationMethod: isCrypto ? "whitelist" : null,
+          termsAcceptedAt: new Date(),
+          termsVersion: env.TERMS_VERSION,
           updatedAt: new Date(),
         })
         .where(eq(userTable.id, userResult.user.id))
@@ -399,6 +402,8 @@ export async function completeGoogleOnboarding(req, res, next) {
         isCryptoOnly: isCrypto,
         cvrVerifiedAt: isCrypto ? new Date() : null,
         cvrVerificationMethod: isCrypto ? "whitelist" : null,
+        termsAcceptedAt: new Date(),
+        termsVersion: env.TERMS_VERSION,
         updatedAt: new Date(),
       })
       .where(eq(userTable.id, userId))
@@ -483,6 +488,8 @@ export async function getMerchantProfile(req, res, next) {
         twoFactorEnabled: req.actor.twoFactorEnabled ?? false,
         role: "team",
         teamRole: req.teamRole,
+        // The company requires two-factor sign-in and this member has not set it up yet.
+        twoFactorSetupRequired: Boolean(req.teamTwoFactorRequired),
         merchantId: owner.id,
         cvr: owner.cvr,
         companyName: owner.companyName,

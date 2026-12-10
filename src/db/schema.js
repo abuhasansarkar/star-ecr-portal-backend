@@ -53,6 +53,9 @@ export const user = pgTable(
     twoFactorEnabled: boolean("twoFactorEnabled").default(false),
     // Set on every new sign-in session (Better Auth database hook); shown on the team page.
     lastLoginAt: timestamp("lastLoginAt", { withTimezone: true, mode: "date" }),
+    // Which version of the terms the merchant accepted at signup, and when.
+    termsAcceptedAt: timestamp("termsAcceptedAt", { withTimezone: true, mode: "date" }),
+    termsVersion: varchar("termsVersion", { length: 40 }),
   },
   (table) => [
     unique("user_email_key").on(table.email),
@@ -1198,6 +1201,10 @@ export const merchantSettings = pgTable("merchant_settings", {
   lowMarginPct: integer("low_margin_pct").default(60).notNull(),
   notificationEmails: jsonb("notification_emails"),
   mutedNotificationTypes: jsonb("muted_notification_types").default(sql`'[]'::jsonb`).notNull(),
+  // Team members must turn on two-factor sign-in before they can use the portal.
+  requireTeam2fa: boolean("require_team_2fa").default(false).notNull(),
+  // Refuse a cashier's PIN login on a register in another branch (otherwise only a warning).
+  blockOtherBranchLogin: boolean("block_other_branch_login").default(false).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
     .default(sql`CURRENT_TIMESTAMP`)
     .notNull(),

@@ -134,7 +134,8 @@ export async function handleUpdateStaffAccount(req, res, next) {
 
 export async function handleStaffLogin(req, res, next) {
   try {
-    const result = await loginStaffSession(req.user.id, req.body);
+    // From the portal ("Test cashier login") the journal entry is marked as a portal test.
+    const result = await loginStaffSession(req.user.id, { ...req.body, source: req.device ? "till" : "portal" });
     return res.status(200).json(new ApiResponse(200, result, "POS staff session started"));
   } catch (error) {
     next(error);
@@ -143,7 +144,7 @@ export async function handleStaffLogin(req, res, next) {
 
 export async function handleStaffLogout(req, res, next) {
   try {
-    const result = await logoutStaffSession(req.user.id, req.body.sessionId);
+    const result = await logoutStaffSession(req.user.id, req.body.sessionId, { source: req.device ? "till" : "portal" });
     return res.status(200).json(new ApiResponse(200, result, "POS staff session ended"));
   } catch (error) {
     next(error);

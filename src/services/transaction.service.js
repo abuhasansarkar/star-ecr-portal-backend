@@ -33,7 +33,7 @@ import {
 } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
 import { appendJournalEvent } from "../utils/journal.js";
-import { ensureDefaultPaymentMethods, assertStaffRolePermission } from "./branch.service.js";
+import { ensureDefaultPaymentMethods, assertStaffRolePermission, isStaffSessionExpired, STAFF_SESSION_MAX_HOURS } from "./branch.service.js";
 import {
   CARD_METHOD_CODE,
   claimIntentForSale,
@@ -155,6 +155,9 @@ async function validateActiveStaffSession(tx, merchantId, staffSessionId, staffU
   }
   if (sessionRow.logoutTime) {
     throw new ApiError(409, "Selected staff session has already ended.");
+  }
+  if (isStaffSessionExpired(sessionRow)) {
+    throw new ApiError(401, `Selected staff session expired after ${STAFF_SESSION_MAX_HOURS} hours. Sign in again.`);
   }
   if (staffUserId && sessionRow.staffUserId !== staffUserId) {
     throw new ApiError(400, "Selected staff session does not belong to staffUserId.");

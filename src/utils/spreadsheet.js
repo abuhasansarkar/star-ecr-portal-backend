@@ -3,6 +3,48 @@ import { parse as parseCsv } from "csv-parse/sync";
 import { ApiError } from "./ApiError.js";
 import { parseMoneyInputToDkk, MAX_PRICE_DKK } from "./pricing.js";
 
+/** An .xlsx file is a zip archive; these bounds keep a small upload from unpacking into gigabytes. */
+export const XLSX_MAX_UNPACKED_BYTES = 50 * 1024 * 1024;
+export const XLSX_MAX_ENTRIES = 2000;
+
+/**
+ * Reads the zip central directory before ExcelJS (and its unzip library) touches the file, and
+ * refuses archives that would unpack too large, hold too many files, use ZIP64 or have file names
+ * that climb out of the archive ("../"). Throws a 400 ApiError.
+ */
+export function assertSafeXlsxArchive(buffer) {
+  const bad = (why) => new ApiError(400, `Failed to read Excel (.xlsx) file: ${why}`);
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22) throw bad("the file is empty or not a workbook.");
+  // End of central directory: signature 0x06054b50, within the last 64 KiB + 22 bytes.
+  let eocd = -1;
+  for (let i = buffer.length - 22; i >= Math.max(0, buffer.length - 65557); i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw bad("it is not a valid .xlsx workbook.");
+  const entries = buffer.readUInt16LE(eocd + 10);
+  const dirOffset = buffer.readUInt32LE(eocd + 16);
+  if (entries === 0xffff || dirOffset === 0xffffffff) throw bad("ZIP64 workbooks are not supported.");
+  if (entries > XLSX_MAX_ENTRIES) throw bad("the workbook contains too many parts.");
+  let pos = dirOffset;
+  let total = 0;
+  for (let n = 0; n < entries; n++) {
+    if (pos + 46 > buffer.length || buffer.readUInt32LE(pos) !== 0x02014b50) throw bad("the workbook is damaged.");
+    const unpacked = buffer.readUInt32LE(pos + 24);
+    const nameLen = buffer.readUInt16LE(pos + 28);
+    const extraLen = buffer.readUInt16LE(pos + 30);
+    const commentLen = buffer.readUInt16LE(pos + 32);
+    const name = buffer.toString("utf8", pos + 46, pos + 46 + nameLen);
+    if (unpacked === 0xffffffff) throw bad("ZIP64 workbooks are not supported.");
+    if (name.startsWith("/") || name.split(/[\\/]/).includes("..")) throw bad("the workbook contains unsafe file names.");
+    total += unpacked;
+    if (total > XLSX_MAX_UNPACKED_BYTES) throw bad("the workbook is too large when unpacked (max 50 MB).");
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+}
+
 export const MAX_IMPORT_ROWS = 2000;
 
 const HEADER_ALIASES = new Map([
@@ -250,6 +292,7 @@ export async function parseProductImportFile({ buffer, originalname }) {
   }
 
   if (ext === "xlsx") {
+    assertSafeXlsxArchive(buffer);
     const workbook = new ExcelJS.Workbook();
     try {
       await workbook.xlsx.load(buffer);

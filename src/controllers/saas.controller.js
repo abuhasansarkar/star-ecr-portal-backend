@@ -3,6 +3,7 @@ import { ApiError } from "../utils/ApiError.js";
 import { adjustStock, bulkUpdateStockSettings, listInventory, listStockMovements, updateStockSettings } from "../services/inventory.service.js";
 import {
   anonymizeCustomer,
+  exportCustomerData,
   changePoints,
   createCustomer,
   getCustomer,
@@ -45,7 +46,12 @@ const handle = (fn) => async (req, res, next) => {
 export const handleListInventory = handle(async (req, { query }) => [200, await listInventory(req.user.id, query), "Inventory"]);
 export const handleStockSettings = handle(async (req, { params, body }) => [200, await updateStockSettings(req.user.id, params.productId, body, actor(req)), "Stock settings saved"]);
 export const handleBulkStockSettings = handle(async (req, { body }) => [200, await bulkUpdateStockSettings(req.user.id, body, actor(req)), "Stock settings updated"]);
-export const handleAdjustStock = handle(async (req, { params, body }) => [201, await adjustStock(req.user.id, params.productId, body, actor(req)), "Stock updated"]);
+export const handleAdjustStock = handle(async (req, { params, body }) => {
+  // A supervisor records stock movements (and may note the buy price) but cannot change the
+  // catalog, so the product's purchase price is left as it is.
+  const input = req.teamRole === "supervisor" ? { ...body, updatePurchasePrice: false } : body;
+  return [201, await adjustStock(req.user.id, params.productId, input, actor(req)), "Stock updated"];
+});
 export const handleListMovements = handle(async (req, { query }) => [200, await listStockMovements(req.user.id, query), "Stock movements"]);
 
 /* Customers & loyalty */
@@ -53,6 +59,7 @@ export const handleListCustomers = handle(async (req, { query }) => [200, await 
 export const handleCreateCustomer = handle(async (req, { body }) => [201, await createCustomer(req.user.id, body, actor(req)), "Customer created"]);
 export const handleGetCustomer = handle(async (req, { params }) => [200, await getCustomer(req.user.id, params.id), "Customer"]);
 export const handleUpdateCustomer = handle(async (req, { params, body }) => [200, await updateCustomer(req.user.id, params.id, body, actor(req)), "Customer updated"]);
+export const handleExportCustomer = handle(async (req, { params }) => [200, await exportCustomerData(req.user.id, params.id, actor(req)), "Customer data"]);
 export const handleAnonymizeCustomer = handle(async (req, { params }) => [200, await anonymizeCustomer(req.user.id, params.id, actor(req)), "Customer data erased"]);
 export const handleChangePoints = handle(async (req, { params, body }) => {
   // A till must say which staff member is giving the reward, so their role can be checked.
@@ -69,7 +76,13 @@ export const handleReadAllNotifications = handle(async (req) => [200, await mark
 
 /* Merchant settings */
 export const handleGetMerchantSettings = handle(async (req) => [200, await getMerchantSettings(req.user.id), "Settings"]);
-export const handleUpdateMerchantSettings = handle(async (req, { body }) => [200, await updateMerchantSettings(req.user.id, body, actor(req)), "Settings saved"]);
+export const handleUpdateMerchantSettings = handle(async (req, { body }) => {
+  // Only the owner and administrators may change who has to use two-factor sign-in.
+  if (body.requireTeam2fa !== undefined && req.teamRole && req.teamRole !== "administrator") {
+    throw new ApiError(403, "Only the owner or an administrator can change the two-factor rule for the team.");
+  }
+  return [200, await updateMerchantSettings(req.user.id, body, actor(req)), "Settings saved"];
+});
 export const handleTestNotificationEmail = handle(async (req) => {
   const result = await sendTestNotificationEmail(req.user.id);
   return [200, result, result.delivered ? "Test email sent" : result.message];

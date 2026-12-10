@@ -3,6 +3,7 @@ import {
   handleAnonymizeCustomer,
   handleChangePoints,
   handleCreateCustomer,
+  handleExportCustomer,
   handleGetCustomer,
   handleListCustomers,
   handleUpdateCustomer,
@@ -19,6 +20,8 @@ router.use(requireAuth, requireCompletedMerchant);
 router.get("/", validate(listCustomersSchema), handleListCustomers);
 router.post("/", validate(createCustomerSchema), handleCreateCustomer);
 router.get("/:id", validate(customerIdSchema), handleGetCustomer);
+// GDPR access request: everything stored about the customer (portal only).
+router.get("/:id/export", rejectDevices, validate(customerIdSchema), handleExportCustomer);
 router.patch("/:id", rejectDevices, validate(updateCustomerSchema), handleUpdateCustomer);
 router.delete("/:id", rejectDevices, validate(customerIdSchema), handleAnonymizeCustomer);
 // Tills may give rewards / correct points for a signed-in staff member whose role has customerBalance.

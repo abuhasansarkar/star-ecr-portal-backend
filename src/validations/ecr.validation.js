@@ -26,6 +26,24 @@ const uuidParam = z.object({
   id: z.string().uuid("Invalid resource ID"),
 });
 
+/**
+ * A cashier PIN or password. Numeric PINs that anyone would try first are refused: one digit
+ * repeated (0000), a run up or down (1234, 4321) and a few well-known ones (1212, 2580).
+ */
+const COMMON_PINS = new Set(["1212", "2580", "0852", "1004", "6969"]);
+export function isWeakPin(value) {
+  if (!/^\d+$/.test(value)) return false;
+  if (/^(\d)\1+$/.test(value) || COMMON_PINS.has(value)) return true;
+  const digits = [...value].map(Number);
+  const steps = digits.slice(1).map((d, i) => d - digits[i]);
+  return steps.every((s) => s === 1) || steps.every((s) => s === -1);
+}
+const staffPinField = z
+  .string()
+  .min(4, "PIN or password must be at least 4 characters")
+  .max(100)
+  .refine((v) => !isWeakPin(v), "This PIN is too easy to guess (such as 0000 or 1234). Choose another.");
+
 export const ecrIdParamSchema = z.object({ params: uuidParam });
 
 // Branches
@@ -105,7 +123,7 @@ export const createStaffAccountSchema = z.object({
     branchId: z.string().uuid().nullable().optional(),
     roleId: z.string().uuid().nullable().optional(),
     username: z.string().trim().min(2).max(50),
-    password: z.string().min(4, "PIN or password must be at least 4 characters").max(100),
+    password: staffPinField,
     active: z.boolean().optional().default(true),
     ...staffScheduleFields,
   }).refine(scheduleRefine, scheduleRefineMsg),
@@ -118,7 +136,7 @@ export const updateStaffAccountSchema = z.object({
       branchId: z.string().uuid().nullable().optional(),
       roleId: z.string().uuid().nullable().optional(),
       username: z.string().trim().min(2).max(50).optional(),
-      password: z.string().min(4).max(100).optional(),
+      password: staffPinField.optional(),
       active: z.boolean().optional(),
       ...staffScheduleFields,
     })
@@ -176,6 +194,9 @@ export const closeShiftSchema = z.object({
   params: uuidParam,
   body: z.object({
     closingCashCounted: moneyField,
+    /** From a till: the signed-in cashier's session (the server takes the staff member from it). */
+    staffSessionId: z.string().uuid().nullable().optional(),
+    staffUserId: z.string().uuid().nullable().optional(),
   }),
 });
 

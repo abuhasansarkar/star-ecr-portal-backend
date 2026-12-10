@@ -9,8 +9,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      # Set POSTGRES_PASSWORD in the environment (or a .env next to this file) on any shared server.
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      # Required: set POSTGRES_PASSWORD in the environment or in the .env next to this file.
+      # There is no default, so a server can never start with the well-known password "postgres".
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/.env (see .env.production.example)}
       POSTGRES_DB: ${POSTGRES_DB:-starpay}
     ports:
       # Bound to localhost only: the database is never reachable from outside the host.
@@ -41,7 +42,7 @@ services:
     environment:
       PORT: 5000
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-starpay}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/.env}@postgres:5432/${POSTGRES_DB:-starpay}
       SAFT_STORAGE_DIR: /app/storage/saft-exports
     volumes:
       - starpay_saft_exports:/app/storage/saft-exports

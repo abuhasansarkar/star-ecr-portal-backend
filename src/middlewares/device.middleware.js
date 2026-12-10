@@ -1,5 +1,6 @@
 import { ApiError } from "../utils/ApiError.js";
 import { authenticateDeviceToken, DEVICE_TOKEN_PREFIX } from "../services/device.service.js";
+import { resolveDeviceStaffSession } from "../services/branch.service.js";
 
 const UUID = "[0-9a-fA-F-]{36}";
 
@@ -42,6 +43,22 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/reports\/x$/],
   ["POST", /^\/reports\/z$/],
 ];
+
+/**
+ * Device calls that move money or points: a cashier must be signed in on this till
+ * (staffSessionId), and the staff member is taken from that session, never from the request.
+ */
+const STAFF_SESSION_REQUIRED = [
+  ["POST", /^\/transactions$/],
+  ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
+  ["POST", new RegExp(`^/shifts/${UUID}/close$`)],
+  ["POST", new RegExp(`^/customers/${UUID}/points$`)],
+];
+
+function needsStaffSession(method, path) {
+  const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  return STAFF_SESSION_REQUIRED.some(([m, re]) => m === method && re.test(normalized));
+}
 
 function isAllowedForDevice(method, path) {
   const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
@@ -92,6 +109,13 @@ export async function deviceAuth(req, res, next) {
     req.device = ctx.device;
     req.session = null;
     bindToRegister(req);
+    if (needsStaffSession(req.method, req.path)) {
+      if (!req.body || typeof req.body !== "object") req.body = {};
+      const staff = await resolveDeviceStaffSession(ctx.merchant.id, ctx.device.registerId, req.body.staffSessionId);
+      req.body.staffUserId = staff.staffUserId;
+      req.body.staffSessionId = staff.staffSessionId;
+      req.staffSession = staff;
+    }
     return next();
   } catch (error) {
     return next(error);

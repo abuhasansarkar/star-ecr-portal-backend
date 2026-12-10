@@ -232,7 +232,7 @@ async function runTests() {
     const rejectSignup = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify({ acceptedTerms: true,
         email: `unauthorized_${ts}@domain.com`,
         password: "SecurePassword123!",
         name: "Unauthorized Merchant",
@@ -249,7 +249,7 @@ async function runTests() {
     const cryptoSignup = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify({ acceptedTerms: true,
         email: uniqueCryptoEmail,
         password: "CryptoPassword123!",
         name: "Crypto Merchant Lead",
@@ -265,7 +265,7 @@ async function runTests() {
     const dissolvedSignup = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify({ acceptedTerms: true,
         email: `dissolved_${ts}@example.com`,
         password: "Password123!",
         name: "Dissolved Tester",
@@ -291,7 +291,7 @@ async function runTests() {
     const stdSignup = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify({ acceptedTerms: true,
         email: standardEmail,
         password: "StandardPassword123!",
         name: "Mads Hansen",
@@ -307,12 +307,14 @@ async function runTests() {
       stdSignup.success && stdSignup.data.user.email === standardEmail,
       "Standard Merchant Signup with Company & Address Data"
     );
+    const terms = await executeQuery(`SELECT "termsAcceptedAt", "termsVersion" FROM "user" WHERE LOWER(email) = $1`, [standardEmail.toLowerCase()]);
+    assert(terms.rows[0]?.termsAcceptedAt && terms.rows[0]?.termsVersion, "Signup stores when and which version of the terms was accepted");
 
     // 12. Duplicate CVR rejected with 409 and check-cvr hides companyName
     const dupCvrRes = await fetch(`${BASE_URL}/api/v1/auth/signup-merchant`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify({ acceptedTerms: true,
         email: `dup_cvr_${ts}@example.com`,
         password: "StandardPassword123!",
         name: "Duplicate User",

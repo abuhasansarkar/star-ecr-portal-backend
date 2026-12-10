@@ -124,6 +124,9 @@ export const env = {
     ? Math.max(0, Number(process.env.BILLING_TRIAL_DAYS))
     : 30,
   BILLING_PAYMENT_TERMS_DAYS: Number(process.env.BILLING_PAYMENT_TERMS_DAYS) || 14,
+  // Version label of the terms of service / privacy policy shown at signup; stored with each
+  // merchant's acceptance. Change it whenever the published terms change.
+  TERMS_VERSION: (process.env.TERMS_VERSION || "draft-2026-12").trim().slice(0, 40),
   // Monthly plan prices, DKK excl. VAT. Changing them affects new invoices and renewals only.
   BILLING_PRICE_STARTER_ORE: planPriceOre("BILLING_PRICE_STARTER", 14900),
   BILLING_PRICE_BUSINESS_ORE: planPriceOre("BILLING_PRICE_BUSINESS", 34900),

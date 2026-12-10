@@ -8,7 +8,7 @@ import { LOW_MARGIN_THRESHOLD_PCT } from "../utils/pricing.js";
 export const NOTIFICATION_GROUPS = {
   stock: ["low_stock", "out_of_stock"],
   cash: ["shift_difference"],
-  registers: ["register_offline"],
+  registers: ["register_offline", "device_inactive"],
   billing: ["trial_ending", "trial_expired", "invoice_issued", "invoice_overdue"],
   margin: ["low_margin"],
 };
@@ -31,8 +31,28 @@ function serialize(row, ownerEmail) {
     notificationEmails: chosen ?? (ownerEmail ? [ownerEmail] : []),
     usesOwnerEmail: chosen === null && Boolean(ownerEmail),
     emailGroups: Object.fromEntries(NOTIFICATION_GROUP_KEYS.map((g) => [g, !muted.includes(g)])),
+    requireTeam2fa: row?.requireTeam2fa ?? false,
+    blockOtherBranchLogin: row?.blockOtherBranchLogin ?? false,
     updatedAt: row?.updatedAt ?? null,
   };
+}
+
+const auditView = (v) => ({
+  lowMarginPct: v.lowMarginPct,
+  notificationEmails: v.notificationEmails,
+  emailGroups: v.emailGroups,
+  requireTeam2fa: v.requireTeam2fa,
+  blockOtherBranchLogin: v.blockOtherBranchLogin,
+});
+
+/** Security switches read on every request / cashier login. Cheap: one primary-key lookup. */
+export async function getSecuritySettings(merchantId, executor = db) {
+  const [row] = await executor
+    .select({ requireTeam2fa: merchantSettings.requireTeam2fa, blockOtherBranchLogin: merchantSettings.blockOtherBranchLogin })
+    .from(merchantSettings)
+    .where(eq(merchantSettings.merchantId, merchantId))
+    .limit(1);
+  return { requireTeam2fa: row?.requireTeam2fa ?? false, blockOtherBranchLogin: row?.blockOtherBranchLogin ?? false };
 }
 
 async function loadRow(executor, merchantId) {
@@ -73,6 +93,8 @@ export async function updateMerchantSettings(merchantId, patch, actorUserId = me
     const ownerEmail = await ownerEmailOf(tx, merchantId);
     const values = {};
     if (patch.lowMarginPct !== undefined) values.lowMarginPct = patch.lowMarginPct;
+    if (patch.requireTeam2fa !== undefined) values.requireTeam2fa = patch.requireTeam2fa;
+    if (patch.blockOtherBranchLogin !== undefined) values.blockOtherBranchLogin = patch.blockOtherBranchLogin;
     if (patch.notificationEmails !== undefined) {
       const unique = [...new Set(patch.notificationEmails.map((e) => e.trim().toLowerCase()))];
       values.notificationEmails = unique;
@@ -96,8 +118,8 @@ export async function updateMerchantSettings(merchantId, patch, actorUserId = me
       entityType: "merchant_settings",
       entityId: merchantId,
       action: before ? "update" : "create",
-      oldValues: { lowMarginPct: oldView.lowMarginPct, notificationEmails: oldView.notificationEmails, emailGroups: oldView.emailGroups },
-      newValues: { lowMarginPct: newView.lowMarginPct, notificationEmails: newView.notificationEmails, emailGroups: newView.emailGroups },
+      oldValues: auditView(oldView),
+      newValues: auditView(newView),
     });
     return newView;
   });

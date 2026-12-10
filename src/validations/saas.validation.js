@@ -126,7 +126,9 @@ export const changePointsSchema = z.object({
     // Redeem: optional, the reward always costs exactly the reward threshold.
     points: z.coerce.number().int().min(-1000000).max(1000000).optional(),
     reason: z.string().trim().max(200).optional(),
-    /** Set by tills: the signed-in staff member, whose role needs the customerBalance right. */
+    /** Set by tills: the signed-in staff member's session; the server takes staffUserId from it. */
+    staffSessionId: z.string().uuid().optional(),
+    /** The staff member whose role needs the customerBalance right (a till's value is replaced by its session's). */
     staffUserId: z.string().uuid().optional(),
   }),
 });
@@ -178,6 +180,10 @@ export const merchantSettingsSchema = z.object({
         })
         .strict()
         .optional(),
+      /** Team members must set up two-factor sign-in (owner and administrators only). */
+      requireTeam2fa: z.boolean().optional(),
+      /** Refuse cashier PIN login on a register in another branch (otherwise only a warning). */
+      blockOtherBranchLogin: z.boolean().optional(),
     })
     .strict()
     .refine((b) => Object.keys(b).length > 0, { message: "Nothing to update" }),

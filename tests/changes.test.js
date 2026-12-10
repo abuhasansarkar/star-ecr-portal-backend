@@ -244,8 +244,8 @@ async function run() {
     assert(cashierPerms.sale === true && cashierPerms.customerBalance === false && cashierPerms.fullControl === false, "the default cashier role does not get the new rights", JSON.stringify(cashierPerms));
     const bossRole = await api("POST", "/api/v1/staff/roles", { name: `ejer ${stamp}`, permissionsBlob: JSON.stringify({ fullControl: true }) });
     const cashierRoleId = roles.json?.data?.find((r) => r.name === "cashier")?.id;
-    const cashierStaff = await api("POST", "/api/v1/staff", { username: `kasse${stamp}`, password: "1234", roleId: cashierRoleId });
-    const bossStaff = await api("POST", "/api/v1/staff", { username: `chef${stamp}`, password: "4321", roleId: bossRole.json?.data?.id });
+    const cashierStaff = await api("POST", "/api/v1/staff", { username: `kasse${stamp}`, password: "2486", roleId: cashierRoleId });
+    const bossStaff = await api("POST", "/api/v1/staff", { username: `chef${stamp}`, password: "7314", roleId: bossRole.json?.data?.id });
     assert(cashierStaff.status === 201 && bossStaff.status === 201, "staff accounts are created", j(bossStaff));
     const kunde = await api("POST", "/api/v1/customers", { name: "Point Kunde" });
     const kundeId = kunde.json?.data?.id;
@@ -269,16 +269,48 @@ async function run() {
       });
       return { status: res.status, json: await res.json().catch(() => null) };
     };
-    const tillNoStaff = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse" });
-    assert(tillNoStaff.status === 403, "a till must name the staff member who changes points", j(tillNoStaff));
-    const tillBoss = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse", staffUserId: bossStaff.json?.data?.id });
-    assert(tillBoss.status === 201 && tillBoss.json?.data?.customer?.pointsBalance === 15, "a till changes points for a staff member with the right", j(tillBoss));
+    const tillNoStaff = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse", staffUserId: bossStaff.json?.data?.id });
+    assert(tillNoStaff.status === 403 && tillNoStaff.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "a till must have a signed-in cashier; naming a staffUserId is not enough", j(tillNoStaff));
+    const bossOnTill = await till("POST", "/api/v1/staff/sessions/login", { username: `chef${stamp}`, password: "7314" });
+    const cashierOnTill = await till("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "2486" });
+    const bossSession = bossOnTill.json?.data?.session?.id;
+    const cashierSession = cashierOnTill.json?.data?.session?.id;
+    assert(bossSession && cashierSession, "staff sign in on the till", j(bossOnTill));
+    const tillBoss = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse", staffSessionId: bossSession, staffUserId: cashierStaff.json?.data?.id });
+    assert(tillBoss.status === 201 && tillBoss.json?.data?.customer?.pointsBalance === 15, "a till changes points for the signed-in staff member with the right", j(tillBoss));
+    const spoof = await till("POST", `/api/v1/customers/${kundeId}/points`, { kind: "adjust", points: 5, reason: "Kasse", staffSessionId: cashierSession, staffUserId: bossStaff.json?.data?.id });
+    assert(spoof.status === 403 && /customerBalance/.test(spoof.json?.message || ""), "R1: the till's staffUserId is ignored; the cashier's own role decides", j(spoof));
+
+    // ================= Review R1/R2: till sales need a live cashier session =================
+    const tillSaleBody = (extra) => ({ lines: [{ productName: "Kaffe", quantity: 1, unitPrice: 25, vatRate: 25, isTaxInclusive: true }], payments: [{ paymentMethodCode: "CASH", amount: 25 }], ...extra });
+    const saleNoSession = await till("POST", "/api/v1/transactions", tillSaleBody({ staffUserId: bossStaff.json?.data?.id }));
+    assert(saleNoSession.status === 403 && saleNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "R1: a till sale without a cashier session is refused", j(saleNoSession));
+    const saleOk = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: cashierSession, staffUserId: bossStaff.json?.data?.id }));
+    assert(saleOk.status === 201 && saleOk.json?.data?.staffUserId === cashierStaff.json?.data?.id, "R1: a till sale is recorded on the signed-in cashier, whatever staffUserId says", j(saleOk));
+    const refundNoSession = await till("POST", `/api/v1/transactions/${saleOk.json?.data?.id}/refund`, {});
+    assert(refundNoSession.status === 403 && refundNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "R1: a till refund without a cashier session is refused", j(refundNoSession));
+    const portalSession = await api("POST", "/api/v1/staff/sessions/login", { username: `chef${stamp}`, password: "7314" });
+    const otherRegister = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: portalSession.json?.data?.session?.id }));
+    assert(otherRegister.status === 403 && otherRegister.json?.errors?.[0]?.code === "STAFF_SESSION_OTHER_REGISTER", "R1: a session from another register (or the portal) cannot be used on this till", j(otherRegister));
+    await executeQuery(`UPDATE pos_staff_sessions SET login_time = NOW() - INTERVAL '13 hours' WHERE id = $1`, [bossSession]);
+    const oldSession = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: bossSession }));
+    assert(oldSession.status === 401 && oldSession.json?.errors?.[0]?.code === "STAFF_SESSION_EXPIRED", "R2: a cashier session older than 12 hours is refused", j(oldSession));
+    const [{ logout_time: autoClosed }] = (await executeQuery(`SELECT logout_time FROM pos_staff_sessions WHERE id = $1`, [bossSession])).rows;
+    assert(autoClosed, "R2: the expired session is closed (and logged as a logout)");
+    const activeList = await api("GET", "/api/v1/staff/sessions?activeOnly=true");
+    assert(!(activeList.json?.data ?? []).some((r) => r.id === bossSession), "R2: an expired session is not listed as signed in", j(activeList));
+    const ended = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: bossSession }));
+    assert(ended.status === 409 && ended.json?.errors?.[0]?.code === "STAFF_SESSION_ENDED", "a logged-out session is refused", j(ended));
+    const offNow = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: 1 << ((copenhagenClock().day + 3) % 7) });
+    const outsideHours = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: cashierSession }));
+    assert(offNow.status === 200 && outsideHours.status === 403 && outsideHours.json?.errors?.[0]?.code === "STAFF_OUTSIDE_HOURS", "R2: allowed days and hours are checked again on every sale, not only at login", j(outsideHours));
+    await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: 127 });
 
     // ================= Item 19: staff expiry and allowed hours =================
     const yesterday = new Date(Date.now() - 86_400_000).toLocaleDateString("en-CA", { timeZone: "Europe/Copenhagen" });
-    const expiredStaff = await api("POST", "/api/v1/staff", { username: `gl${stamp}`, password: "5555", roleId: cashierRoleId, expiresAt: yesterday });
+    const expiredStaff = await api("POST", "/api/v1/staff", { username: `gl${stamp}`, password: "5827", roleId: cashierRoleId, expiresAt: yesterday });
     assert(expiredStaff.status === 201 && expiredStaff.json?.data?.expiresAt, "a staff account can be given an end date", j(expiredStaff));
-    const expLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `gl${stamp}`, password: "5555" });
+    const expLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `gl${stamp}`, password: "5827" });
     assert(expLogin.status === 403 && /expired on \d{2}\.\d{2}\.\d{4}/.test(expLogin.json?.message || ""), "an expired account cannot log in, with the date in the message", j(expLogin));
     const expWrongPin = await api("POST", "/api/v1/staff/sessions/login", { username: `gl${stamp}`, password: "0000" });
     assert(expWrongPin.status === 401, "a wrong PIN still gets the generic message (nothing revealed)");
@@ -289,15 +321,15 @@ async function run() {
     const notToday = 1 << ((todayIdx + 3) % 7);
     const offDay = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: notToday });
     assert(offDay.status === 200 && offDay.json?.data?.loginDays === notToday, "allowed login days are saved");
-    const offLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "1234" });
+    const offLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "2486" });
     assert(offLogin.status === 403 && /may not log in at this time \(/.test(offLogin.json?.message || ""), "login outside the allowed days is refused with the schedule", j(offLogin));
     const allDay = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginDays: 127, loginFrom: "00:00", loginTo: "23:59" });
     assert(allDay.status === 200 && allDay.json?.data?.loginDays === null && allDay.json?.data?.loginFrom === "00:00", "every day is stored as no day limit; hours are saved", j(allDay));
-    const okLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "1234" });
+    const okLogin = await api("POST", "/api/v1/staff/sessions/login", { username: `kasse${stamp}`, password: "2486" });
     assert(okLogin.status === 200 || okLogin.status === 201, "login inside the allowed hours works", j(okLogin));
     const halfWindow = await api("PATCH", `/api/v1/staff/${cashierStaff.json?.data?.id}`, { loginFrom: "08:00" });
     assert(halfWindow.status === 400, "a from-time without a to-time is rejected");
-    const badTime = await api("POST", "/api/v1/staff", { username: `bt${stamp}`, password: "1111", loginFrom: "25:00", loginTo: "26:00" });
+    const badTime = await api("POST", "/api/v1/staff", { username: `bt${stamp}`, password: "3816", loginFrom: "25:00", loginTo: "26:00" });
     assert(badTime.status === 400, "an impossible time is rejected");
 
     // ================= Item 19a: test cashier login explains every outcome =================
@@ -326,10 +358,10 @@ async function run() {
     const locked = await login(`laas${stamp}`, "8642");
     assert(lockStaff.status === 201 && locked.status === 429 && codeOf(locked) === "STAFF_LOCKED" && new Date(locked.json.errors[0].lockedUntil).getTime() > Date.now(),
       "after 5 wrong PINs the account is locked, with the time it opens again", JSON.stringify([locked.status, locked.json?.errors]));
-    const noReg = await login(`kasse${stamp}`, "1234", "00000000-0000-4000-8000-000000000000");
+    const noReg = await login(`kasse${stamp}`, "2486", "00000000-0000-4000-8000-000000000000");
     assert(noReg.status === 404 && codeOf(noReg) === "REGISTER_NOT_FOUND", "an unknown register is named", j(noReg));
     await executeQuery(`UPDATE pos_registers SET last_heartbeat_at = NOW() - INTERVAL '2 hours' WHERE id = $1`, [paired.data?.register?.id]);
-    const onTill = await login(`kasse${stamp}`, "1234", paired.data?.register?.id);
+    const onTill = await login(`kasse${stamp}`, "2486", paired.data?.register?.id);
     const d = onTill.json?.data;
     assert(
       onTill.status === 200 && d?.role?.name === "cashier" && JSON.stringify(d.role.rights) === JSON.stringify(["sale", "shiftClose"]) &&
@@ -386,6 +418,11 @@ async function run() {
       ["accountant", "GET", "/team", false],
       ["administrator", "PATCH", "/auth/me", false],
       ["manager", "POST", "/products", true],
+      ["manager", "PUT", "/products/x/links", true], // R3: linked products
+      ["manager", "PATCH", "/inventory/bulk", true],
+      ["supervisor", "POST", "/inventory/x/movements", true],
+      ["supervisor", "PATCH", "/inventory/x", false], // R4: stock settings are for managers and up
+      ["supervisor", "PATCH", "/inventory/bulk", false],
       ["manager", "POST", "/shifts/open", true],
       ["manager", "POST", "/payments/intents", true],
       ["manager", "PATCH", "/taxes/x", true],

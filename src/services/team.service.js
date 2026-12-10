@@ -44,6 +44,7 @@ const ROLE_RULES = {
     // Manager: runs the shop - catalog, sales, refunds, shifts, staff, devices, reports
     ["GET", /./], // all reads
     ["POST", /^\/products/],
+    ["PUT", /^\/products/], // linked products (deposit / bottle)
     ["PATCH", /^\/products/],
     ["DELETE", /^\/products/],
     ["POST", /^\/categories/],
@@ -80,8 +81,9 @@ const ROLE_RULES = {
     // Supervisor: operations - sales, shifts, refunds, stock movements, customers & points, X/Z, notifications, all reads
     ["GET", /./], // all reads
     ["POST", /^\/transactions/],
-    ["POST", /^\/inventory/],
-    ["PATCH", /^\/inventory/],
+    // Stock movements only. Stock settings (PATCH /inventory) and changing a product's purchase
+    // price on goods received are for managers and up (see handleAdjustStock).
+    ["POST", /^\/inventory\/[^/]+\/movements$/],
     ["GET", /^\/customers/],
     ["PATCH", /^\/customers/],
     ["POST", /^\/customers\//], // points endpoints

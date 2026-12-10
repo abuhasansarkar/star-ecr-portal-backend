@@ -23,6 +23,7 @@ import { dkkToOre, oreToDkk } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
 import { appendJournalEvent } from "../utils/journal.js";
 import { recordConfigAudit } from "../utils/audit.js";
+import { getSecuritySettings } from "./settings.service.js";
 
 function hashStaffPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -360,6 +361,78 @@ export async function assertStaffRolePermission(executor, merchantId, staffUserI
   }
 }
 
+/** A cashier's till session ends by itself this long after login, even if the till never logs out. */
+export const STAFF_SESSION_MAX_HOURS = 12;
+
+/** True when a pos_staff_sessions row is older than STAFF_SESSION_MAX_HOURS. */
+export function isStaffSessionExpired(sessionRow, now = Date.now()) {
+  const started = sessionRow?.loginTime ? new Date(sessionRow.loginTime).getTime() : NaN;
+  return Number.isFinite(started) && now - started > STAFF_SESSION_MAX_HOURS * 60 * 60 * 1000;
+}
+
+/**
+ * For sales, refunds, shift close and points sent by a paired till: the cashier must be signed in on
+ * this register. Returns the session's own staff member, so whatever staffUserId the till sent is
+ * never trusted. Each refusal carries a code in `errors[0].code`:
+ *   STAFF_SESSION_REQUIRED (403)        no staffSessionId sent
+ *   STAFF_SESSION_NOT_FOUND (404)       not this merchant's session
+ *   STAFF_SESSION_ENDED (409)           the cashier already logged out
+ *   STAFF_SESSION_OTHER_REGISTER (403)  signed in on another register
+ *   STAFF_SESSION_EXPIRED (401)         older than STAFF_SESSION_MAX_HOURS (the session is closed)
+ *   STAFF_INACTIVE / STAFF_EXPIRED / STAFF_OUTSIDE_HOURS (403)  the account may no longer work now
+ */
+export async function resolveDeviceStaffSession(merchantId, deviceId, staffSessionId) {
+  const refuse = (status, message, code, extra = {}) => new ApiError(status, message, [{ code, ...extra }]);
+  if (!staffSessionId) {
+    throw refuse(403, "Sign in a staff member on the till first (staffSessionId is required).", "STAFF_SESSION_REQUIRED");
+  }
+  const [row] = await db
+    .select({ session: posStaffSessions, staff: posStaffAccounts })
+    .from(posStaffSessions)
+    .innerJoin(posStaffAccounts, eq(posStaffSessions.staffUserId, posStaffAccounts.id))
+    .where(and(eq(posStaffSessions.id, staffSessionId), eq(posStaffSessions.merchantId, merchantId)))
+    .limit(1);
+  if (!row) throw refuse(404, "Selected staff session does not exist for this merchant.", "STAFF_SESSION_NOT_FOUND");
+  const { session, staff } = row;
+  if (session.logoutTime) throw refuse(409, "This staff session has ended. Sign in again on the till.", "STAFF_SESSION_ENDED");
+  if (deviceId && session.deviceId !== deviceId) {
+    throw refuse(403, "This staff session belongs to a different POS register. Sign in on this till.", "STAFF_SESSION_OTHER_REGISTER");
+  }
+  if (isStaffSessionExpired(session)) {
+    await db.transaction(async (tx) => {
+      const [closed] = await tx
+        .update(posStaffSessions)
+        .set({ logoutTime: new Date() })
+        .where(and(eq(posStaffSessions.id, session.id), isNull(posStaffSessions.logoutTime)))
+        .returning();
+      if (closed) {
+        await appendJournalEvent(tx, {
+          merchantId,
+          branchId: staff.branchId,
+          deviceId: closed.deviceId,
+          staffUserId: closed.staffUserId,
+          staffSessionId: closed.id,
+          eventType: "STAFF_LOGOUT",
+          data: { sessionId: closed.id, reason: "expired" },
+        });
+      }
+    });
+    throw refuse(401, `The staff session expired after ${STAFF_SESSION_MAX_HOURS} hours. Sign in again on the till.`, "STAFF_SESSION_EXPIRED");
+  }
+  if (!staff.active) throw refuse(403, `The staff account ${staff.username} is switched off.`, "STAFF_INACTIVE");
+  if (isExpired(staff)) {
+    throw refuse(403, `This staff account expired on ${formatExpiryDay(staff.expiresAt)}.`, "STAFF_EXPIRED", { expiresAt: staff.expiresAt });
+  }
+  if (!isWithinSchedule(staff)) {
+    throw refuse(403, `${staff.username} may not work at this time (${describeSchedule(staff)}, Danish time).`, "STAFF_OUTSIDE_HOURS", {
+      loginDays: staff.loginDays,
+      loginFrom: staff.loginFrom,
+      loginTo: staff.loginTo,
+    });
+  }
+  return { staffUserId: staff.id, staffSessionId: session.id };
+}
+
 /** Rights a role's permission blob grants, in POS_PERMISSION_KEYS order (fullControl expands to all). */
 function grantedKeys(permissionsBlob) {
   let perms = null;
@@ -382,12 +455,13 @@ const REGISTER_OFFLINE_MS = 10 * 60 * 1000;
  *   STAFF_EXPIRED (403)          right PIN, past the end date; `expiresAt`
  *   STAFF_OUTSIDE_HOURS (403)    right PIN, outside allowed days/hours; `loginDays`, `loginFrom`, `loginTo`
  *   REGISTER_NOT_FOUND (404)     the chosen register is not this merchant's
+ *   STAFF_OTHER_BRANCH (403)     register in another branch, and the owner blocks that
  * Who-is-it details (inactive, expired, hours) are only given after a correct PIN, so they reveal
  * nothing to someone guessing. On success the response also describes the role's rights and the
  * register, with `warnings` for things that will stop the cashier at the till (no role, no sale right,
  * register in another branch, register offline).
  */
-export async function loginStaffSession(merchantId, { username, password, deviceId = null }) {
+export async function loginStaffSession(merchantId, { username, password, deviceId = null, source = "till" }) {
   const cleanUser = username.trim().toLowerCase();
   const refuse = (status, message, code, extra = {}) => new ApiError(status, message, [{ code, ...extra }]);
 
@@ -447,7 +521,13 @@ export async function loginStaffSession(merchantId, { username, password, device
   const warnings = [];
   if (!role) warnings.push("NO_ROLE");
   else if (!rights.includes("sale")) warnings.push("NO_SALE_RIGHT");
-  if (register && staff.branchId && register.branchId && register.branchId !== staff.branchId) warnings.push("REGISTER_OTHER_BRANCH");
+  if (register && staff.branchId && register.branchId && register.branchId !== staff.branchId) {
+    // The owner can turn this warning into a refusal (Settings: "Cashiers only on their own branch").
+    if ((await getSecuritySettings(merchantId)).blockOtherBranchLogin) {
+      throw refuse(403, `${staff.username} belongs to another branch and may not log in on this register.`, "STAFF_OTHER_BRANCH");
+    }
+    warnings.push("REGISTER_OTHER_BRANCH");
+  }
   if (register && (!register.lastHeartbeatAt || Date.now() - new Date(register.lastHeartbeatAt).getTime() > REGISTER_OFFLINE_MS)) warnings.push("REGISTER_OFFLINE");
 
   return db.transaction(async (tx) => {
@@ -470,7 +550,8 @@ export async function loginStaffSession(merchantId, { username, password, device
       staffUserId: staff.id,
       staffSessionId: sessionRow.id,
       eventType: "STAFF_LOGIN",
-      data: { username: staff.username },
+      // source "portal" = a test from the portal's "Test cashier login", not a cashier at a till.
+      data: { username: staff.username, source },
     });
 
     return {
@@ -483,7 +564,7 @@ export async function loginStaffSession(merchantId, { username, password, device
   });
 }
 
-export async function logoutStaffSession(merchantId, sessionId) {
+export async function logoutStaffSession(merchantId, sessionId, { source = "till" } = {}) {
   return db.transaction(async (tx) => {
     const [updated] = await tx
       .update(posStaffSessions)
@@ -505,7 +586,7 @@ export async function logoutStaffSession(merchantId, sessionId) {
       staffUserId: updated.staffUserId,
       staffSessionId: updated.id,
       eventType: "STAFF_LOGOUT",
-      data: { sessionId: updated.id },
+      data: { sessionId: updated.id, source },
     });
 
     return updated;
@@ -514,10 +595,15 @@ export async function logoutStaffSession(merchantId, sessionId) {
 
 export async function listStaffSessions(merchantId, { activeOnly = false } = {}) {
   const whereClause = activeOnly
-    ? and(eq(posStaffSessions.merchantId, merchantId), isNull(posStaffSessions.logoutTime))
+    ? and(
+        eq(posStaffSessions.merchantId, merchantId),
+        isNull(posStaffSessions.logoutTime),
+        // Sessions past STAFF_SESSION_MAX_HOURS no longer count as signed in.
+        sql`${posStaffSessions.loginTime} > NOW() - make_interval(hours => ${STAFF_SESSION_MAX_HOURS})`
+      )
     : eq(posStaffSessions.merchantId, merchantId);
 
-  return db
+  const rows = await db
     .select({
       id: posStaffSessions.id,
       merchantId: posStaffSessions.merchantId,
@@ -532,6 +618,7 @@ export async function listStaffSessions(merchantId, { activeOnly = false } = {})
     .where(whereClause)
     .orderBy(desc(posStaffSessions.loginTime))
     .limit(100);
+  return rows.map((r) => ({ ...r, expired: !r.logoutTime && isStaffSessionExpired(r) }));
 }
 
 // ---------------- Payment Methods ----------------
@@ -702,7 +789,7 @@ export async function openShift(merchantId, payload) {
   });
 }
 
-export async function closeShift(merchantId, shiftId, { closingCashCounted, deviceId = null }) {
+export async function closeShift(merchantId, shiftId, { closingCashCounted, deviceId = null, staffUserId = null }) {
   return db.transaction(async (tx) => {
     const [existing] = await tx
       .select()
@@ -718,7 +805,8 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
       throw new ApiError(403, "This shift belongs to another register.");
     }
 
-    await assertStaffRolePermission(tx, merchantId, existing.staffUserId, "shiftClose");
+    // From a till: the signed-in cashier closing it. From the portal: the staff member who opened it.
+    await assertStaffRolePermission(tx, merchantId, staffUserId ?? existing.staffUserId, "shiftClose");
 
     const cashRow = await tx
       .select({

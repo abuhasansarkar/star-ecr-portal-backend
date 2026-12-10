@@ -112,7 +112,20 @@ async function run() {
     const hb = await pos("POST", "/api/v1/registers/heartbeat", { terminalId: "SPOOFED", status: "online", lastSyncedVersion: 3, pendingQueueCount: 0 });
     assert(hb.status === 200 && hb.json?.data?.terminalId === `T-${stamp}`, "heartbeat is pinned to the device's own terminal id", JSON.stringify(hb.json?.data?.terminalId));
 
+    // Till sales, refunds and shift close need a cashier signed in on this till (review R1).
+    const roles = await portal("GET", "/api/v1/staff/roles");
+    const cashierRoleId = roles.json?.data?.find((r) => r.name === "cashier")?.id;
+    const managerRoleId = roles.json?.data?.find((r) => r.name === "manager")?.id;
+    await portal("POST", "/api/v1/staff", { username: `dk${stamp}`, password: "1357", roleId: cashierRoleId });
+    await portal("POST", "/api/v1/staff", { username: `dm${stamp}`, password: "9753", roleId: managerRoleId });
+    const cashierLogin = await pos("POST", "/api/v1/staff/sessions/login", { username: `dk${stamp}`, password: "1357" });
+    const managerLogin = await pos("POST", "/api/v1/staff/sessions/login", { username: `dm${stamp}`, password: "9753" });
+    const cashierSession = cashierLogin.json?.data?.session?.id;
+    const managerSession = managerLogin.json?.data?.session?.id;
+    assert(cashierSession && managerSession && cashierLogin.json?.data?.session?.deviceId === registerId, "cashiers sign in on the till's own register", JSON.stringify([cashierLogin.status, cashierLogin.json?.message]));
+
     const sale = await pos("POST", "/api/v1/transactions", {
+      staffSessionId: cashierSession,
       deviceId: "00000000-0000-4000-8000-000000000000", branchId,
       lines: [{ productId: product.json.data.id, quantity: 2 }],
       payments: [{ paymentMethodCode: "CARD", amount: 50 }],
@@ -141,11 +154,13 @@ async function run() {
 
     // Shift opened on another register cannot be closed by this device
     const otherShift = await portal("POST", "/api/v1/shifts/open", { branchId, openingFloat: 100 });
-    const closeOther = await pos("POST", `/api/v1/shifts/${otherShift.json?.data?.id}/close`, { closingCashCounted: 100 });
+    const closeOther = await pos("POST", `/api/v1/shifts/${otherShift.json?.data?.id}/close`, { closingCashCounted: 100, staffSessionId: managerSession });
     assert(otherShift.status === 201 && closeOther.status === 403, "device cannot close a shift of another register", JSON.stringify([otherShift.status, otherShift.json?.message, closeOther.status]));
     const ownShift = await pos("POST", "/api/v1/shifts/open", { branchId, openingFloat: 200 });
     assert(ownShift.status === 201 && ownShift.json?.data?.deviceId === registerId, "device opens shifts on its own register", JSON.stringify([ownShift.status, ownShift.json?.message]));
-    const closeOwn = await pos("POST", `/api/v1/shifts/${ownShift.json?.data?.id}/close`, { closingCashCounted: 200 });
+    const closeNoSession = await pos("POST", `/api/v1/shifts/${ownShift.json?.data?.id}/close`, { closingCashCounted: 200 });
+    assert(closeNoSession.status === 403 && closeNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "closing a shift on the till needs a signed-in cashier", JSON.stringify(closeNoSession.json));
+    const closeOwn = await pos("POST", `/api/v1/shifts/${ownShift.json?.data?.id}/close`, { closingCashCounted: 200, staffSessionId: managerSession });
     assert(closeOwn.status === 200, "device closes its own shift", JSON.stringify(closeOwn.json?.message));
 
     // ---------- Portal management ----------

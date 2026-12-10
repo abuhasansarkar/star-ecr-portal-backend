@@ -226,7 +226,11 @@ async function run() {
     const di = await device("POST", "/api/v1/payments/intents", { amount: 33, deviceId: "00000000-0000-4000-8000-000000000000" });
     assert(di.status === 201 && di.json?.data?.registerId === registerId, "a device's card payment is pinned to its own register", JSON.stringify([di.status, di.json?.message, di.json?.data?.registerId]));
     assert((await device("GET", `/api/v1/payments/intents/${di.json.data.id}`)).json?.data?.status === "approved", "device polls its card payment");
-    const dsale = await device("POST", "/api/v1/transactions", { lines: [line("Is", 33)], payments: [{ amount: 33, paymentIntentId: di.json.data.id }] });
+    // A till sale needs a signed-in cashier (review R1).
+    const cashierRoleId = (await api("GET", "/api/v1/staff/roles")).json?.data?.find((r) => r.name === "cashier")?.id;
+    await api("POST", "/api/v1/staff", { username: `kort${stamp}`, password: "2468", roleId: cashierRoleId });
+    const cashierLogin = await device("POST", "/api/v1/staff/sessions/login", { username: `kort${stamp}`, password: "2468" });
+    const dsale = await device("POST", "/api/v1/transactions", { staffSessionId: cashierLogin.json?.data?.session?.id, lines: [line("Is", 33)], payments: [{ amount: 33, paymentIntentId: di.json.data.id }] });
     assert(dsale.status === 201 && dsale.json?.data?.deviceId === registerId, "device records the card sale", JSON.stringify([dsale.status, dsale.json?.message]));
     const portalIntent = await api("POST", "/api/v1/payments/intents", { amount: 5 });
     const foreignPoll = await device("GET", `/api/v1/payments/intents/${portalIntent.json.data.id}`);

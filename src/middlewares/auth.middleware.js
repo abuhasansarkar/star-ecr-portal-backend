@@ -3,6 +3,13 @@ import { ApiError } from "../utils/ApiError.js";
 import { isCvrVerified } from "../services/cvrVerification.service.js";
 import { isAllowedForTeamRole, resolveTeamMembership } from "../services/team.service.js";
 import { runWithRequestContext } from "../utils/requestContext.js";
+import { getSecuritySettings } from "../services/settings.service.js";
+
+/**
+ * While a company requires two-factor sign-in, a team member without it may only load their own
+ * profile (to see the requirement) and sign out; two-factor setup itself runs on /api/auth/*.
+ */
+const ALLOWED_WITHOUT_2FA = [["GET", /^\/auth\/me$/]];
 
 /**
  * Express middleware to authenticate requests using Better Auth session cookies/headers.
@@ -38,9 +45,25 @@ export async function requireAuth(req, res, next) {
       return next(new ApiError(403, "Your access to this company has expired. Contact the account owner."));
     }
     const path = req.originalUrl.split("?")[0].replace(/^\/api\/v1/, "") || "/";
+    let teamTwoFactorRequired = false;
+    if (!session.user.twoFactorEnabled) {
+      try {
+        teamTwoFactorRequired = (await getSecuritySettings(membership.owner.id)).requireTeam2fa;
+      } catch (error) {
+        return next(error);
+      }
+      if (teamTwoFactorRequired && !ALLOWED_WITHOUT_2FA.some(([m, re]) => m === req.method && re.test(path))) {
+        return next(
+          new ApiError(403, "Your company requires two-factor sign-in. Set it up under Settings before you continue.", [
+            { code: "TEAM_2FA_REQUIRED" },
+          ])
+        );
+      }
+    }
     if (!isAllowedForTeamRole(membership.role, req.method, path)) {
       return next(new ApiError(403, `Your role (${membership.role}) does not allow this. Ask the account owner.`));
     }
+    req.teamTwoFactorRequired = teamTwoFactorRequired;
     req.actor = session.user;
     req.teamRole = membership.role;
     req.user = { ...membership.owner, role: `team_${membership.role}` };

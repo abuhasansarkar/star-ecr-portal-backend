@@ -56,6 +56,12 @@ export const auth = betterAuth({
     }
     return [...origins];
   },
+  // Shop computers are often shared: a portal sign-in lasts 12 hours and is renewed (at most once an
+  // hour) while it is used, so it ends after 12 hours without activity. Better Auth's default is 7 days.
+  session: {
+    expiresIn: 60 * 60 * 12,
+    updateAge: 60 * 60,
+  },
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: true,

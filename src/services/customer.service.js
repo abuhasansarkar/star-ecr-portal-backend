@@ -1,6 +1,6 @@
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
-import { customers, loyaltyLedger, loyaltySettings, posTransactions } from "../db/schema.js";
+import { customers, loyaltyLedger, loyaltySettings, posTransactions, transactionLines } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { oreToDkk } from "../utils/pricing.js";
@@ -200,6 +200,69 @@ export async function getCustomer(merchantId, id) {
       amountDue: oreToDkk(r.grossAmountOre + (r.roundingOre || 0)),
       status: r.status,
       isRefund: Boolean(r.originalTransactionId),
+    })),
+  };
+}
+
+/**
+ * Everything stored about one customer, for a GDPR access request (Article 15): profile, consent,
+ * the whole points history and every purchase with its lines. Training sales are left out. The
+ * download is written to the activity log.
+ */
+export async function exportCustomerData(merchantId, id, actorUserId = merchantId) {
+  const c = await loadCustomer(db, merchantId, id);
+  const [ledger, receipts] = await Promise.all([
+    db.select().from(loyaltyLedger).where(eq(loyaltyLedger.customerId, c.id)).orderBy(desc(loyaltyLedger.createdAt), desc(loyaltyLedger.id)),
+    db
+      .select({
+        id: posTransactions.id,
+        receiptNumber: posTransactions.receiptNumber,
+        transactionDatetime: posTransactions.transactionDatetime,
+        grossAmountOre: posTransactions.grossAmountOre,
+        roundingOre: posTransactions.roundingOre,
+        status: posTransactions.status,
+        originalTransactionId: posTransactions.originalTransactionId,
+      })
+      .from(posTransactions)
+      .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.customerId, c.id), eq(posTransactions.isTraining, false)))
+      .orderBy(desc(posTransactions.transactionDatetime)),
+  ]);
+  const lines = receipts.length
+    ? await db
+        .select({
+          transactionId: transactionLines.transactionId,
+          sequenceNo: transactionLines.sequenceNo,
+          productName: transactionLines.productName,
+          quantityMilli: transactionLines.quantityMilli,
+          lineGrossOre: transactionLines.lineGrossOre,
+        })
+        .from(transactionLines)
+        .where(and(eq(transactionLines.merchantId, merchantId), inArray(transactionLines.transactionId, receipts.map((r) => r.id))))
+    : [];
+  const linesByTx = new Map();
+  for (const l of lines.sort((a, b) => a.sequenceNo - b.sequenceNo)) {
+    if (!linesByTx.has(l.transactionId)) linesByTx.set(l.transactionId, []);
+    linesByTx.get(l.transactionId).push({ product: l.productName, quantity: l.quantityMilli / 1000, amount: oreToDkk(l.lineGrossOre) });
+  }
+  await recordConfigAudit(db, {
+    merchantId,
+    actorUserId,
+    entityType: "customer",
+    entityId: c.id,
+    action: "export",
+    newValues: { customerId: c.id, receipts: receipts.length, ledgerEntries: ledger.length },
+  });
+  return {
+    exportedAt: new Date().toISOString(),
+    customer: serializeCustomer(c),
+    pointsHistory: ledger.map(serializeLedger),
+    purchases: receipts.map((r) => ({
+      receiptNumber: r.receiptNumber,
+      date: r.transactionDatetime,
+      amount: oreToDkk(r.grossAmountOre + (r.roundingOre || 0)),
+      status: r.status,
+      isRefund: Boolean(r.originalTransactionId),
+      lines: linesByTx.get(r.id) ?? [],
     })),
   };
 }
