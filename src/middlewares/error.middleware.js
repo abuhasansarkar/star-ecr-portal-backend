@@ -46,6 +46,9 @@ function conflictMessageFromConstraint(constraint) {
     return "Receipt number conflict detected. Please retry the transaction.";
   }
   if (constraint.includes("barcode")) return "A product with this barcode already exists.";
+  if (constraint.includes("products_merchant_category_seq_idx")) {
+    return "This sequence is already used by another product in the category. Choose another sequence.";
+  }
   if (constraint.includes("product_categories")) return "A category with this name already exists.";
   if (constraint.includes("taxes")) return "A tax with this name already exists.";
   if (constraint.includes("revenue_accounts")) return "A revenue account with this code already exists.";

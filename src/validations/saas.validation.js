@@ -28,7 +28,7 @@ const nonNegativeQuantity = z.preprocess(
 export const listInventorySchema = z.object({
   query: z.object({
     search: z.string().trim().max(100).optional().default(""),
-    filter: z.enum(["all", "tracked", "untracked", "low", "out"]).optional().default("all"),
+    filter: z.enum(["all", "tracked", "untracked", "low", "critical", "out"]).optional().default("all"),
     page,
     limit: limit(200, 50),
   }),
@@ -40,6 +40,7 @@ export const stockSettingsSchema = z.object({
     .object({
       trackStock: z.boolean().optional(),
       lowStockThreshold: nonNegativeQuantity.optional(),
+      criticalStockThreshold: nonNegativeQuantity.optional(),
       initialQuantity: nonNegativeQuantity.optional(),
     })
     .refine((b) => Object.keys(b).length > 0, "Nothing to change."),
@@ -51,8 +52,12 @@ export const bulkStockSettingsSchema = z.object({
       productIds: z.array(z.string().uuid("Invalid product ID")).min(1, "Select at least one product").max(500),
       trackStock: z.boolean().optional(),
       lowStockThreshold: nonNegativeQuantity.optional(),
+      criticalStockThreshold: nonNegativeQuantity.optional(),
     })
-    .refine((b) => b.trackStock !== undefined || b.lowStockThreshold !== undefined, "Choose what to change."),
+    .refine(
+      (b) => b.trackStock !== undefined || b.lowStockThreshold !== undefined || b.criticalStockThreshold !== undefined,
+      "Choose what to change."
+    ),
 });
 
 export const adjustStockSchema = z.object({
@@ -70,7 +75,7 @@ export const adjustStockSchema = z.object({
           const parsed = parseMoneyInputToDkk(val);
           return parsed === null ? val : parsed;
         },
-        z.number({ error: "Buy price must be a number (e.g. 12,50)" }).min(0).max(999999.99, "Buy price can have at most 8 digits")
+        z.number({ error: "Buy price must be a number (e.g. 12,50)" }).min(0).max(9999.99, "Buy price can be at most 9999.99 DKK")
       )
       .optional(),
     costTaxInclusive: z.boolean().optional().default(false),

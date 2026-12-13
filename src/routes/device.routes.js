@@ -1,6 +1,8 @@
 import { Router } from "express";
 import {
+  handleCancelPairingCode,
   handleCreatePairingCode,
+  handleListPairingCodes,
   handleDeviceMe,
   handleListDevices,
   handlePairDevice,
@@ -23,7 +25,9 @@ router.get("/me", (req, res, next) => (req.device ? next() : next(new ApiError(4
 // Portal (merchant session only)
 router.use(requireAuth, rejectDevices, requireCompletedMerchant);
 router.get("/", handleListDevices);
+router.get("/pairing-codes", handleListPairingCodes);
 router.post("/pairing-codes", validate(createPairingCodeSchema), handleCreatePairingCode);
+router.delete("/pairing-codes/:id", validate(deviceIdParamSchema), handleCancelPairingCode);
 router.post("/:id/revoke", validate(deviceIdParamSchema), handleRevokeDevice);
 
 export default router;

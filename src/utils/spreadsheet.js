@@ -362,7 +362,8 @@ const TEMPLATE_SAMPLE_ROWS = [
     isTaxInclusive: "true",
     isStarred: "true",
     isActive: "true",
-    sequence: "1",
+    // Empty sequence = next free number in the category (numbers are unique per category).
+    sequence: "",
   },
   {
     barcode: "5701234567002",
@@ -378,7 +379,7 @@ const TEMPLATE_SAMPLE_ROWS = [
     isTaxInclusive: "true",
     isStarred: "false",
     isActive: "true",
-    sequence: "2",
+    sequence: "",
   },
 ];
 

@@ -1,10 +1,12 @@
 export const QUICK_KEY_LIMIT = 20;
 export const LOW_MARGIN_THRESHOLD_PCT = 60;
-/** Catalog field limits (till display): 8-digit prices, 4-digit sequence, 8-character unit. */
-export const MAX_PRICE_DKK = 999999.99;
-export const MAX_PRICE_ORE = 99999999;
+/** Catalog field limits (till display): prices up to 9999.99 (7 characters), 4-digit sequence, 8-character unit. */
+export const MAX_PRICE_DKK = 9999.99;
+export const MAX_PRICE_ORE = 999999;
 export const MAX_SEQUENCE = 9999;
 export const MAX_UNIT_LENGTH = 8;
+/** Longest barcode accepted (EAN-13/GTIN-14 and in-store codes fit). */
+export const MAX_BARCODE_LENGTH = 20;
 
 /**
  * Parses a decimal DKK number or Danish/standard numeric string ("10,00" or "10.00")

@@ -6,7 +6,7 @@ import { LOW_MARGIN_THRESHOLD_PCT } from "../utils/pricing.js";
 
 /** Alert groups the owner can switch email on/off for, and the notification types in each. */
 export const NOTIFICATION_GROUPS = {
-  stock: ["low_stock", "out_of_stock"],
+  stock: ["low_stock", "critical_stock", "out_of_stock"],
   cash: ["shift_difference"],
   registers: ["register_offline", "device_inactive"],
   billing: ["trial_ending", "trial_expired", "invoice_issued", "invoice_overdue"],

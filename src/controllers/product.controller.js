@@ -7,7 +7,6 @@ import {
   updateProduct,
   bulkUpdateProducts,
   undoLastChange,
-  deleteProduct,
   getSyncDelta,
   importProductsFromSpreadsheet,
   exportProductsToSpreadsheet,
@@ -79,17 +78,6 @@ export async function handleUndoProductChange(req, res, next) {
   try {
     const result = await undoLastChange(req.user.id);
     return res.status(200).json(new ApiResponse(200, result, "Last product change reverted"));
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function handleDeleteProduct(req, res, next) {
-  try {
-    const { id } = req.validated?.params || req.params;
-    const { hard } = req.validated?.query || req.query;
-    const result = await deleteProduct(req.user.id, id, { hard }, req.user.id);
-    return res.status(200).json(new ApiResponse(200, result, "Product deleted successfully"));
   } catch (error) {
     next(error);
   }

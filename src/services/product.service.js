@@ -21,6 +21,7 @@ import {
   MAX_PRICE_ORE,
   MAX_SEQUENCE,
   MAX_UNIT_LENGTH,
+  MAX_BARCODE_LENGTH,
   dkkToOre,
   oreToDkk,
   taxRateToBps,
@@ -30,6 +31,14 @@ import {
   parseMoneyInputToDkk,
 } from "../utils/pricing.js";
 import { ensureDefaultCatalogMeta } from "./catalogMeta.service.js";
+import {
+  assertNeverSold,
+  assertSequenceFree,
+  assertTaxChangeAllowed,
+  assertUndoKeepsRules,
+  nextCategorySequence,
+  sequenceForCategoryMove,
+} from "./productRules.js";
 import { getLowMarginPct } from "./settings.service.js";
 import {
   lockMerchantCatalog,
@@ -523,12 +532,6 @@ export async function createProductsInCategory(merchantId, categoryId, items, ac
     await lockMerchantCatalog(tx, merchantId);
     await assertCategoryOwned(tx, merchantId, categoryId);
 
-    const [maxSeqRow] = await tx
-      .select({ maxSeq: sql`COALESCE(MAX(${products.sequence}), 0)::int` })
-      .from(products)
-      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt)));
-    let nextSequence = (maxSeqRow?.maxSeq || 0) + 1;
-
     const createdProducts = [];
     for (const payload of items) {
       await assertBranchOwned(tx, merchantId, payload.branchId);
@@ -538,7 +541,11 @@ export async function createProductsInCategory(merchantId, categoryId, items, ac
         taxRate: payload.taxRate,
       });
 
-      const sequence = payload.sequence !== undefined ? payload.sequence : nextSequence++;
+      // Sequence numbers are unique per category; rows are inserted one by one, so the next free
+      // number already accounts for the rows created before it in this batch.
+      let sequence = payload.sequence;
+      if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, categoryId);
+      else await assertSequenceFree(tx, merchantId, categoryId, sequence);
       const cleanBarcode = payload.barcode.trim();
 
       const [created] = await tx
@@ -619,14 +626,10 @@ export async function createProduct(merchantId, payload, actorUserId) {
       taxRate: payload.taxRate,
     });
 
+    // Sequence: next free number in the product's category, or the given one if it is free there.
     let sequence = payload.sequence;
-    if (sequence === undefined) {
-      const [maxSeqRow] = await tx
-        .select({ maxSeq: sql`COALESCE(MAX(${products.sequence}), 0)::int` })
-        .from(products)
-        .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt)));
-      sequence = (maxSeqRow?.maxSeq || 0) + 1;
-    }
+    if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, payload.categoryId);
+    else await assertSequenceFree(tx, merchantId, payload.categoryId, sequence);
 
     const cleanBarcode = payload.barcode.trim();
 
@@ -722,6 +725,15 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
     if (patch.isStarred !== undefined) updates.isStarred = patch.isStarred;
     if (patch.isActive !== undefined) updates.isActive = patch.isActive;
 
+    // Sequence stays unique within the category. Moving to another category without a new
+    // sequence keeps the number if it is free there, otherwise takes the next free one.
+    const targetCategoryId = patch.categoryId !== undefined ? patch.categoryId : existing.categoryId;
+    if (patch.sequence !== undefined) {
+      await assertSequenceFree(tx, merchantId, targetCategoryId, patch.sequence, existing.id);
+    } else if (targetCategoryId !== existing.categoryId) {
+      updates.sequence = await sequenceForCategoryMove(tx, merchantId, targetCategoryId, existing.sequence, existing.id);
+    }
+
     if (patch.taxId !== undefined || patch.taxRate !== undefined) {
       const resolvedTax = await resolveTaxInput(
         tx,
@@ -729,6 +741,7 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
         { taxId: patch.taxId, taxRate: patch.taxRate, currentTaxId: existing.taxId },
         existing.taxRateBps
       );
+      await assertTaxChangeAllowed(tx, merchantId, [existing], resolvedTax.taxRateBps);
       updates.taxId = patch.taxId === null ? null : resolvedTax.taxId;
       updates.taxRateBps = resolvedTax.taxRateBps;
     }
@@ -798,6 +811,7 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
         taxId: operation.taxId,
         taxRate: operation.taxRate,
       });
+      await assertTaxChangeAllowed(tx, merchantId, existingRows, resolvedTax.taxRateBps);
     }
 
     const now = new Date();
@@ -816,7 +830,7 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
             Math.round(row.salePriceOre * (1 + operation.percent / 100))
           );
           if (updates.salePriceOre > MAX_PRICE_ORE) {
-            throw new ApiError(400, `The new sale price of "${row.name}" would exceed 999.999,99 DKK (8 digits).`);
+            throw new ApiError(400, `The new sale price of "${row.name}" would exceed 9999.99 DKK.`);
           }
           break;
         case "sale_price_fixed":
@@ -828,11 +842,15 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
             Math.round(row.purchasePriceOre * (1 + operation.percent / 100))
           );
           if (updates.purchasePriceOre > MAX_PRICE_ORE) {
-            throw new ApiError(400, `The new purchase price of "${row.name}" would exceed 999.999,99 DKK (8 digits).`);
+            throw new ApiError(400, `The new purchase price of "${row.name}" would exceed 9999.99 DKK.`);
           }
           break;
         case "category":
-          updates.categoryId = operation.categoryId;
+          if (row.categoryId !== operation.categoryId) {
+            updates.categoryId = operation.categoryId;
+            // Rows are updated one by one, so each one sees the numbers taken by the previous ones.
+            updates.sequence = await sequenceForCategoryMove(tx, merchantId, operation.categoryId, row.sequence, row.id);
+          }
           break;
         case "tax":
           updates.taxId = operation.taxId === null ? null : resolvedTax.taxId;
@@ -937,6 +955,7 @@ export async function undoLastChange(merchantId) {
     const affectedIds = [];
 
     if (lastLog.action === "create" && lastLog.productId) {
+      await assertNeverSold(tx, lastLog.productId);
       const [reverted] = await tx
         .update(products)
         .set({
@@ -959,6 +978,7 @@ export async function undoLastChange(merchantId) {
       affectedIds.push(lastLog.productId);
     } else if ((lastLog.action === "update" || lastLog.action === "delete") && lastLog.productId && lastLog.previousState) {
       const prev = lastLog.previousState;
+      await assertUndoKeepsRules(tx, merchantId, [prev]);
       const [restored] = await tx
         .update(products)
         .set({
@@ -979,6 +999,7 @@ export async function undoLastChange(merchantId) {
       }
       affectedIds.push(lastLog.productId);
     } else if (lastLog.action === "bulk_update" && Array.isArray(lastLog.previousState?.items)) {
+      await assertUndoKeepsRules(tx, merchantId, lastLog.previousState.items);
       for (const prev of lastLog.previousState.items) {
         const [restored] = await tx
           .update(products)
@@ -1008,6 +1029,8 @@ export async function undoLastChange(merchantId) {
         ? lastLog.previousState.updatedItems
         : [];
 
+      for (const createdId of createdIds) await assertNeverSold(tx, createdId);
+      await assertUndoKeepsRules(tx, merchantId, updatedItems);
       for (const createdId of createdIds) {
         const [reverted] = await tx
           .update(products)
@@ -1067,93 +1090,8 @@ export async function undoLastChange(merchantId) {
   });
 }
 
-export async function deleteProduct(merchantId, productId, { hard = false } = {}, actorUserId) {
-  return db.transaction(async (tx) => {
-    await lockMerchantCatalog(tx, merchantId);
-    const [existing] = await tx
-      .select()
-      .from(products)
-      .where(
-        and(eq(products.id, productId), eq(products.merchantId, merchantId), isNull(products.deletedAt))
-      )
-      .limit(1);
-
-    if (!existing) {
-      throw new ApiError(404, "Product not found.");
-    }
-
-    if (hard) {
-      // "Permanent" delete keeps a tombstone row instead of removing it physically:
-      // POS registers learn about the deletion through the version-based sync delta,
-      // and historical receipts/price history keep a valid product reference.
-      // It is not undoable: pending change logs for this product are closed.
-      const now = new Date();
-      await tx
-        .update(productChangeLogs)
-        .set({ revertedAt: now })
-        .where(
-          and(
-            eq(productChangeLogs.merchantId, merchantId),
-            eq(productChangeLogs.productId, productId),
-            isNull(productChangeLogs.revertedAt)
-          )
-        );
-
-      const [tombstone] = await tx
-        .update(products)
-        .set({
-          deletedAt: now,
-          isActive: false,
-          isStarred: false,
-          updatedAt: now,
-          version: sql`nextval('catalog_sync_version_seq')`,
-        })
-        .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
-        .returning();
-
-      await recordProductAuditAndSync(tx, {
-        merchantId,
-        actorUserId,
-        productRow: tombstone,
-        operation: "delete",
-        previousState: existing,
-      });
-
-      return { deleted: true, hard: true, id: productId };
-    }
-
-    const now = new Date();
-    const [softDeleted] = await tx
-      .update(products)
-      .set({
-        deletedAt: now,
-        isActive: false,
-        isStarred: false,
-        updatedAt: now,
-        version: sql`nextval('catalog_sync_version_seq')`,
-      })
-      .where(and(eq(products.id, productId), eq(products.merchantId, merchantId)))
-      .returning();
-
-    await tx.insert(productChangeLogs).values({
-      merchantId,
-      productId: existing.id,
-      action: "delete",
-      previousState: existing,
-      newState: softDeleted,
-      createdBy: actorUserId,
-    });
-    await recordProductAuditAndSync(tx, {
-      merchantId,
-      actorUserId,
-      productRow: softDeleted,
-      operation: "delete",
-      previousState: existing,
-    });
-
-    return { deleted: true, hard: false, id: productId };
-  });
-}
+// Products are never deleted (sales, SAF-T and price history refer to them): they are deactivated
+// with isActive = false instead. There is deliberately no deleteProduct.
 
 export async function getSyncDelta(merchantId, sinceVersion = 0, limit = 200) {
   const rows = await db
@@ -1262,10 +1200,11 @@ export async function importProductsFromSpreadsheet(
   const branchByName = new Map(existingBranches.map((b) => [b.name.trim().toLowerCase(), b]));
   const productByBarcode = new Map(existingProducts.map((p) => [p.barcode, p]));
 
-  const maxExistingSeq = existingProducts.reduce((m, p) => Math.max(m, p.sequence || 0), 0);
-  let nextAutoSeq = maxExistingSeq + 1;
-
   const seenBarcodes = new Map();
+  // Sequence numbers are unique per category: taken = existing products, plus rows earlier in the file.
+  const sequenceOwner = new Map();
+  for (const p of existingProducts) if (!p.deletedAt) sequenceOwner.set(`${p.categoryId}:${p.sequence}`, { id: p.id, name: p.name });
+  const fileSequences = new Map();
   const categoriesToCreateSet = new Set();
   const evaluatedRows = [];
 
@@ -1276,8 +1215,8 @@ export async function importProductsFromSpreadsheet(
 
     if (!barcode) {
       errors.push("Barcode is required");
-    } else if (barcode.length > 64) {
-      errors.push("Barcode exceeds 64 characters");
+    } else if (barcode.length > MAX_BARCODE_LENGTH) {
+      errors.push(`Barcode exceeds ${MAX_BARCODE_LENGTH} characters`);
     } else if (seenBarcodes.has(barcode)) {
       errors.push(`Duplicate barcode in file (first seen at row ${seenBarcodes.get(barcode)})`);
     } else {
@@ -1292,12 +1231,12 @@ export async function importProductsFromSpreadsheet(
 
     const saleParsed = parseSpreadsheetMoney(raw.salePrice);
     if (!saleParsed.valid) {
-      errors.push("Sale price must be a valid non-negative DKK amount with at most 8 digits (e.g. 45.00 or 45,00)");
+      errors.push("Sale price must be a valid non-negative DKK amount of at most 9999.99 (e.g. 45.00 or 45,00)");
     }
 
     const purchaseParsed = parseSpreadsheetMoney(raw.purchasePrice, 0);
     if (!purchaseParsed.valid) {
-      errors.push("Purchase price must be a valid non-negative DKK amount with at most 8 digits");
+      errors.push("Purchase price must be a valid non-negative DKK amount of at most 9999.99");
     }
 
     const productCode = raw.productCode ? raw.productCode.trim() : null;
@@ -1436,6 +1375,20 @@ export async function importProductsFromSpreadsheet(
         action = "skip";
       } else if (duplicateMode === "upsert") {
         action = "update";
+      }
+    }
+
+    if (sequence !== undefined && (action === "create" || action === "update")) {
+      const catKey = resolvedCategory ? resolvedCategory.id : `new:${categoryRaw.toLowerCase()}`;
+      const key = `${catKey}:${sequence}`;
+      const owner = sequenceOwner.get(key);
+      const categoryLabel = resolvedCategory?.name || categoryRaw || "the category";
+      if (owner && owner.id !== existingProduct?.id) {
+        errors.push(`Sequence ${sequence} is already used by "${owner.name}" in ${categoryLabel}`);
+      } else if (fileSequences.has(key)) {
+        errors.push(`Sequence ${sequence} is used twice in ${categoryLabel} (first at row ${fileSequences.get(key)})`);
+      } else {
+        fileSequences.set(key, rowNumber);
       }
     }
 
@@ -1582,7 +1535,9 @@ export async function importProductsFromSpreadsheet(
         catByName.get(String(spec.categoryNameToCreate || "").trim().toLowerCase());
 
       if (row.action === "create") {
-        const sequence = spec.sequence !== undefined ? spec.sequence : nextAutoSeq++;
+        let sequence = spec.sequence;
+        if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, resolvedCat.id);
+        else await assertSequenceFree(tx, merchantId, resolvedCat.id, sequence);
         const [created] = await tx
           .insert(products)
           .values({
@@ -1618,6 +1573,14 @@ export async function importProductsFromSpreadsheet(
       } else if (row.action === "update" && spec.existingProduct) {
         const prev = spec.existingProduct;
         const now = new Date();
+        let sequence = prev.sequence;
+        if (spec.sequence !== undefined) {
+          sequence = spec.sequence;
+          await assertSequenceFree(tx, merchantId, resolvedCat.id, sequence, prev.id);
+        } else if (resolvedCat.id !== prev.categoryId) {
+          sequence = await sequenceForCategoryMove(tx, merchantId, resolvedCat.id, prev.sequence, prev.id);
+        }
+        if (spec.taxRateBps !== prev.taxRateBps) await assertTaxChangeAllowed(tx, merchantId, [prev], spec.taxRateBps);
         const [updated] = await tx
           .update(products)
           .set({
@@ -1628,7 +1591,7 @@ export async function importProductsFromSpreadsheet(
             productCode: spec.productCode,
             name: spec.name,
             unit: spec.unit,
-            sequence: spec.sequence !== undefined ? spec.sequence : prev.sequence,
+            sequence,
             description: spec.description,
             salePriceOre: spec.salePriceOre,
             purchasePriceOre: spec.purchasePriceOre,

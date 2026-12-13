@@ -53,7 +53,6 @@ const AUDITED = {
   "POST /categories/:id/products": "product",
   "POST /products": "product",
   "PATCH /products/:id": "product",
-  "DELETE /products/:id": "product",
   "POST /products/bulk-update": "product",
   "POST /products/import": "product",
   "POST /products/seed-demo": "product",
@@ -68,6 +67,7 @@ const AUDITED = {
   "PATCH /registers/:id": "pos_register",
   "DELETE /registers/:id": "pos_register",
   "POST /devices/pairing-codes": "pos_pairing_code",
+  "DELETE /devices/pairing-codes/:id": "pos_pairing_code",
   "POST /devices/pair": "pos_device",
   "POST /devices/:id/revoke": "pos_device",
   "POST /staff": "pos_staff_account",
@@ -266,6 +266,8 @@ async function run() {
 
     // Tills: code → pair → revoke, then rename and delete the unused register.
     const code = await check("POST /devices/pairing-codes", () => api("POST", "/devices/pairing-codes", { name: `Kasse ${stamp}` }), own);
+    const spare = await api("POST", "/devices/pairing-codes", { name: `Reserve ${stamp}` });
+    await check("DELETE /devices/pairing-codes/:id", () => api("DELETE", `/devices/pairing-codes/${spare.json.data.id}`), own);
     const paired = await check("POST /devices/pair", () => client()("POST", "/devices/pair", { code: code.json.data.code, terminalId: `T-${stamp}` }), own);
     await check("POST /devices/:id/revoke", () => api("POST", `/devices/${paired.json.data.deviceId}/revoke`), own);
     await check("PATCH /registers/:id", () => api("PATCH", `/registers/${paired.json.data.register.id}`, { name: `Kasse Bar ${stamp}` }), own);
@@ -298,8 +300,7 @@ async function run() {
     await check("POST /billing/cancel", () => api("POST", "/billing/cancel"), own);
     await check("POST /billing/resume", () => api("POST", "/billing/resume"), own);
 
-    // Catalog deletions last (nothing sold, so they are allowed).
-    await check("DELETE /products/:id", () => api("DELETE", `/products/${pant.json.data.id}`), own);
+    // Catalog deletions last. Products are never deleted (deactivated instead), so only categories.
     const emptyCat = await api("POST", "/categories", { name: `Tom ${stamp}`, sequence: 9, isActive: true });
     await check("DELETE /categories/:id", () => api("DELETE", `/categories/${emptyCat.json.data.id}`), own);
 

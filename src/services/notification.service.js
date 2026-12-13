@@ -11,6 +11,7 @@ import { errorFields, log } from "../utils/logger.js";
 
 export const NOTIFICATION_TYPES = [
   "low_stock",
+  "critical_stock",
   "out_of_stock",
   "shift_difference",
   "register_offline",
@@ -219,6 +220,7 @@ function danishSubject(n) {
   const d = n.data || {};
   switch (n.type) {
     case "low_stock": return `Lav beholdning: ${d.name ?? ""}`;
+    case "critical_stock": return `Kritisk lav beholdning: ${d.name ?? ""}`;
     case "out_of_stock": return `Udsolgt: ${d.name ?? ""}`;
     case "shift_difference": return `Kassedifference ved vagtafslutning: ${String(d.difference ?? "").replace(".", ",")} kr.`;
     case "register_offline": return `Kasse ${d.name ?? ""} er offline`;

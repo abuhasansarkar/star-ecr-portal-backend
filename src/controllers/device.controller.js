@@ -1,10 +1,34 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
-import { createPairingCode, listDevices, pairDevice, revokeDevice } from "../services/device.service.js";
+import {
+  cancelPairingCode,
+  createPairingCode,
+  listDevices,
+  listPendingPairingCodes,
+  pairDevice,
+  revokeDevice,
+} from "../services/device.service.js";
 
 export async function handleCreatePairingCode(req, res, next) {
   try {
     const result = await createPairingCode(req.user.id, req.body, req.user.id);
     return res.status(201).json(new ApiResponse(201, result, "Pairing code created"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleListPairingCodes(req, res, next) {
+  try {
+    return res.status(200).json(new ApiResponse(200, await listPendingPairingCodes(req.user.id), "Pending pairing codes"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleCancelPairingCode(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    return res.status(200).json(new ApiResponse(200, await cancelPairingCode(req.user.id, id, req.user.id), "Pairing code cancelled"));
   } catch (error) {
     next(error);
   }

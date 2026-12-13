@@ -8,7 +8,6 @@ import {
   handleUpdateProduct,
   handleBulkUpdateProducts,
   handleUndoProductChange,
-  handleDeleteProduct,
   handleSyncProductsDelta,
   handleSeedDemoCatalog,
   handleDownloadImportTemplate,
@@ -24,7 +23,6 @@ import {
   productLinksSchema,
   createProductSchema,
   updateProductSchema,
-  deleteProductSchema,
   bulkUpdateProductsSchema,
   syncDeltaQuerySchema,
   importTemplateQuerySchema,
@@ -49,6 +47,6 @@ router.get("/:id/price-history", validate(productIdParamSchema), handleGetProduc
 router.put("/:id/links", validate(productLinksSchema), handleSetProductLinks);
 router.get("/:id", validate(productIdParamSchema), handleGetProduct);
 router.patch("/:id", validate(updateProductSchema), handleUpdateProduct);
-router.delete("/:id", validate(deleteProductSchema), handleDeleteProduct);
+// No DELETE: products are deactivated (isActive = false), never deleted.
 
 export default router;

@@ -341,6 +341,10 @@ export const products = pgTable(
     trackStock: boolean("track_stock").default(false).notNull(),
     stockQuantityMilli: integer("stock_quantity_milli").default(0).notNull(),
     lowStockThresholdMilli: integer("low_stock_threshold_milli"),
+    // Second, lower level (red). Must be below the low-stock level (yellow) when both are set.
+    criticalStockThresholdMilli: integer("critical_stock_threshold_milli"),
+    // Last stock movement or stock-settings change (shown in the stock drawer).
+    stockUpdatedAt: timestamp("stock_updated_at", { withTimezone: true, mode: "date" }),
     version: integer("version").default(sql`nextval('catalog_sync_version_seq')`).notNull(),
     syncedAt: timestamp("synced_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
@@ -357,6 +361,11 @@ export const products = pgTable(
       .where(sql`deleted_at IS NULL`),
     index("products_merchant_active_cat_idx").on(table.merchantId, table.isActive, table.categoryId),
     index("products_merchant_seq_idx").on(table.merchantId, table.sequence),
+    // A sequence number is used once per category (products not deleted). Migration 0019
+    // renumbered older duplicates before creating it.
+    uniqueIndex("products_merchant_category_seq_idx")
+      .on(table.merchantId, table.categoryId, table.sequence)
+      .where(sql`deleted_at IS NULL`),
     index("products_merchant_starred_idx").on(table.merchantId, table.isStarred),
     index("products_merchant_version_idx").on(table.merchantId, table.version),
   ]

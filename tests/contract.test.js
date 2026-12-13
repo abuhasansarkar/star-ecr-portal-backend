@@ -329,12 +329,14 @@ async function run() {
     assert(delBranch.status === 409, "branch with fiscal history cannot be deleted (409)");
     const delReg = await api("DELETE", `/api/v1/registers/${deviceId}`);
     assert(delReg.status === 409, "register with fiscal history cannot be deleted (409)");
-    const hardDel = await api("DELETE", `/api/v1/products/${productId}?hard=true`);
-    assert(hardDel.status === 200, "sold product can be permanently deleted (tombstone)", hardDel.json?.message);
-    const tomb = await api("GET", `/api/v1/products/sync?sinceVersion=0&limit=500`);
-    assert(tomb.json?.data?.items?.some((p) => p.id === productId && p.deletedAt), "tombstone reaches POS sync delta");
+    const noDelete = await api("DELETE", `/api/v1/products/${productId}?hard=true`);
+    assert(noDelete.status === 404, "products cannot be deleted (no DELETE route)", String(noDelete.status));
+    const deactivated = await api("PATCH", `/api/v1/products/${productId}`, { isActive: false });
+    assert(deactivated.status === 200 && deactivated.json?.data?.isActive === false, "a product is retired by deactivating it");
+    const inactiveSync = await api("GET", `/api/v1/products/sync?sinceVersion=0&limit=500`);
+    assert(inactiveSync.json?.data?.items?.some((p) => p.id === productId && p.isActive === false && !p.deletedAt), "deactivation reaches POS sync delta");
     const delCat = await api("DELETE", `/api/v1/categories/${catId}`);
-    assert(delCat.status === 200 && delCat.json?.data?.archived === true, "category referenced only by deleted products is archived", JSON.stringify(delCat.json));
+    assert(delCat.status === 409, "a category that still holds products cannot be deleted", JSON.stringify(delCat.json));
     const verifyAgain = await api("GET", "/api/v1/compliance/journal/verify");
     assert(verifyAgain.json?.data?.valid === true, "journal still intact after all operations");
 

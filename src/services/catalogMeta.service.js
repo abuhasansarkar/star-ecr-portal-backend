@@ -276,7 +276,7 @@ export async function deleteCategory(merchantId, categoryId) {
   if (linkedProducts.length > 0) {
     throw new ApiError(
       409,
-      "Cannot delete category that still contains products. Reassign or delete those products first."
+      "Cannot delete a category that still contains products. Move those products to another category first."
     );
   }
 

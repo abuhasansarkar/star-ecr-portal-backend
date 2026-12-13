@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { parseMoneyInputToDkk, MAX_PRICE_DKK, MAX_SEQUENCE, MAX_UNIT_LENGTH } from "../utils/pricing.js";
+import { parseMoneyInputToDkk, MAX_BARCODE_LENGTH, MAX_PRICE_DKK, MAX_SEQUENCE, MAX_UNIT_LENGTH } from "../utils/pricing.js";
 
 const moneyField = z.preprocess(
   (val) => {
@@ -9,7 +9,7 @@ const moneyField = z.preprocess(
   z
     .number({ error: "Price must be a valid number (e.g. 10.00 or 10,00)" })
     .min(0, "Price cannot be negative")
-    .max(MAX_PRICE_DKK, "Price can have at most 8 digits (max 999.999,99)")
+    .max(MAX_PRICE_DKK, "Price can be at most 9999.99 DKK (7 characters, e.g. 1234.00)")
 );
 
 const taxRateField = z.preprocess(
@@ -59,7 +59,7 @@ export const createProductSchema = z.object({
   body: z.object({
     branchId: z.string().uuid("Invalid branchId").nullable().optional(),
     productCode: z.string().trim().max(30).nullable().optional(),
-    barcode: z.string().trim().min(1, "Barcode is required").max(64),
+    barcode: z.string().trim().min(1, "Barcode is required").max(MAX_BARCODE_LENGTH, `Barcode can have at most ${MAX_BARCODE_LENGTH} characters`),
     name: z.string().trim().min(1, "Product name is required").max(160),
     unit: z.string().trim().min(1).max(MAX_UNIT_LENGTH, `Unit can be at most ${MAX_UNIT_LENGTH} characters`).optional().default("pcs"),
     sequence: z.coerce.number().int().min(0).max(MAX_SEQUENCE, "Sequence can have at most 4 digits (0-9999)").optional(),
@@ -82,7 +82,7 @@ export const updateProductSchema = z.object({
     .object({
       branchId: z.string().uuid("Invalid branchId").nullable().optional(),
       productCode: z.string().trim().max(30).nullable().optional(),
-      barcode: z.string().trim().min(1).max(64).optional(),
+      barcode: z.string().trim().min(1).max(MAX_BARCODE_LENGTH, `Barcode can have at most ${MAX_BARCODE_LENGTH} characters`).optional(),
       name: z.string().trim().min(1).max(160).optional(),
       unit: z.string().trim().min(1).max(MAX_UNIT_LENGTH, `Unit can be at most ${MAX_UNIT_LENGTH} characters`).optional(),
       sequence: z.coerce.number().int().min(0).max(MAX_SEQUENCE, "Sequence can have at most 4 digits (0-9999)").optional(),
@@ -102,13 +102,6 @@ export const updateProductSchema = z.object({
       (data) => Object.keys(data).some((k) => k !== "version" && data[k] !== undefined),
       "At least one updatable product field is required"
     ),
-});
-
-export const deleteProductSchema = z.object({
-  params: uuidParam,
-  query: z.object({
-    hard: queryBool.optional().default(false),
-  }),
 });
 
 export const bulkUpdateProductsSchema = z.object({
@@ -191,7 +184,7 @@ export const listCategoriesQuerySchema = z.object({
 const categoryProductItemSchema = z.object({
   branchId: z.string().uuid("Invalid branchId").nullable().optional(),
   productCode: z.string().trim().max(30).nullable().optional(),
-  barcode: z.string().trim().min(1, "Barcode is required").max(64),
+  barcode: z.string().trim().min(1, "Barcode is required").max(MAX_BARCODE_LENGTH, `Barcode can have at most ${MAX_BARCODE_LENGTH} characters`),
   name: z.string().trim().min(1, "Product name is required").max(160),
   unit: z.string().trim().min(1).max(20).optional().default("pcs"),
   sequence: z.coerce.number().int().min(0).optional(),

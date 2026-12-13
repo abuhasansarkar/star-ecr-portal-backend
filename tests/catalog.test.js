@@ -316,17 +316,26 @@ async function runCatalogTests() {
     });
     assert(delCatBlocked.status === 409, "Delete Category With Active Products Blocked (409)");
 
-    // 15. Soft delete frees barcode, and undo restores it
+    // 15. Products cannot be deleted; they are deactivated instead
     const delProd = await fetch(`${BASE_URL}/api/v1/products/${exVatRes.data.id}`, {
       method: "DELETE",
       headers: { Cookie: cookieA },
+    });
+    assert(delProd.status === 404, "Products Cannot Be Deleted (no DELETE route)");
+    const deactivate = await fetch(`${BASE_URL}/api/v1/products/${exVatRes.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieA },
+      body: JSON.stringify({ isActive: false }),
     }).then((r) => r.json());
-    assert(delProd.success && delProd.data.deleted === true, "Soft Delete Product Succeeds");
+    assert(deactivate.success && deactivate.data.isActive === false, "Product Is Retired By Deactivating It");
 
     const syncDelta = await fetch(`${BASE_URL}/api/v1/products/sync?sinceVersion=0`, {
       headers: { Cookie: cookieA },
     }).then((r) => r.json());
-    assert(syncDelta.success && syncDelta.data.items.length === 3, "Sync Delta Includes Soft-Deleted Product");
+    assert(
+      syncDelta.success && syncDelta.data.items.length === 3 && syncDelta.data.items.some((p) => p.id === exVatRes.data.id && p.isActive === false),
+      "Sync Delta Includes Deactivated Product"
+    );
 
     // Create a brand new product AFTER earlier edits and verify delta sync catches it
     const newlyAddedRes = await fetch(`${BASE_URL}/api/v1/products`, {

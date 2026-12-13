@@ -8,7 +8,9 @@ import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 
 export const DEVICE_TOKEN_PREFIX = "spd_";
-const PAIRING_CODE_TTL_MINUTES = 10;
+// A code is typed on the register by whoever installs it, often later the same day: valid 24 hours,
+// single use, and /pair is rate-limited (app.js), so guessing 31^8 codes stays out of reach.
+export const PAIRING_CODE_TTL_MINUTES = 24 * 60;
 // No 0/O, 1/I/L: codes are read off a screen and typed on a POS keypad.
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const LAST_USED_WRITE_INTERVAL_MS = 60_000;
@@ -65,6 +67,60 @@ export async function createPairingCode(merchantId, { name, branchId = null }, a
     name,
     branchId,
   };
+}
+
+/**
+ * Portal: codes that can still be used (not consumed, not expired). Only hashes are stored, so the
+ * code itself cannot be shown again; the list is for knowing what is open and cancelling it.
+ */
+export async function listPendingPairingCodes(merchantId) {
+  const rows = await db
+    .select({
+      id: posPairingCodes.id,
+      name: posPairingCodes.registerName,
+      branchId: posPairingCodes.branchId,
+      branchName: branches.name,
+      expiresAt: posPairingCodes.expiresAt,
+      createdAt: posPairingCodes.createdAt,
+    })
+    .from(posPairingCodes)
+    .leftJoin(branches, eq(branches.id, posPairingCodes.branchId))
+    .where(
+      and(
+        eq(posPairingCodes.merchantId, merchantId),
+        isNull(posPairingCodes.consumedAt),
+        gt(posPairingCodes.expiresAt, new Date())
+      )
+    )
+    .orderBy(desc(posPairingCodes.createdAt));
+  return rows;
+}
+
+/** Portal: cancel an unused pairing code (it expires now). */
+export async function cancelPairingCode(merchantId, codeId, actorUserId = merchantId) {
+  const now = new Date();
+  const [row] = await db
+    .update(posPairingCodes)
+    .set({ expiresAt: now })
+    .where(
+      and(
+        eq(posPairingCodes.id, codeId),
+        eq(posPairingCodes.merchantId, merchantId),
+        isNull(posPairingCodes.consumedAt),
+        gt(posPairingCodes.expiresAt, now)
+      )
+    )
+    .returning({ id: posPairingCodes.id, name: posPairingCodes.registerName });
+  if (!row) throw new ApiError(404, "Pairing code not found, already used or expired.");
+  await recordConfigAudit(db, {
+    merchantId,
+    actorUserId,
+    entityType: "pos_pairing_code",
+    entityId: row.id,
+    action: "cancel",
+    newValues: { id: row.id, name: row.name, cancelledAt: now },
+  });
+  return { id: row.id, cancelled: true };
 }
 
 /**

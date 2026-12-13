@@ -101,12 +101,12 @@ async function run() {
     assert(seqTooBig.status === 400 && /4 digits/.test(JSON.stringify(seqTooBig.json)), "sequence above 9999 is rejected", j(seqTooBig));
     const unitTooLong = await mk("Lang enhed", 11, "10", "1", { unit: "kilograms" });
     assert(unitTooLong.status === 400 && /8 characters/.test(JSON.stringify(unitTooLong.json)), "unit longer than 8 characters is rejected", j(unitTooLong));
-    const priceTooBig = await mk("Dyr", 12, "1000000", "1");
-    assert(priceTooBig.status === 400 && /8 digits/.test(JSON.stringify(priceTooBig.json)), "a 9-digit price is rejected", j(priceTooBig));
-    const maxOk = await mk("Dyreste", 13, "999999,99", "1", { sequence: 9999, unit: "kolli123" });
-    assert(maxOk.status === 201 && near(maxOk.json?.data?.salePrice, 999999.99), "999.999,99 DKK, sequence 9999 and an 8-character unit are accepted", j(maxOk));
+    const priceTooBig = await mk("Dyr", 12, "10000", "1");
+    assert(priceTooBig.status === 400 && /9999\.99/.test(JSON.stringify(priceTooBig.json)), "a price above 9999.99 is rejected", j(priceTooBig));
+    const maxOk = await mk("Dyreste", 13, "9999,99", "1", { sequence: 9999, unit: "kolli123" });
+    assert(maxOk.status === 201 && near(maxOk.json?.data?.salePrice, 9999.99), "9999.99 DKK, sequence 9999 and an 8-character unit are accepted", j(maxOk));
     const bulkOver = await api("POST", "/api/v1/products/bulk-update", { productIds: [maxOk.json.data.id], operation: { type: "sale_price_percent", percent: 10 } });
-    assert(bulkOver.status === 400 && /8 digits/.test(bulkOver.json?.message || ""), "a bulk +10% that would pass 8 digits is refused", j(bulkOver));
+    assert(bulkOver.status === 400 && /9999\.99/.test(bulkOver.json?.message || ""), "a bulk +10% that would pass 9999.99 is refused", j(bulkOver));
 
     // ================= Item 5: low margin set by the owner =================
     const settings0 = await api("GET", "/api/v1/settings/merchant");
