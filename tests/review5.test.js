@@ -1,5 +1,5 @@
 /**
- * Review round 5: catalog rules (sequence unique per category, no product deletion, VAT change only
+ * Review round 5: catalog rules (sequence unique across all products, no product deletion, VAT change only
  * after a Z-report, 9999.99 price and 20-character barcode limits), two stock levels, and 24-hour
  * pairing codes that can be listed and cancelled.
  */
@@ -77,28 +77,28 @@ async function run() {
         barcode: code(n), name, salePrice: "20", purchasePrice: "5", categoryId, taxId: tax25.id, isTaxInclusive: true, isActive: true, ...extra,
       });
 
-    // ---------- Sequence: auto per category, unique per category ----------
+    // ---------- Sequence: automatic and unique across all of the merchant's products ----------
     const a1 = (await mk("Cola", 1, catA.id)).json.data;
     const a2 = (await mk("Fanta", 2, catA.id)).json.data;
     const b1 = (await mk("Latte", 3, catB.id)).json.data;
-    assert(a1.sequence === 1 && a2.sequence === 2 && b1.sequence === 1, "the next sequence is counted per category", `${a1.sequence} ${a2.sequence} ${b1.sequence}`);
+    assert(a1.sequence === 1 && a2.sequence === 2 && b1.sequence === 3, "the next sequence continues across categories", `${a1.sequence} ${a2.sequence} ${b1.sequence}`);
     const taken = await mk("Sprite", 4, catA.id, { sequence: 1 });
-    assert(taken.status === 409 && taken.json?.errors?.[0]?.code === "SEQUENCE_TAKEN" && /already used by "Cola"/.test(taken.json.message), "a sequence already used in the category is refused (409)", j(taken));
+    assert(taken.status === 409 && taken.json?.errors?.[0]?.code === "SEQUENCE_TAKEN" && /already used by "Cola"/.test(taken.json.message), "a sequence already used is refused (409)", j(taken));
     const sameInOther = await mk("Cappuccino", 5, catB.id, { sequence: 2 });
-    assert(sameInOther.status === 201 && sameInOther.json.data.sequence === 2, "the same number is fine in another category", j(sameInOther));
+    assert(sameInOther.status === 409 && sameInOther.json?.errors?.[0]?.code === "SEQUENCE_TAKEN", "the same number is refused in another category too", j(sameInOther));
     const patchTaken = await api("PATCH", `/api/v1/products/${a2.id}`, { sequence: 1 });
     assert(patchTaken.status === 409, "editing to a used sequence is refused (409)", j(patchTaken));
     const patchFree = await api("PATCH", `/api/v1/products/${a2.id}`, { sequence: 7 });
     assert(patchFree.status === 200 && patchFree.json.data.sequence === 7, "editing to a free sequence works", j(patchFree));
     const moved = await api("PATCH", `/api/v1/products/${b1.id}`, { categoryId: catA.id });
-    assert(moved.status === 200 && moved.json.data.sequence === 8, "moving to a category where the number is taken gives the next free number", j(moved));
+    assert(moved.status === 200 && moved.json.data.sequence === 3, "moving to another category keeps the number", j(moved));
     const batch = await api("POST", `/api/v1/categories/${catB.id}/products`, {
       products: [
         { barcode: code(6), name: "Te", salePrice: "15", purchasePrice: "2", taxId: tax25.id },
         { barcode: code(7), name: "Kakao", salePrice: "25", purchasePrice: "4", taxId: tax25.id },
       ],
     });
-    assert(batch.status === 201 && batch.json.data.map((p) => p.sequence).join(",") === "3,4", "batch add continues the category's numbering", j(batch));
+    assert(batch.status === 201 && batch.json.data.map((p) => p.sequence).join(",") === "8,9", "batch add continues the numbering", j(batch));
 
     // ---------- Limits ----------
     const longBarcode = await mk("Lang stregkode", "123456789012345678901", catA.id, { barcode: "123456789012345678901" });

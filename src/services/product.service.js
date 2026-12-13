@@ -36,8 +36,7 @@ import {
   assertSequenceFree,
   assertTaxChangeAllowed,
   assertUndoKeepsRules,
-  nextCategorySequence,
-  sequenceForCategoryMove,
+  nextSequence,
 } from "./productRules.js";
 import { getLowMarginPct } from "./settings.service.js";
 import {
@@ -544,8 +543,8 @@ export async function createProductsInCategory(merchantId, categoryId, items, ac
       // Sequence numbers are unique per category; rows are inserted one by one, so the next free
       // number already accounts for the rows created before it in this batch.
       let sequence = payload.sequence;
-      if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, categoryId);
-      else await assertSequenceFree(tx, merchantId, categoryId, sequence);
+      if (sequence === undefined) sequence = await nextSequence(tx, merchantId);
+      else await assertSequenceFree(tx, merchantId, sequence);
       const cleanBarcode = payload.barcode.trim();
 
       const [created] = await tx
@@ -628,8 +627,8 @@ export async function createProduct(merchantId, payload, actorUserId) {
 
     // Sequence: next free number in the product's category, or the given one if it is free there.
     let sequence = payload.sequence;
-    if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, payload.categoryId);
-    else await assertSequenceFree(tx, merchantId, payload.categoryId, sequence);
+    if (sequence === undefined) sequence = await nextSequence(tx, merchantId);
+    else await assertSequenceFree(tx, merchantId, sequence);
 
     const cleanBarcode = payload.barcode.trim();
 
@@ -725,13 +724,9 @@ export async function updateProduct(merchantId, productId, patch, actorUserId) {
     if (patch.isStarred !== undefined) updates.isStarred = patch.isStarred;
     if (patch.isActive !== undefined) updates.isActive = patch.isActive;
 
-    // Sequence stays unique within the category. Moving to another category without a new
-    // sequence keeps the number if it is free there, otherwise takes the next free one.
-    const targetCategoryId = patch.categoryId !== undefined ? patch.categoryId : existing.categoryId;
+    // Sequence numbers are unique across all products; moving category keeps the number.
     if (patch.sequence !== undefined) {
-      await assertSequenceFree(tx, merchantId, targetCategoryId, patch.sequence, existing.id);
-    } else if (targetCategoryId !== existing.categoryId) {
-      updates.sequence = await sequenceForCategoryMove(tx, merchantId, targetCategoryId, existing.sequence, existing.id);
+      await assertSequenceFree(tx, merchantId, patch.sequence, existing.id);
     }
 
     if (patch.taxId !== undefined || patch.taxRate !== undefined) {
@@ -848,8 +843,6 @@ export async function bulkUpdateProducts(merchantId, { productIds, operation }, 
         case "category":
           if (row.categoryId !== operation.categoryId) {
             updates.categoryId = operation.categoryId;
-            // Rows are updated one by one, so each one sees the numbers taken by the previous ones.
-            updates.sequence = await sequenceForCategoryMove(tx, merchantId, operation.categoryId, row.sequence, row.id);
           }
           break;
         case "tax":
@@ -1203,7 +1196,7 @@ export async function importProductsFromSpreadsheet(
   const seenBarcodes = new Map();
   // Sequence numbers are unique per category: taken = existing products, plus rows earlier in the file.
   const sequenceOwner = new Map();
-  for (const p of existingProducts) if (!p.deletedAt) sequenceOwner.set(`${p.categoryId}:${p.sequence}`, { id: p.id, name: p.name });
+  for (const p of existingProducts) if (!p.deletedAt) sequenceOwner.set(p.sequence, { id: p.id, name: p.name });
   const fileSequences = new Map();
   const categoriesToCreateSet = new Set();
   const evaluatedRows = [];
@@ -1379,14 +1372,12 @@ export async function importProductsFromSpreadsheet(
     }
 
     if (sequence !== undefined && (action === "create" || action === "update")) {
-      const catKey = resolvedCategory ? resolvedCategory.id : `new:${categoryRaw.toLowerCase()}`;
-      const key = `${catKey}:${sequence}`;
+      const key = sequence;
       const owner = sequenceOwner.get(key);
-      const categoryLabel = resolvedCategory?.name || categoryRaw || "the category";
       if (owner && owner.id !== existingProduct?.id) {
-        errors.push(`Sequence ${sequence} is already used by "${owner.name}" in ${categoryLabel}`);
+        errors.push(`Sequence ${sequence} is already used by "${owner.name}"`);
       } else if (fileSequences.has(key)) {
-        errors.push(`Sequence ${sequence} is used twice in ${categoryLabel} (first at row ${fileSequences.get(key)})`);
+        errors.push(`Sequence ${sequence} is used twice in the file (first at row ${fileSequences.get(key)})`);
       } else {
         fileSequences.set(key, rowNumber);
       }
@@ -1536,8 +1527,8 @@ export async function importProductsFromSpreadsheet(
 
       if (row.action === "create") {
         let sequence = spec.sequence;
-        if (sequence === undefined) sequence = await nextCategorySequence(tx, merchantId, resolvedCat.id);
-        else await assertSequenceFree(tx, merchantId, resolvedCat.id, sequence);
+        if (sequence === undefined) sequence = await nextSequence(tx, merchantId);
+        else await assertSequenceFree(tx, merchantId, sequence);
         const [created] = await tx
           .insert(products)
           .values({
@@ -1576,9 +1567,7 @@ export async function importProductsFromSpreadsheet(
         let sequence = prev.sequence;
         if (spec.sequence !== undefined) {
           sequence = spec.sequence;
-          await assertSequenceFree(tx, merchantId, resolvedCat.id, sequence, prev.id);
-        } else if (resolvedCat.id !== prev.categoryId) {
-          sequence = await sequenceForCategoryMove(tx, merchantId, resolvedCat.id, prev.sequence, prev.id);
+          await assertSequenceFree(tx, merchantId, sequence, prev.id);
         }
         if (spec.taxRateBps !== prev.taxRateBps) await assertTaxChangeAllowed(tx, merchantId, [prev], spec.taxRateBps);
         const [updated] = await tx

@@ -361,10 +361,10 @@ export const products = pgTable(
       .where(sql`deleted_at IS NULL`),
     index("products_merchant_active_cat_idx").on(table.merchantId, table.isActive, table.categoryId),
     index("products_merchant_seq_idx").on(table.merchantId, table.sequence),
-    // A sequence number is used once per category (products not deleted). Migration 0019
-    // renumbered older duplicates before creating it.
-    uniqueIndex("products_merchant_category_seq_idx")
-      .on(table.merchantId, table.categoryId, table.sequence)
+    // A sequence number is used once across all of a merchant's products (not deleted).
+    // Migration 0020 renumbered older duplicates before creating it.
+    uniqueIndex("products_merchant_unique_seq_idx")
+      .on(table.merchantId, table.sequence)
       .where(sql`deleted_at IS NULL`),
     index("products_merchant_starred_idx").on(table.merchantId, table.isStarred),
     index("products_merchant_version_idx").on(table.merchantId, table.version),
