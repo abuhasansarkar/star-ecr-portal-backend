@@ -27,6 +27,7 @@ import { checkDatabaseHealth } from "../config/db.js";
 import { env } from "../config/env.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { ApiError } from "../utils/ApiError.js";
+import { APP_VERSION, STARTED_AT } from "../utils/version.js";
 
 const router = Router();
 
@@ -40,6 +41,9 @@ router.get("/health", async (req, res, next) => {
         {
           status: "healthy",
           database: "connected",
+          version: APP_VERSION,
+          environment: env.NODE_ENV,
+          startedAt: STARTED_AT,
           uptime: process.uptime(),
           timestamp: new Date().toISOString(),
         },

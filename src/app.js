@@ -12,6 +12,7 @@ import { errorHandler } from "./middlewares/error.middleware.js";
 import { requestLog } from "./middlewares/requestLog.middleware.js";
 import { warnOnAuthHostMismatch } from "./config/authUrlCheck.js";
 import { ApiError } from "./utils/ApiError.js";
+import { APP_VERSION } from "./utils/version.js";
 
 const app = express();
 
@@ -160,7 +161,7 @@ app.use("/api/v1", apiRouter);
 app.get("/", (req, res) => {
   res.json({
     name: "StarPay Portal Backend API",
-    version: "1.0.0",
+    version: APP_VERSION,
     status: "running",
     docs: "/api/v1/health",
   });

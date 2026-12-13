@@ -10,7 +10,7 @@
  * still reproduce the signed string.
  */
 import fs from "fs/promises";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import path from "path";
 import crypto from "crypto";
 import { and, asc, desc, eq, gte, inArray, lte, ne, sql } from "drizzle-orm";
@@ -34,6 +34,7 @@ import {
   electronicJournalEvents,
 } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
+import { APP_VERSION } from "../utils/version.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
 import { appendJournalEvent } from "../utils/journal.js";
 import { oreToDkk } from "../utils/pricing.js";
@@ -128,14 +129,7 @@ function journalEventText(e, data) {
 const GROUP_MISC = "G-MISC";
 const NONE = "NONE";
 
-const SOFTWARE_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"));
-    return String(pkg.version || "1.0.0");
-  } catch {
-    return "1.0.0";
-  }
-})();
+const SOFTWARE_VERSION = APP_VERSION;
 
 // ---------------------------------------------------------------- formatting helpers
 
