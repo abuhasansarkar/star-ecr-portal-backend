@@ -92,6 +92,16 @@ async function run() {
     assert(patchFree.status === 200 && patchFree.json.data.sequence === 7, "editing to a free sequence works", j(patchFree));
     const moved = await api("PATCH", `/api/v1/products/${b1.id}`, { categoryId: catA.id });
     assert(moved.status === 200 && moved.json.data.sequence === 3, "moving to another category keeps the number", j(moved));
+    // ---------- Paused products stay visible ----------
+    await api("PATCH", `/api/v1/products/${a1.id}`, { isActive: false });
+    const pausedOnly = await api("GET", `/api/v1/products?status=paused&limit=200`);
+    assert(pausedOnly.status === 200 && pausedOnly.json.data.items.some((p) => p.id === a1.id) && pausedOnly.json.data.items.every((p) => p.isActive === false), "status=paused lists only paused products", j(pausedOnly));
+    const all = await api("GET", `/api/v1/products?status=all&limit=200`);
+    assert(all.json.data.items.some((p) => p.id === a1.id) && all.json.data.items.some((p) => p.id === a2.id), "status=all lists paused and active products", j(all.json.data.summary));
+    const activeOnly = await api("GET", `/api/v1/products?status=active&limit=200`);
+    assert(!activeOnly.json.data.items.some((p) => p.id === a1.id) && activeOnly.json.data.summary.pausedCount >= 1, "status=active hides paused products and the summary counts them", j(activeOnly.json.data.summary));
+    await api("PATCH", `/api/v1/products/${a1.id}`, { isActive: true });
+
     const batch = await api("POST", `/api/v1/categories/${catB.id}/products`, {
       products: [
         { barcode: code(6), name: "Te", salePrice: "15", purchasePrice: "2", taxId: tax25.id },

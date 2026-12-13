@@ -200,11 +200,15 @@ function buildProductWhereExpr(merchantId, filters) {
     lowMarginOnly,
     maxMargin = LOW_MARGIN_THRESHOLD_PCT,
     includeInactive,
+    status,
   } = filters;
 
   const conditions = [eq(products.merchantId, merchantId), isNull(products.deletedAt)];
 
-  if (!includeInactive) {
+  // Products are never deleted, only paused (isActive = false), so the list can show them.
+  if (status === "paused") {
+    conditions.push(eq(products.isActive, false));
+  } else if (status === "active" || (status === undefined && !includeInactive)) {
     conditions.push(eq(products.isActive, true));
   }
   if (branchId) {
@@ -402,8 +406,9 @@ export async function listProducts(merchantId, filters) {
       .where(whereExpr),
     db
       .select({
-        totalActiveItems: sql`COUNT(*)::int`,
-        starredCount: sql`COUNT(*) FILTER (WHERE ${products.isStarred} = true)::int`,
+        totalActiveItems: sql`COUNT(*) FILTER (WHERE ${products.isActive} = true)::int`,
+        pausedCount: sql`COUNT(*) FILTER (WHERE ${products.isActive} = false)::int`,
+        starredCount: sql`COUNT(*) FILTER (WHERE ${products.isStarred} = true AND ${products.isActive} = true)::int`,
         avgGrossMargin: sql`COALESCE(ROUND(AVG(
           CASE
             WHEN ${products.isTaxInclusive} THEN
@@ -420,10 +425,10 @@ export async function listProducts(merchantId, filters) {
               )::numeric, 1)
               END
           END
-        ), 1), 0)::float`,
+        ) FILTER (WHERE ${products.isActive} = true), 1), 0)::float`,
       })
       .from(products)
-      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt), eq(products.isActive, true))),
+      .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt))),
     db
       .select({
         id: productCategories.id,
@@ -441,6 +446,7 @@ export async function listProducts(merchantId, filters) {
 
   const total = countRows[0]?.total || 0;
   const totalActiveItems = summaryRows[0]?.totalActiveItems || 0;
+  const pausedCount = summaryRows[0]?.pausedCount || 0;
   const starredCount = summaryRows[0]?.starredCount || 0;
   const avgGrossMargin = Number(summaryRows[0]?.avgGrossMargin || 0);
 
@@ -456,6 +462,7 @@ export async function listProducts(merchantId, filters) {
     },
     summary: {
       totalActiveItems,
+      pausedCount,
       avgGrossMargin,
       starredCount,
       quickKeyLimit: QUICK_KEY_LIMIT,

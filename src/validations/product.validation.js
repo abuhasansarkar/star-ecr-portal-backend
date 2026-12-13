@@ -42,6 +42,8 @@ export const listProductsQuerySchema = z.object({
     lowMarginOnly: queryBool.optional(),
     maxMargin: z.coerce.number().min(0).max(100).optional(),
     includeInactive: queryBool.optional(),
+    // all | active | paused. Overrides includeInactive when given.
+    status: z.enum(["all", "active", "paused"]).optional(),
     sortBy: z
       .enum(["sequence", "name", "barcode", "salePrice", "purchasePrice", "updatedAt"])
       .default("sequence"),
@@ -355,6 +357,8 @@ export const exportProductsQuerySchema = z.object({
     lowMarginOnly: queryBool.optional(),
     maxMargin: z.coerce.number().min(0).max(100).optional(),
     includeInactive: queryBool.optional(),
+    // all | active | paused. Overrides includeInactive when given.
+    status: z.enum(["all", "active", "paused"]).optional(),
     sortBy: z
       .enum(["sequence", "name", "barcode", "salePrice", "purchasePrice", "updatedAt"])
       .default("sequence"),
