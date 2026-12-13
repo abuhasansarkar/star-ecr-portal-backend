@@ -30,6 +30,8 @@ import { parseStarEcrSqlDump } from "./starEcrParser.js";
 import { appendJournalEvent } from "../utils/journal.js";
 import { backfillSaftSignatures } from "../utils/saftBackfill.js";
 import { lockMerchantCatalog } from "../services/catalogSync.js";
+import { nextSequence, sequenceHolder } from "../services/productRules.js";
+import { MAX_SEQUENCE } from "../utils/pricing.js";
 
 const DEFAULT_ROLE_PERMISSIONS = {
   manager: { sale: true, refund: true, discount: true, shiftClose: true },
@@ -451,6 +453,13 @@ export async function migrateStarEcrData(tables, options = {}) {
       if (existingProduct) {
         productMap.set(p.product_id, existingProduct.id);
       } else {
+        // Keep the ECR product id as the sequence when it is valid and still free; sequence numbers
+        // are unique across the merchant's products.
+        const ecrSeq = Number(p.product_id);
+        const sequence =
+          Number.isInteger(ecrSeq) && ecrSeq >= 1 && ecrSeq <= MAX_SEQUENCE && !(await sequenceHolder(tx, merchantId, ecrSeq))
+            ? ecrSeq
+            : await nextSequence(tx, merchantId);
         const [inserted] = await tx
           .insert(products)
           .values({
@@ -462,7 +471,7 @@ export async function migrateStarEcrData(tables, options = {}) {
             barcode,
             name: (p.name || `Product ${p.product_id}`).trim(),
             unit: p.unit || "pcs",
-            sequence: p.product_id || 0,
+            sequence,
             description: "",
             currency: env.DEFAULT_CURRENCY,
             salePriceOre,

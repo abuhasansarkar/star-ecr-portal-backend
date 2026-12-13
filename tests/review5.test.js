@@ -7,6 +7,7 @@ import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
+import { migrateStarEcrData } from "../src/db/importStarEcr.js";
 
 const PORT = 5081;
 const BASE = `http://localhost:${PORT}`;
@@ -186,6 +187,23 @@ async function run() {
     assert(useCancelled.status === 400, "a cancelled code cannot pair a register", String(useCancelled.status));
     const pendingAfter = await api("GET", "/api/v1/devices/pairing-codes");
     assert(!pendingAfter.json.data.some((p) => p.id === pc.json.data.id), "a cancelled code leaves the list");
+
+    // ---------- STAR ECR import respects unique sequence numbers ----------
+    // Cola already holds sequence 1; ECR product 1 must take a free number, ECR product 9001 keeps 9001.
+    await migrateStarEcrData(
+      {
+        client: [{ client_id: 990 }],
+        product: [
+          { product_id: 1, client_id: 990, barcode: code(91), name: "ECR Cola" },
+          { product_id: 9001, client_id: 990, barcode: code(92), name: "ECR Te" },
+        ],
+      },
+      { targetEmail: `r5_${stamp}@example.test` }
+    );
+    const imported = await api("GET", `/api/v1/products?status=all&limit=200&q=ECR`);
+    const ecrCola = imported.json?.data?.items?.find((p) => p.name === "ECR Cola");
+    const ecrTe = imported.json?.data?.items?.find((p) => p.name === "ECR Te");
+    assert(ecrCola && ecrCola.sequence !== 1 && ecrTe?.sequence === 9001, "STAR ECR import keeps free ECR ids as sequence and renumbers taken ones", j(imported.json?.data?.items));
   } catch (err) {
     console.error("Unexpected error:", err);
     failed++;

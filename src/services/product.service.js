@@ -547,7 +547,7 @@ export async function createProductsInCategory(merchantId, categoryId, items, ac
         taxRate: payload.taxRate,
       });
 
-      // Sequence numbers are unique per category; rows are inserted one by one, so the next free
+      // Sequence numbers are unique across all products; rows are inserted one by one, so the next free
       // number already accounts for the rows created before it in this batch.
       let sequence = payload.sequence;
       if (sequence === undefined) sequence = await nextSequence(tx, merchantId);
