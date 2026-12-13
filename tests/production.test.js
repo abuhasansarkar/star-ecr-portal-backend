@@ -190,11 +190,11 @@ async function run() {
 
     // ============================ CONFIG CHECK ============================
     const bad = collectConfigIssues(
-      { ...env, CLIENT_ORIGINS: ["http://localhost:3000"], BETTER_AUTH_URL: "http://localhost:5000", BILLING_SELLER_CVR: "", BILLING_SELLER_ADDRESS: "", BILLING_BANK_ACCOUNT: "", BILLING_PROVIDER: "manual", CVR_API_TOKEN: "", CVR_API_USER: "", CVR_API_PASSWORD: "", PAYMENT_PROVIDER: "simulated" },
+      { ...env, SAFT_SIGNING_KEY_PATH: "", SAFT_SIGNING_CERT_PATH: "", CLIENT_ORIGINS: ["http://localhost:3000"], BETTER_AUTH_URL: "http://localhost:5000", BILLING_SELLER_CVR: "", BILLING_SELLER_ADDRESS: "", BILLING_BANK_ACCOUNT: "", BILLING_PROVIDER: "manual", CVR_API_TOKEN: "", CVR_API_USER: "", CVR_API_PASSWORD: "", PAYMENT_PROVIDER: "simulated" },
       { mailerConfigured: false, saftDir: "Z:/does-not-exist" }
     );
     const errorKeys = bad.filter((i) => i.level === "error").map((i) => i.key);
-    for (const key of ["SMTP", "BILLING_SELLER_*", "BILLING_BANK_ACCOUNT", "CLIENT_URL", "BETTER_AUTH_URL", "CVR_API_*"]) {
+    for (const key of ["SMTP", "BILLING_SELLER_*", "BILLING_BANK_ACCOUNT", "CLIENT_URL", "BETTER_AUTH_URL", "CVR_API_*", "SAFT_SIGNING_*"]) {
       assert(errorKeys.includes(key), `config check reports a missing ${key}`, JSON.stringify(errorKeys));
     }
     assert(bad.some((i) => i.key === "PAYMENT_PROVIDER" && i.level === "warning") && bad.some((i) => i.key === "SAF-T XSD"), "config check warns about the card simulator and the missing SAF-T XSD");
@@ -204,6 +204,7 @@ async function run() {
         CLIENT_ORIGINS: ["https://portal.starpay.dk"], BETTER_AUTH_URL: "https://api.starpay.dk",
         BILLING_SELLER_NAME: "StarPay ApS", BILLING_SELLER_CVR: "12345678", BILLING_SELLER_ADDRESS: "Vej 1, 1000 København K", BILLING_SELLER_EMAIL: "faktura@starpay.dk",
         BILLING_BANK_ACCOUNT: "1234 1234567890", BILLING_PROVIDER: "manual", CVR_API_TOKEN: "x", PAYMENT_PROVIDER: "simulated",
+        SAFT_SIGNING_KEY_PATH: "/run/secrets/saft-key.pem", SAFT_SIGNING_CERT_PATH: "/run/secrets/saft-cert.pem",
       },
       { mailerConfigured: true }
     );

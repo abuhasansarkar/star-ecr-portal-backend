@@ -105,6 +105,15 @@ export const env = {
   DEFAULT_VAT_RATE_BPS: Number(process.env.DEFAULT_VAT_RATE_BPS) || 2500,
   SAFT_VERSION: process.env.SAFT_VERSION?.trim() || "1.0",
   SAFT_STORAGE_DIR: process.env.SAFT_STORAGE_DIR?.trim() || resolve(process.cwd(), "storage", "saft-exports"),
+  // SAF-T digital signature (RSA-SHA512, 3072-bit OCES3 organisation certificate). PEM files; convert a
+  // .p12 with `openssl pkcs12 -in cert.p12 -nocerts -out key.pem` and `-clcerts -nokeys -out cert.pem`.
+  SAFT_SIGNING_KEY_PATH: process.env.SAFT_SIGNING_KEY_PATH?.trim() || "",
+  SAFT_SIGNING_KEY_PASSPHRASE: process.env.SAFT_SIGNING_KEY_PASSPHRASE || "",
+  SAFT_SIGNING_CERT_PATH: process.env.SAFT_SIGNING_CERT_PATH?.trim() || "",
+  SAFT_KEY_VERSION: process.env.SAFT_KEY_VERSION?.trim() || "",
+  // Outside production, a generated development key is used when no certificate is configured.
+  // SKAT will not accept those signatures. Set true only for demos running with NODE_ENV=production.
+  SAFT_ALLOW_DEV_SIGNING_KEY: process.env.SAFT_ALLOW_DEV_SIGNING_KEY === "true",
 
   // Card payments. PAYMENT_PROVIDER picks the terminal/PSP adapter (only "simulated" ships today;
   // real adapters plug into src/services/payments/providers). The simulator never moves money, so in

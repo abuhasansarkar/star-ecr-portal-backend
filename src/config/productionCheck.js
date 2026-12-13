@@ -60,6 +60,15 @@ export function collectConfigIssues(e = env, { mailerConfigured = isMailerConfig
   if (!e.DB_SSL && e.DATABASE_URL && !/sslmode=(require|verify)/.test(e.DATABASE_URL) && !/@(localhost|127\.0\.0\.1|postgres)[:/]/.test(e.DATABASE_URL)) {
     add("warning", "DB_SSL", "The database is remote but TLS is not enabled (DB_SSL=true or sslmode=require).");
   }
+  if (!e.SAFT_SIGNING_KEY_PATH || !e.SAFT_SIGNING_CERT_PATH) {
+    add(
+      "error",
+      "SAFT_SIGNING_*",
+      e.SAFT_ALLOW_DEV_SIGNING_KEY
+        ? "SAFT_ALLOW_DEV_SIGNING_KEY=true: sales are signed with a development key that SKAT does not accept. Set SAFT_SIGNING_KEY_PATH and SAFT_SIGNING_CERT_PATH (OCES3 organisation certificate)."
+        : "No OCES3 signing certificate (SAFT_SIGNING_KEY_PATH, SAFT_SIGNING_CERT_PATH): every sale must be digitally signed, so sales are refused until it is set."
+    );
+  }
   const hasXsd = existsSync(saftDir) && readdirSync(saftDir).some((f) => f.toLowerCase().endsWith(".xsd"));
   if (!hasXsd) {
     add("warning", "SAF-T XSD", "The official SAF-T Cash Register XSD is not in compliance/saft/, so exports are only checked for well-formed XML.");

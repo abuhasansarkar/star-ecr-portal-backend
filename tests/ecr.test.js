@@ -431,8 +431,13 @@ async function runEcrTests() {
     });
     const saftXmlText = await saftDownloadRes.text();
     assert(
-      saftDownloadRes.ok && saftXmlText.includes("<AuditFile") && saftXmlText.includes("<CashTransaction>"),
-      "SAF-T Export XML Download Returns Valid AuditFile XML"
+      saftDownloadRes.ok &&
+        saftXmlText.includes('<auditfile xmlns="urn:StandardAuditFile-Taxation-CashRegister:DK">') &&
+        saftXmlText.includes("<cashtransaction>") &&
+        saftXmlText.includes("<signature>") &&
+        saftXmlText.includes("<certificateData>") &&
+        saftXmlText.includes("<predefinedBasicID>11001</predefinedBasicID>"),
+      "SAF-T Export XML Uses The Danish Cash Register Format With Signatures"
     );
 
     const auditRes = await fetch(`${BASE_URL}/api/v1/compliance/audit-logs`, {

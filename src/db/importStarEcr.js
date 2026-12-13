@@ -28,6 +28,7 @@ import {
 import { eq, and, isNull } from "drizzle-orm";
 import { parseStarEcrSqlDump } from "./starEcrParser.js";
 import { appendJournalEvent } from "../utils/journal.js";
+import { backfillSaftSignatures } from "../utils/saftBackfill.js";
 import { lockMerchantCatalog } from "../services/catalogSync.js";
 
 const DEFAULT_ROLE_PERMISSIONS = {
@@ -801,6 +802,12 @@ export async function migrateStarEcrData(tables, options = {}) {
         status: sq.status || "pending",
       });
       summary.imported.syncQueue++;
+    }
+
+    // Imported sales arrive without SAF-T signatures: sign each register chain in time order.
+    if (summary.imported.transactions > 0) {
+      const signing = await backfillSaftSignatures(tx);
+      summary.imported.saftSignedTransactions = signing.signed;
     }
   });
 

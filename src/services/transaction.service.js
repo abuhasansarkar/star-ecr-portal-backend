@@ -1,6 +1,4 @@
 import crypto from "crypto";
-import fs from "fs/promises";
-import path from "path";
 import { db } from "../config/db.js";
 import {
   user as userTable,
@@ -15,7 +13,6 @@ import {
   transactionLines,
   transactionPayments,
   electronicJournalEvents,
-  saftExports,
   shifts,
   syncOutboundQueue,
   productLinks,
@@ -33,6 +30,7 @@ import {
 } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
 import { appendJournalEvent } from "../utils/journal.js";
+import { signPosTransaction } from "../utils/saftSignature.js";
 import { ensureDefaultPaymentMethods, assertStaffRolePermission, isStaffSessionExpired, STAFF_SESSION_MAX_HOURS } from "./branch.service.js";
 import {
   CARD_METHOD_CODE,
@@ -458,9 +456,27 @@ export async function createPosTransaction(merchantId, payload) {
     const isTraining = payload.isTraining ?? false;
     const receiptNumber = await nextReceiptNumber(tx, merchantId, isTraining);
 
+    // SAF-T: sign at completion, with the exact id, time and amounts stored on the row.
+    const txId = crypto.randomUUID();
+    const transactionDatetime = new Date();
+    const saftColumns = await signPosTransaction(tx, merchantId, {
+      id: txId,
+      receiptNumber,
+      isTraining,
+      transactionDatetime,
+      staffUserId: payload.staffUserId ?? null,
+      deviceId: payload.deviceId ?? null,
+      grossAmountOre: totalGrossOre,
+      netAmountOre: totalNetOre,
+      originalTransactionId: null,
+    });
+
     const [createdTx] = await tx
       .insert(posTransactions)
       .values({
+        id: txId,
+        transactionDatetime,
+        ...saftColumns,
         merchantId,
         branchId: payload.branchId ?? null,
         deviceId: payload.deviceId ?? null,
@@ -620,9 +636,26 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
 
     const receiptNumber = await nextReceiptNumber(tx, merchantId, orig.isTraining);
 
+    const refundId = crypto.randomUUID();
+    const refundDatetime = new Date();
+    const refundSaftColumns = await signPosTransaction(tx, merchantId, {
+      id: refundId,
+      receiptNumber,
+      isTraining: orig.isTraining,
+      transactionDatetime: refundDatetime,
+      staffUserId: payload.staffUserId ?? orig.staffUserId,
+      deviceId: payload.deviceId ?? orig.deviceId,
+      grossAmountOre: plan.grossOre,
+      netAmountOre: plan.netOre,
+      originalTransactionId: orig.id,
+    });
+
     const [refundTx] = await tx
       .insert(posTransactions)
       .values({
+        id: refundId,
+        transactionDatetime: refundDatetime,
+        ...refundSaftColumns,
         merchantId,
         branchId: payload.branchId ?? orig.branchId,
         deviceId: payload.deviceId ?? orig.deviceId,
@@ -973,339 +1006,8 @@ export async function listElectronicJournalEvents(merchantId, filters) {
   return rows;
 }
 
-const SAFT_EXPORT_DIR = path.resolve(env.SAFT_STORAGE_DIR);
-
-function escapeXml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-function formatXmlAmount(ore) {
-  return oreToDkk(ore).toFixed(2);
-}
-
-function buildSaftXml({
-  merchant,
-  branchRows,
-  registerRows,
-  taxRows,
-  methodRows,
-  staffRows,
-  txs,
-  linesByTx,
-  paymentsByTx,
-  exportType,
-  start,
-  end,
-  generatedAt,
-  totals,
-}) {
-  const taxXml = taxRows
-    .map(
-      (t) => `      <TaxTableEntry>
-        <TaxType>VAT</TaxType>
-        <TaxCode>${escapeXml(t.code || t.id)}</TaxCode>
-        <Description>${escapeXml(t.name)}</Description>
-        <TaxPercentage>${bpsToTaxRate(t.rateBps).toFixed(2)}</TaxPercentage>
-      </TaxTableEntry>`
-    )
-    .join("\n");
-
-  const branchXml = branchRows
-    .map(
-      (b) => `      <Location>
-        <LocationID>${escapeXml(b.id)}</LocationID>
-        <Name>${escapeXml(b.name)}</Name>
-        <StreetAddress>${escapeXml(b.addressStreet || "")}</StreetAddress>
-        <PostalCode>${escapeXml(b.addressPostal || "")}</PostalCode>
-        <City>${escapeXml(b.addressCity || "")}</City>
-      </Location>`
-    )
-    .join("\n");
-
-  const registerXml = registerRows
-    .map(
-      (r) => `      <CashRegister>
-        <RegisterID>${escapeXml(r.terminalId)}</RegisterID>
-        <SerialNumber>${escapeXml(r.serialNumber || r.id)}</SerialNumber>
-        <Model>${escapeXml(r.model || "StarPay-ECR")}</Model>
-      </CashRegister>`
-    )
-    .join("\n");
-
-  const methodById = new Map(methodRows.map((m) => [m.id, m]));
-  const staffById = new Map(staffRows.map((s) => [s.id, s]));
-
-  const txXml = txs
-    .map((t) => {
-      const txLines = linesByTx.get(t.id) || [];
-      const txPayments = paymentsByTx.get(t.id) || [];
-      const staff = t.staffUserId ? staffById.get(t.staffUserId) : null;
-
-      const linesXml = txLines
-        .map(
-          (l) => `        <Line>
-          <LineNumber>${l.sequenceNo}</LineNumber>
-          <ProductCode>${escapeXml(l.productCode || l.productId || "")}</ProductCode>
-          <ProductDescription>${escapeXml(l.productName)}</ProductDescription>
-          <Quantity>${(l.quantityMilli / 1000).toFixed(3)}</Quantity>
-          <UnitPriceExVAT>${formatXmlAmount(l.unitPriceExVatOre)}</UnitPriceExVAT>
-          <DiscountAmount>${formatXmlAmount(l.lineDiscountOre)}</DiscountAmount>
-          <NetAmount>${formatXmlAmount(l.lineNetOre)}</NetAmount>
-          <VatRate>${bpsToTaxRate(l.lineVatRateBps).toFixed(2)}</VatRate>
-          <VatAmount>${formatXmlAmount(l.lineVatOre)}</VatAmount>
-          <GrossAmount>${formatXmlAmount(l.lineGrossOre)}</GrossAmount>
-        </Line>`
-        )
-        .join("\n");
-
-      const paymentsXml = txPayments
-        .map((p) => {
-          const m = p.paymentMethodId ? methodById.get(p.paymentMethodId) : null;
-          return `        <Payment>
-          <PaymentType>${escapeXml(m?.code || "UNKNOWN")}</PaymentType>
-          <PaidAmount>${formatXmlAmount(p.amountOre)}</PaidAmount>
-          <Currency>${escapeXml(p.currency)}</Currency>
-          <IsChange>${p.isChange ? "true" : "false"}</IsChange>
-        </Payment>`;
-        })
-        .join("\n");
-
-      return `      <CashTransaction>
-        <TransactionID>${escapeXml(t.id)}</TransactionID>
-        <ReceiptNumber>${t.receiptNumber}</ReceiptNumber>
-        <TransactionDateTime>${t.transactionDatetime.toISOString()}</TransactionDateTime>
-        <Status>${escapeXml(t.status)}</Status>
-        <OriginalTransactionID>${escapeXml(t.originalTransactionId || "")}</OriginalTransactionID>
-        <Cashier>${escapeXml(staff?.username || "")}</Cashier>
-        <NetTotal>${formatXmlAmount(t.netAmountOre)}</NetTotal>
-        <VatTotal>${formatXmlAmount(t.totalVatAmountOre)}</VatTotal>
-        <GrossTotal>${formatXmlAmount(t.grossAmountOre)}</GrossTotal>
-        <CashRounding>${formatXmlAmount(t.roundingOre || 0)}</CashRounding>
-${linesXml}
-${paymentsXml}
-      </CashTransaction>`;
-    })
-    .join("\n");
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<AuditFile xmlns="urn:StandardAuditFile-Taxation-Financial:DK">
-  <Header>
-    <AuditFileVersion>${escapeXml(env.SAFT_VERSION)}</AuditFileVersion>
-    <AuditFileCountry>DK</AuditFileCountry>
-    <AuditFileDateCreated>${generatedAt.toISOString()}</AuditFileDateCreated>
-    <ExportType>${escapeXml(exportType)}</ExportType>
-    <SoftwareCompanyName>StarPay</SoftwareCompanyName>
-    <SoftwareID>StarPay-Portal-Backend</SoftwareID>
-    <Company>
-      <RegistrationNumber>${escapeXml(merchant?.cvr || "")}</RegistrationNumber>
-      <Name>${escapeXml(merchant?.companyName || merchant?.name || "")}</Name>
-      <Address>
-        <StreetName>${escapeXml([merchant?.addressStreet, merchant?.addressNumber].filter(Boolean).join(" "))}</StreetName>
-        <City>${escapeXml(merchant?.city || "")}</City>
-        <PostalCode>${escapeXml(merchant?.postCode || "")}</PostalCode>
-        <Country>DK</Country>
-      </Address>
-    </Company>
-    <DefaultCurrencyCode>${escapeXml(env.DEFAULT_CURRENCY)}</DefaultCurrencyCode>
-    <SelectionCriteria>
-      <PeriodStart>${start.toISOString()}</PeriodStart>
-      <PeriodEnd>${end.toISOString()}</PeriodEnd>
-    </SelectionCriteria>
-  </Header>
-  <MasterFiles>
-    <Locations>
-${branchXml}
-    </Locations>
-    <CashRegisters>
-${registerXml}
-    </CashRegisters>
-    <TaxTable>
-${taxXml}
-    </TaxTable>
-  </MasterFiles>
-  <SourceDocuments>
-    <CashRegisterTransactions>
-      <NumberOfEntries>${txs.length}</NumberOfEntries>
-      <TotalNet>${formatXmlAmount(totals.netAmountOre)}</TotalNet>
-      <TotalVat>${formatXmlAmount(totals.vatAmountOre)}</TotalVat>
-      <TotalGross>${formatXmlAmount(totals.grossAmountOre)}</TotalGross>
-${txXml}
-    </CashRegisterTransactions>
-  </SourceDocuments>
-</AuditFile>
-`;
-}
-
-export async function generateSaftExport(merchantId, { branchId = null, deviceId = null, exportType = "PERIODIC", periodStart, periodEnd }, actorUserId) {
-  await assertMerchantRefsOwned(db, merchantId, { branchId, deviceId });
-
-  const start = new Date(periodStart);
-  const end = new Date(periodEnd);
-  if (start >= end) {
-    throw new ApiError(400, "periodStart must be earlier than periodEnd.");
-  }
-
-  const conditions = [
-    eq(posTransactions.merchantId, merchantId),
-    eq(posTransactions.isTraining, false),
-    gte(posTransactions.transactionDatetime, start),
-    lte(posTransactions.transactionDatetime, end),
-  ];
-  if (branchId) conditions.push(eq(posTransactions.branchId, branchId));
-  if (deviceId) conditions.push(eq(posTransactions.deviceId, deviceId));
-
-  const [txs, [merchant], branchRows, registerRows, taxRows, methodRows, staffRows] = await Promise.all([
-    db.select().from(posTransactions).where(and(...conditions)).orderBy(asc(posTransactions.receiptNumber)),
-    db.select().from(userTable).where(eq(userTable.id, merchantId)).limit(1),
-    db.select().from(branches).where(eq(branches.merchantId, merchantId)),
-    db.select().from(posRegisters).where(eq(posRegisters.merchantId, merchantId)),
-    db.select().from(taxes).where(eq(taxes.merchantId, merchantId)),
-    db.select().from(paymentMethods).where(eq(paymentMethods.merchantId, merchantId)),
-    db.select().from(posStaffAccounts).where(eq(posStaffAccounts.merchantId, merchantId)),
-  ]);
-
-  const txIds = txs.map((t) => t.id);
-  const linesByTx = new Map();
-  const paymentsByTx = new Map();
-  if (txIds.length > 0) {
-    const [allLines, allPayments] = await Promise.all([
-      db
-        .select()
-        .from(transactionLines)
-        .where(inArray(transactionLines.transactionId, txIds))
-        .orderBy(asc(transactionLines.sequenceNo)),
-      db.select().from(transactionPayments).where(inArray(transactionPayments.transactionId, txIds)),
-    ]);
-
-    for (const l of allLines) {
-      const list = linesByTx.get(l.transactionId) || [];
-      list.push(l);
-      linesByTx.set(l.transactionId, list);
-    }
-    for (const p of allPayments) {
-      const list = paymentsByTx.get(p.transactionId) || [];
-      list.push(p);
-      paymentsByTx.set(p.transactionId, list);
-    }
-  }
-
-  const totals = txs.reduce(
-    (acc, t) => {
-      acc.netAmountOre += t.netAmountOre;
-      acc.vatAmountOre += t.totalVatAmountOre;
-      acc.grossAmountOre += t.grossAmountOre;
-      return acc;
-    },
-    { netAmountOre: 0, vatAmountOre: 0, grossAmountOre: 0 }
-  );
-
-  const summaryJson = {
-    saftVersion: env.SAFT_VERSION,
-    currency: env.DEFAULT_CURRENCY,
-    transactionCount: txs.length,
-    netAmount: oreToDkk(totals.netAmountOre),
-    vatAmount: oreToDkk(totals.vatAmountOre),
-    grossAmount: oreToDkk(totals.grossAmountOre),
-  };
-
-  const generatedAt = new Date();
-  const xmlContent = buildSaftXml({
-    merchant,
-    branchRows,
-    registerRows,
-    taxRows,
-    methodRows,
-    staffRows,
-    txs,
-    linesByTx,
-    paymentsByTx,
-    exportType,
-    start,
-    end,
-    generatedAt,
-    totals,
-  });
-
-  const fileHash = crypto.createHash("sha256").update(xmlContent, "utf8").digest("hex");
-  const filename = `saft-${merchantId.slice(0, 8)}-${start.toISOString().slice(0, 10)}-${crypto.randomUUID().slice(0, 8)}.xml`;
-
-  await fs.mkdir(SAFT_EXPORT_DIR, { recursive: true });
-  await fs.writeFile(path.join(SAFT_EXPORT_DIR, filename), xmlContent, "utf8");
-
-  const [created] = await db
-    .insert(saftExports)
-    .values({
-      merchantId,
-      branchId,
-      deviceId,
-      exportType,
-      saftVersion: env.SAFT_VERSION,
-      periodStart: start,
-      periodEnd: end,
-      generatedAt,
-      generatedByUserId: actorUserId,
-      fileHash,
-      filePath: filename,
-      summaryJson,
-    })
-    .returning();
-
-  await appendJournalEvent(db, {
-    merchantId,
-    branchId,
-    deviceId,
-    eventType: "SAFT_EXPORT",
-    data: {
-      exportId: created.id,
-      exportType,
-      periodStart: start.toISOString(),
-      periodEnd: end.toISOString(),
-      transactionCount: txs.length,
-      fileHash,
-    },
-  });
-
-  return created;
-}
-
-export async function getSaftExportDownload(merchantId, exportId) {
-  const [record] = await db
-    .select()
-    .from(saftExports)
-    .where(and(eq(saftExports.id, exportId), eq(saftExports.merchantId, merchantId)))
-    .limit(1);
-
-  if (!record || !record.filePath) {
-    throw new ApiError(404, "SAF-T export not found.");
-  }
-
-  const safeFilename = path.basename(record.filePath);
-  const fullPath = path.join(SAFT_EXPORT_DIR, safeFilename);
-
-  try {
-    const xml = await fs.readFile(fullPath, "utf8");
-    return { filename: safeFilename, xml };
-  } catch {
-    throw new ApiError(404, "SAF-T export XML file is no longer available on disk.");
-  }
-}
-
-export async function listSaftExports(merchantId, { page = 1, limit = 100 } = {}) {
-  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 200);
-  const safePage = Math.max(Number(page) || 1, 1);
-  return db
-    .select()
-    .from(saftExports)
-    .where(eq(saftExports.merchantId, merchantId))
-    .orderBy(desc(saftExports.generatedAt))
-    .limit(safeLimit)
-    .offset((safePage - 1) * safeLimit);
-}
+// Danish SAF-T Cash Register export lives in saft.service.js (kept exported here for existing imports).
+export { generateSaftExport, getSaftExportDownload, listSaftExports } from "./saft.service.js";
 
 export async function getOutboundSyncQueue(merchantId, { status = "pending", limit = 100 }) {
   return db

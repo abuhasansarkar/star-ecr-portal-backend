@@ -4,7 +4,8 @@
  *
  *   node scripts/validate-saft.js [file.xml ...]
  *
- * Without arguments it checks every *.xml in SAFT_STORAGE_DIR. Uses xmllint (libxml2):
+ * Without arguments it checks every *.xml in SAFT_STORAGE_DIR. Uses xmllint (libxml2), or on Windows
+ * without xmllint the .NET schema validator (scripts/validate-saft.ps1):
  *  - always: well-formedness
  *  - when an XSD is present (SAFT_XSD_PATH, or the first *.xsd in compliance/saft/): full schema validation
  * Exit code 1 on any invalid file, so CI fails.
@@ -33,17 +34,32 @@ function findFiles() {
   return fs.readdirSync(dir).filter((f) => f.endsWith(".xml")).map((f) => path.join(dir, f));
 }
 
-const probe = spawnSync("xmllint", ["--version"], { encoding: "utf8" });
-if (probe.error) {
-  console.error("xmllint is not installed (apt-get install libxml2-utils / brew install libxml2 / choco install xsltproc).");
-  process.exit(1);
-}
-
 const xsd = findXsd();
 const files = findFiles();
 if (files.length === 0) {
   console.log("No SAF-T XML files to validate.");
   process.exit(0);
+}
+
+const probe = spawnSync("xmllint", ["--version"], { encoding: "utf8" });
+if (probe.error) {
+  if (process.platform === "win32" && xsd) {
+    console.log(`Validating ${files.length} file(s) against ${path.relative(root, xsd)} (.NET, xmllint not installed)`);
+    const ps = spawnSync(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(root, "scripts", "validate-saft.ps1"), "-Xsd", xsd, ...files],
+      { encoding: "utf8" }
+    );
+    process.stdout.write(ps.stdout || "");
+    if (ps.status !== 0) {
+      console.error(ps.stderr || "SAF-T validation failed.");
+      process.exit(1);
+    }
+    console.log("All SAF-T files valid.");
+    process.exit(0);
+  }
+  console.error("xmllint is not installed (apt-get install libxml2-utils / brew install libxml2 / choco install xsltproc).");
+  process.exit(1);
 }
 console.log(xsd ? `Validating ${files.length} file(s) against ${path.relative(root, xsd)}` : `No XSD found in compliance/saft/: checking well-formedness of ${files.length} file(s) only.`);
 

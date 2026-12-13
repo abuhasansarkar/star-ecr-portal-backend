@@ -582,6 +582,19 @@ export const posTransactions = pgTable(
     // Loyalty customer (phase 5). Optional; kept when the customer is anonymised (GDPR erasure).
     customerId: uuid("customer_id").references(() => customers.id, { onDelete: "set null" }),
     isTraining: boolean("is_training").default(false).notNull(),
+    // Danish SAF-T digital signature, created when the sale is completed (never at export time).
+    // One RSA-SHA512 chain per register (saftRegisterId); saftSignedData is the exact string signed:
+    // previous_signature;nr;transID;transType;transDate;transTime;empID;transAmntIn;transAmntEx;registerID;companyIdent
+    saftRegisterId: varchar("saft_register_id", { length: 100 }),
+    saftChainSeq: integer("saft_chain_seq"),
+    saftNr: varchar("saft_nr", { length: 36 }),
+    saftTransType: varchar("saft_trans_type", { length: 36 }),
+    saftEmpId: varchar("saft_emp_id", { length: 36 }),
+    saftTransDate: varchar("saft_trans_date", { length: 10 }),
+    saftTransTime: varchar("saft_trans_time", { length: 8 }),
+    saftSignedData: text("saft_signed_data"),
+    saftSignature: text("saft_signature"),
+    saftKeyVersion: varchar("saft_key_version", { length: 50 }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
       .default(sql`CURRENT_TIMESTAMP`)
       .notNull(),
@@ -589,6 +602,9 @@ export const posTransactions = pgTable(
   (table) => [
     // Training receipts use their own numbering so real receipt numbers stay gap-free.
     uniqueIndex("pos_transactions_merchant_receipt_idx").on(table.merchantId, table.isTraining, table.receiptNumber),
+    uniqueIndex("pos_transactions_saft_chain_idx")
+      .on(table.merchantId, table.saftRegisterId, table.saftChainSeq)
+      .where(sql`saft_chain_seq IS NOT NULL`),
     uniqueIndex("pos_transactions_merchant_client_tx_idx")
       .on(table.merchantId, table.clientTransactionId)
       .where(sql`client_transaction_id IS NOT NULL`),
@@ -704,6 +720,20 @@ export const saftExports = pgTable(
     index("saft_exports_merchant_period_idx").on(table.merchantId, table.periodStart, table.periodEnd),
   ]
 );
+
+/**
+ * Certificates used for SAF-T signatures, by key version. Exported as <certificateData> (PEM X.509,
+ * no private key) next to every signature. Append-only (DB trigger).
+ */
+export const saftCertificates = pgTable("saft_certificates", {
+  keyVersion: varchar("key_version", { length: 50 }).primaryKey(),
+  certificatePem: text("certificate_pem").notNull(),
+  fingerprint: varchar("fingerprint", { length: 128 }).notNull(),
+  isDevelopmentKey: boolean("is_development_key").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
+    .default(sql`CURRENT_TIMESTAMP`)
+    .notNull(),
+});
 
 /**
  * Z-reports (daily closing reports). Append-only (DB trigger), one gap-free sequence per register

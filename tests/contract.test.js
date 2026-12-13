@@ -310,7 +310,10 @@ async function run() {
     const dl = await api("GET", `/api/v1/compliance/saft-exports/${saft.json?.data?.id}/download`);
     assert(dl.status === 200 && (dl.headers.get("content-type") || "").includes("xml") && /attachment; filename=/.test(dl.headers.get("content-disposition") || ""),
       "SAF-T XML download has XML content type and attachment filename");
-    assert((dl.text || "").includes("<CashRounding>") || (dl.text || "").includes("CashRounding"), "SAF-T XML includes cash rounding");
+    assert(
+      (dl.text || "").includes("<auditfile xmlns=\"urn:StandardAuditFile-Taxation-CashRegister:DK\">") && (dl.text || "").includes("<roundingAmnt>"),
+      "SAF-T XML is the Danish cash register format and includes cash rounding"
+    );
 
     const audit = await api("GET", "/api/v1/compliance/audit-logs?limit=200");
     hasKeys(audit.json?.data?.[0], ["id", "entityType", "entityId", "action", "changeDatetime", "oldValues", "newValues"], "ConfigAuditLog");
