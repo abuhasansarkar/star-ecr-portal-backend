@@ -133,7 +133,7 @@ export function renderReceiptHtml({ tx, merchant, branch, register, staff, metho
     ${tx.isTraining ? `<div class="banner">TRÆNING – IKKE GYLDIG KVITTERING</div>` : ""}
     ${isRefund ? `<div class="banner">RETUR${original ? ` AF KVITTERING NR. ${escapeHtml(original.receiptNumber)}` : ""}</div>` : ""}
     <table class="small">
-      ${row(isRefund ? "Returkvittering nr." : "Kvittering nr.", `${tx.isTraining ? "T-" : ""}${escapeHtml(tx.receiptNumber)}`)}
+      ${row(isRefund ? "Returkvittering nr." : "Kvittering nr.", escapeHtml(tx.receiptNumber))}
       ${row("Dato", escapeHtml(formatDateTimeDa(tx.transactionDatetime, timeZone)))}
       ${register ? row("Kasse", escapeHtml(register.terminalId)) : row("Kasse", "Web")}
       ${staff ? row("Ekspedient", escapeHtml(staff.username)) : ""}

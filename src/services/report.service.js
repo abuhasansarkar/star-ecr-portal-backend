@@ -218,9 +218,18 @@ export function serializeReport(row, { type = "Z", scopeLabel } = {}) {
 
 /** X-report: live, non-closing preview of what the next Z-report would contain. */
 export async function getXReport(merchantId, deviceId) {
-  const scope = await resolveScope(db, merchantId, deviceId);
-  const previous = await lastZReport(db, merchantId, scope.scopeKey);
-  const totals = await computeTotals(db, merchantId, scope, previous);
+  const { scope, previous, totals } = await xReportTotals(db, merchantId, deviceId);
+  return serializeXReport(scope, previous, totals, new Date());
+}
+
+async function xReportTotals(executor, merchantId, deviceId) {
+  const scope = await resolveScope(executor, merchantId, deviceId);
+  const previous = await lastZReport(executor, merchantId, scope.scopeKey);
+  const totals = await computeTotals(executor, merchantId, scope, previous);
+  return { scope, previous, totals };
+}
+
+function serializeXReport(scope, previous, totals, takenAt) {
   return serializeReport(
     {
       ...totals,
@@ -228,12 +237,42 @@ export async function getXReport(merchantId, deviceId) {
       deviceId: scope.deviceId,
       branchId: scope.branchId,
       zNumber: (previous?.zNumber ?? 0) + 1,
-      periodEnd: new Date(),
+      periodEnd: takenAt,
       vatBreakdown: totals.vatBreakdown,
       paymentBreakdown: totals.paymentBreakdown,
     },
     { type: "X", scopeLabel: scope.label }
   );
+}
+
+/**
+ * Printed X-report. Unlike the on-screen preview it is a cash register event: it is journaled
+ * (X_REPORT) with the figures and watermarks the SAF-T export needs to write it as event 13008.
+ */
+export async function takeXReport(merchantId, deviceId, actorUserId) {
+  return db.transaction(async (tx) => {
+    // Same lock as a Z-report, so the watermark covers exactly the receipts on the printout.
+    await lockMerchantReceipts(tx, merchantId);
+    const { scope, previous, totals } = await xReportTotals(tx, merchantId, deviceId);
+    const takenAt = new Date();
+    await appendJournalEvent(tx, {
+      merchantId,
+      branchId: scope.branchId,
+      deviceId: scope.deviceId,
+      eventType: "X_REPORT",
+      eventDatetime: takenAt,
+      data: {
+        scope: scope.scopeKey,
+        takenByUserId: actorUserId ?? merchantId,
+        nextZNumber: (previous?.zNumber ?? 0) + 1,
+        previousZReportId: previous?.id ?? null,
+        previousReceiptWatermark: previous?.receiptWatermark ?? 0,
+        periodStart: totals.periodStart ? new Date(totals.periodStart).toISOString() : null,
+        ...totals,
+      },
+    });
+    return serializeXReport(scope, previous, totals, takenAt);
+  });
 }
 
 /** Z-report: closes the period for the scope. Append-only, gap-free numbering, journaled. */

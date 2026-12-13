@@ -454,6 +454,9 @@ export const posStaffAccounts = pgTable(
     branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
     roleId: uuid("role_id").references(() => posRoles.id, { onDelete: "set null" }),
     username: varchar("username", { length: 50 }).notNull(),
+    // Real name: the SAF-T export must list every employee with first name and surname.
+    firstName: varchar("first_name", { length: 50 }),
+    lastName: varchar("last_name", { length: 100 }),
     passwordHash: varchar("password_hash", { length: 200 }).notNull(),
     active: boolean("active").default(true).notNull(),
     failedLoginCount: integer("failed_login_count").default(0).notNull(),
@@ -600,7 +603,8 @@ export const posTransactions = pgTable(
       .notNull(),
   },
   (table) => [
-    // Training receipts use their own numbering so real receipt numbers stay gap-free.
+    // One receipt series per merchant (SAF-T: nr is unique and sequential per CVR, training receipts
+    // included). Training receipts from before the shared series may repeat a live number, hence isTraining.
     uniqueIndex("pos_transactions_merchant_receipt_idx").on(table.merchantId, table.isTraining, table.receiptNumber),
     uniqueIndex("pos_transactions_saft_chain_idx")
       .on(table.merchantId, table.saftRegisterId, table.saftChainSeq)

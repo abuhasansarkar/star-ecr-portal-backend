@@ -13,7 +13,7 @@ import fs from "fs/promises";
 import { existsSync, readFileSync } from "fs";
 import path from "path";
 import crypto from "crypto";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lte, ne, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import {
@@ -31,6 +31,7 @@ import {
   saftExports,
   saftCertificates,
   zReports,
+  electronicJournalEvents,
 } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
@@ -64,6 +65,66 @@ const LINE_SALE = "L-SALE";
 const LINE_RETURN = "L-RETURN";
 const DISCOUNT_LINE = "D-LINE";
 const EVENT_Z_REPORT = "E-ZREPORT";
+const EVENT_X_REPORT = "E-XREPORT";
+
+/**
+ * Journal event type -> SAF-T event basic (code list v1.3.0, basicType 13). Z_REPORT is not
+ * mapped: Z-reports are exported from z_reports with their full report (13009).
+ */
+const JOURNAL_EVENTS = {
+  STAFF_LOGIN: { id: "E-LOGIN", code: "13003", desc: "Medarbejder logget ind" },
+  STAFF_LOGOUT: { id: "E-LOGOUT", code: "13004", desc: "Medarbejder logget ud" },
+  SHIFT_OPEN: { id: "E-SHIFTOPEN", code: "13999", desc: "Vagt åbnet (byttepenge talt op)" },
+  SHIFT_CLOSE: { id: "E-SHIFTCLOSE", code: "13999", desc: "Vagt lukket (kasse optalt)" },
+  SALE: { id: "E-SALESRECEIPT", code: "13012", desc: "Salgskvittering udskrevet" },
+  REFUND: { id: "E-RETURNRECEIPT", code: "13013", desc: "Returkvittering udskrevet" },
+  TRAINING_SALE: { id: "E-TRAINING", code: "13017", desc: "Træningskvittering" },
+  TRAINING_REFUND: { id: "E-TRAINING", code: "13017", desc: "Træningskvittering" },
+  RECEIPT_COPY: { id: "E-COPY", code: "13014", desc: "Kopikvittering udskrevet" },
+  RECEIPT_EMAIL: { id: "E-COPYEMAIL", code: "13014", desc: "Kopikvittering sendt pr. e-mail" },
+  X_REPORT: { id: EVENT_X_REPORT, code: "13008", desc: "X-rapport" },
+  SAFT_EXPORT: { id: "E-JOURNALEXPORT", code: "13020", desc: "SAF-T eksport af elektronisk journal" },
+  SAFT_SIGNATURE_BACKFILL: { id: "E-SIGNBACKFILL", code: "13999", desc: "SAF-T signering af tidligere transaktioner" },
+};
+
+function journalEventSpec(eventType) {
+  const known = JOURNAL_EVENTS[eventType];
+  if (known) return known;
+  const type = String(eventType || "EVENT").toUpperCase().replace(/[^A-Z0-9_]/g, "");
+  return { id: clip(`E-${type || "EVENT"}`, 36), code: "13999", desc: `Hændelse: ${eventType || "ukendt"}` };
+}
+
+function parseJson(value) {
+  if (value === null || value === undefined || value === "") return {};
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return {};
+  }
+}
+
+function journalEventText(e, data) {
+  switch (e.eventType) {
+    case "SALE":
+    case "TRAINING_SALE":
+      return data.receiptNumber != null ? `Kvittering nr. ${data.receiptNumber}` : null;
+    case "REFUND":
+    case "TRAINING_REFUND":
+      return data.refundReceiptNumber != null
+        ? `Returkvittering nr. ${data.refundReceiptNumber} (retur af nr. ${data.originalReceiptNumber})`
+        : null;
+    case "RECEIPT_COPY":
+    case "RECEIPT_EMAIL":
+      return data.receiptNumber != null ? `Kopi af kvittering nr. ${data.receiptNumber}` : null;
+    case "X_REPORT":
+      return data.nextZNumber != null ? `X-rapport før Z-rapport nr. ${data.nextZNumber}` : "X-rapport";
+    case "SAFT_EXPORT":
+      return data.periodStart ? `Eksport ${data.periodStart} - ${data.periodEnd}` : null;
+    default:
+      return null;
+  }
+}
 const GROUP_MISC = "G-MISC";
 const NONE = "NONE";
 
@@ -178,21 +239,34 @@ function writeAddress(x, tag, a) {
 
 // ---------------------------------------------------------------- data loading
 
-async function loadZBreakdown(merchantId, z, previous) {
-  const deviceFilter = z.scopeKey === WEB_SCOPE ? sql`t.device_id IS NULL` : sql`t.device_id = ${z.scopeKey}`;
-  const fromLive = previous?.receiptWatermark ?? 0;
+/**
+ * Figures of an X- or Z-report that the report row does not store. `r` is
+ * { scopeKey, fromLive, toLive, periodStart, periodEnd, copiesFrom }: the live receipts are those
+ * numbered fromLive < n <= toLive in the scope; receipt copies are counted by when they were made,
+ * after the previous Z-report (copiesFrom) up to this report.
+ */
+async function loadReportBreakdown(merchantId, r) {
+  const deviceFilter = r.scopeKey === WEB_SCOPE ? sql`t.device_id IS NULL` : sql`t.device_id = ${r.scopeKey}`;
   const range = sql`t.merchant_id = ${merchantId} AND NOT t.is_training AND ${deviceFilter}
-    AND t.receipt_number > ${fromLive} AND t.receipt_number <= ${z.receiptWatermark}`;
-  const shiftDevice = z.scopeKey === WEB_SCOPE ? sql`s.device_id IS NULL` : sql`s.device_id = ${z.scopeKey}`;
-  const shiftFrom = z.periodStart ? sql`AND s.start_time > ${z.periodStart}` : sql``;
+    AND t.receipt_number > ${r.fromLive} AND t.receipt_number <= ${r.toLive}`;
+  const shiftDevice = r.scopeKey === WEB_SCOPE ? sql`s.device_id IS NULL` : sql`s.device_id = ${r.scopeKey}`;
+  const shiftFrom = r.periodStart ? sql`AND s.start_time > ${new Date(r.periodStart)}` : sql``;
+  const copiesFrom = r.copiesFrom ? sql`AND e.event_datetime > ${new Date(r.copiesFrom)}` : sql``;
 
-  const [artGroups, empPayments, [misc], [cashBox], [voided], [floats]] = await Promise.all([
+  const [artGroups, empArtGroups, empPayments, [misc], [cashBox], [voided], floats, [copies]] = await Promise.all([
     db.execute(sql`
       SELECT p.category_id AS category_id, COUNT(DISTINCT t.id)::int AS num, COALESCE(SUM(l.line_gross_ore), 0)::bigint AS amount
       FROM transaction_lines l JOIN pos_transactions t ON t.id = l.transaction_id
       LEFT JOIN products p ON p.id = l.product_id
       WHERE ${range} AND t.original_transaction_id IS NULL
       GROUP BY p.category_id`),
+    db.execute(sql`
+      SELECT t.staff_user_id AS staff_id, p.category_id AS category_id, COUNT(DISTINCT t.id)::int AS num,
+        COALESCE(SUM(l.line_gross_ore), 0)::bigint AS amount
+      FROM transaction_lines l JOIN pos_transactions t ON t.id = l.transaction_id
+      LEFT JOIN products p ON p.id = l.product_id
+      WHERE ${range} AND t.original_transaction_id IS NULL
+      GROUP BY t.staff_user_id, p.category_id`),
     db.execute(sql`
       SELECT t.staff_user_id AS staff_id, COALESCE(pm.code, 'UNKNOWN') AS code,
         COUNT(DISTINCT p.transaction_id) FILTER (WHERE NOT p.is_change)::int AS num, COALESCE(SUM(p.amount_ore), 0)::bigint AS amount
@@ -214,20 +288,33 @@ async function loadZBreakdown(merchantId, z, previous) {
       SELECT COUNT(*)::int AS num, COALESCE(SUM(t.gross_amount_ore), 0)::bigint AS amount
       FROM pos_transactions t WHERE ${range} AND t.status = 'voided'`).then(rowsOf),
     db.execute(sql`
-      SELECT COALESCE(SUM(s.opening_float_ore), 0)::bigint AS amount
+      SELECT s.staff_user_id AS staff_id, COALESCE(SUM(s.opening_float_ore), 0)::bigint AS amount
       FROM shifts s WHERE s.merchant_id = ${merchantId} AND ${shiftDevice}
-        AND s.start_time <= ${z.periodEnd} ${shiftFrom}`).then(rowsOf),
+        AND s.start_time <= ${new Date(r.periodEnd)} ${shiftFrom}
+      GROUP BY s.staff_user_id`).then(rowsOf),
+    db.execute(sql`
+      SELECT COUNT(*)::int AS num, COALESCE(SUM(t.gross_amount_ore), 0)::bigint AS amount
+      FROM electronic_journal_events e JOIN pos_transactions t ON t.id = e.transaction_id
+      WHERE e.merchant_id = ${merchantId} AND e.event_type IN ('RECEIPT_COPY', 'RECEIPT_EMAIL')
+        AND NOT t.is_training AND ${deviceFilter}
+        AND e.event_datetime <= ${new Date(r.periodEnd)} ${copiesFrom}`).then(rowsOf),
   ]);
+
+  const empFloats = floats.map((f) => ({ staffId: f.staff_id, amountOre: Number(f.amount) }));
 
   return {
     artGroups: rowsOf(artGroups).map((r) => ({ categoryId: r.category_id, num: Number(r.num), amountOre: Number(r.amount) })),
-    empPayments: rowsOf(empPayments).map((r) => ({ staffId: r.staff_id, code: r.code, num: Number(r.num), amountOre: Number(r.amount) })),
+    empArtGroups: rowsOf(empArtGroups).map((g) => ({ staffId: g.staff_id, categoryId: g.category_id, num: Number(g.num), amountOre: Number(g.amount) })),
+    empPayments: rowsOf(empPayments).map((p) => ({ staffId: p.staff_id, code: p.code, num: Number(p.num), amountOre: Number(p.amount) })),
     discountNum: Number(misc?.discount_num || 0),
     discountOre: Number(misc?.discount_amount || 0),
     cashBoxNum: Number(cashBox?.num || 0),
     voidNum: Number(voided?.num || 0),
     voidOre: Number(voided?.amount || 0),
-    openingFloatOre: Number(floats?.amount || 0),
+    openingFloatOre: empFloats.reduce((sum, f) => sum + f.amountOre, 0),
+    empFloats: empFloats.filter((f) => f.amountOre !== 0),
+    copyNum: Number(copies?.num || 0),
+    copyOre: Number(copies?.amount || 0),
   };
 }
 
@@ -250,7 +337,7 @@ async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
   if (branchId) conditions.push(eq(posTransactions.branchId, branchId));
   if (deviceId) conditions.push(eq(posTransactions.deviceId, deviceId));
 
-  const [txs, [merchant], branchRows, registerRows, staffRows, methodRows, taxRows, allZ] = await Promise.all([
+  const [txs, [merchant], branchRows, registerRows, staffRows, methodRows, taxRows, allZ, journalRows] = await Promise.all([
     db
       .select()
       .from(posTransactions)
@@ -263,6 +350,18 @@ async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
     db.select().from(paymentMethods).where(eq(paymentMethods.merchantId, merchantId)),
     db.select().from(taxes).where(eq(taxes.merchantId, merchantId)),
     db.select().from(zReports).where(eq(zReports.merchantId, merchantId)).orderBy(asc(zReports.scopeKey), asc(zReports.zNumber)),
+    db
+      .select()
+      .from(electronicJournalEvents)
+      .where(
+        and(
+          eq(electronicJournalEvents.merchantId, merchantId),
+          gte(electronicJournalEvents.eventDatetime, start),
+          lte(electronicJournalEvents.eventDatetime, end),
+          ne(electronicJournalEvents.eventType, "Z_REPORT")
+        )
+      )
+      .orderBy(asc(electronicJournalEvents.eventDatetime), asc(electronicJournalEvents.chainSeq)),
   ]);
 
   const unsigned = txs.filter((t) => !t.saftSignature || !t.saftSignedData);
@@ -294,24 +393,63 @@ async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
   const prevZByKey = new Map();
   const zInPeriod = [];
   const exportsWeb = !deviceId && (!branchId || txs.some((t) => t.saftRegisterId === WEB_REGISTER_ID));
+  const inScope = (scopeKey) => {
+    if (deviceId && scopeKey !== deviceId) return false;
+    if (branchId && scopeKey !== WEB_SCOPE && registerById.get(scopeKey)?.branchId !== branchId) return false;
+    if (scopeKey === WEB_SCOPE && !exportsWeb) return false;
+    return true;
+  };
   const zLast = new Map();
   for (const z of allZ) {
     const previous = zLast.get(z.scopeKey) || null;
     zLast.set(z.scopeKey, z);
     if (z.createdAt < start || z.createdAt > end) continue;
-    if (deviceId && z.scopeKey !== deviceId) continue;
-    if (branchId && z.scopeKey !== WEB_SCOPE && registerById.get(z.scopeKey)?.branchId !== branchId) continue;
-    if (z.scopeKey === WEB_SCOPE && !exportsWeb) continue;
+    if (!inScope(z.scopeKey)) continue;
     prevZByKey.set(z.id, previous);
     zInPeriod.push(z);
   }
-  const zBreakdowns = new Map();
+  const reportBreakdowns = new Map();
   for (const z of zInPeriod) {
-    zBreakdowns.set(z.id, await loadZBreakdown(merchantId, z, prevZByKey.get(z.id)));
+    const previous = prevZByKey.get(z.id);
+    reportBreakdowns.set(
+      z.id,
+      await loadReportBreakdown(merchantId, {
+        scopeKey: z.scopeKey,
+        fromLive: previous?.receiptWatermark ?? 0,
+        toLive: z.receiptWatermark,
+        periodStart: z.periodStart,
+        periodEnd: z.periodEnd,
+        copiesFrom: previous?.createdAt ?? null,
+      })
+    );
+  }
+
+  // Cash register events from the electronic journal. Printed X-reports carry their figures.
+  const zById = new Map(allZ.map((z) => [z.id, z]));
+  const journalEvents = journalRows
+    .filter((e) => inScope(e.deviceId || WEB_SCOPE))
+    .map((e) => ({ ...e, parsed: parseJson(e.data) }));
+  for (const e of journalEvents) {
+    const d = e.parsed;
+    if (e.eventType !== "X_REPORT" || d.receiptWatermark === undefined || !Array.isArray(d.vatBreakdown)) continue;
+    const previousZ = d.previousZReportId ? zById.get(d.previousZReportId) : null;
+    reportBreakdowns.set(
+      `journal:${e.id}`,
+      await loadReportBreakdown(merchantId, {
+        scopeKey: d.scope || e.deviceId || WEB_SCOPE,
+        fromLive: Number(d.previousReceiptWatermark || 0),
+        toLive: Number(d.receiptWatermark || 0),
+        periodStart: d.periodStart || null,
+        periodEnd: e.eventDatetime,
+        copiesFrom: previousZ?.createdAt ?? null,
+      })
+    );
   }
 
   const categoryIds = new Set(productRows.map((p) => p.categoryId).filter(Boolean));
-  for (const b of zBreakdowns.values()) for (const g of b.artGroups) if (g.categoryId) categoryIds.add(g.categoryId);
+  for (const b of reportBreakdowns.values()) {
+    for (const g of [...b.artGroups, ...b.empArtGroups]) if (g.categoryId) categoryIds.add(g.categoryId);
+  }
   const categoryRows = categoryIds.size
     ? await db
         .select({ id: productCategories.id, name: productCategories.name })
@@ -341,7 +479,8 @@ async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
     productById: new Map(productRows.map((p) => [p.id, p])),
     categoryById: new Map(categoryRows.map((c) => [c.id, c])),
     zInPeriod,
-    zBreakdowns,
+    journalEvents,
+    reportBreakdowns,
     certificateByVersion,
     start,
     end,
@@ -448,6 +587,8 @@ export function buildSaftXml(data, generatedAt) {
 
   const totals = { netOre: 0, vatOre: 0, grossOre: 0, transactionCount: 0, trainingCount: 0 };
   let devSigned = false;
+  let eventCount = 0;
+  const unnamedStaff = new Set();
   let cvrMismatch = 0;
 
   for (const t of txs) {
@@ -473,10 +614,15 @@ export function buildSaftXml(data, generatedAt) {
     warnings.push("Some transactions were signed with a development key, not an OCES3 certificate. SKAT will not accept this file.");
   }
 
+  const registerIdForDevice = (deviceId) => (deviceId ? registerById.get(deviceId)?.terminalId || deviceId : WEB_REGISTER_ID);
   for (const z of data.zInPeriod) {
-    const registerId = z.scopeKey === WEB_SCOPE ? WEB_REGISTER_ID : registerById.get(z.scopeKey)?.terminalId || z.scopeKey;
-    registerFor(registerId, z.scopeKey === WEB_SCOPE ? null : z.scopeKey).events.push(z);
+    const deviceId = z.scopeKey === WEB_SCOPE ? null : z.scopeKey;
+    registerFor(registerIdForDevice(deviceId), deviceId).events.push({ at: z.createdAt, z });
   }
+  for (const e of data.journalEvents || []) {
+    registerFor(registerIdForDevice(e.deviceId), e.deviceId).events.push({ at: e.eventDatetime, e });
+  }
+  for (const reg of registers.values()) reg.events.sort((a, b) => new Date(a.at) - new Date(b.at));
   if (!registers.size) registerFor(WEB_REGISTER_ID, null);
 
   const x = new XmlWriter();
@@ -538,19 +684,41 @@ export function buildSaftXml(data, generatedAt) {
       body.el("registerID", clip(reg.registerID, 100));
       body.el("regDesc", reg.regDesc ? clip(reg.regDesc, 999) : null);
 
-      for (const z of reg.events) {
-        const b = data.zBreakdowns.get(z.id);
-        const zAt = danishDateTime(z.createdAt);
-        addBasic(BASIC.EVENT, EVENT_Z_REPORT, "Z-rapport", "13009");
+      const reportCtx = { reg, cvr, companyName, paymentType, articleGroup, employeeFor, addVatRate, addBasic };
+      for (const ev of reg.events) {
+        const at = danishDateTime(ev.at);
+        if (ev.z) {
+          const z = ev.z;
+          addBasic(BASIC.EVENT, EVENT_Z_REPORT, "Z-rapport", "13009");
+          body.open("event");
+          body.el("eventID", z.id);
+          body.el("eventType", EVENT_Z_REPORT);
+          body.el("empID", employeeFor(null));
+          body.el("eventDate", at.date);
+          body.el("eventTime", at.time);
+          body.el("eventText", `Z-rapport nr. ${z.zNumber}`);
+          writeReport(body, { ...reportCtx, type: "Z report", reportID: String(z.zNumber), r: z, b: data.reportBreakdowns.get(z.id), at });
+          body.close("event");
+          continue;
+        }
+        const e = ev.e;
+        const spec = journalEventSpec(e.eventType);
+        addBasic(BASIC.EVENT, spec.id, spec.desc, spec.code);
         body.open("event");
-        body.el("eventID", z.id);
-        body.el("eventType", EVENT_Z_REPORT);
-        body.el("empID", employeeFor(null));
-        body.el("eventDate", zAt.date);
-        body.el("eventTime", zAt.time);
-        body.el("eventText", `Z-rapport nr. ${z.zNumber}`);
-        writeZReport(body, { z, b, zAt, reg, cvr, companyName, paymentType, articleGroup, employeeFor, addVatRate, addBasic });
+        body.el("eventID", String(e.id));
+        body.el("eventType", spec.id);
+        body.el("transID", e.transactionId || null);
+        body.el("empID", employeeFor(e.staffUserId && staffById.has(e.staffUserId) ? e.staffUserId : null));
+        body.el("eventDate", at.date);
+        body.el("eventTime", at.time);
+        const text = journalEventText(e, e.parsed);
+        body.el("eventText", text ? clip(text, 9999) : null);
+        const xBreakdown = data.reportBreakdowns.get(`journal:${e.id}`);
+        if (e.eventType === "X_REPORT" && xBreakdown) {
+          writeReport(body, { ...reportCtx, type: "X report", reportID: `X-${e.id}`, r: e.parsed, b: xBreakdown, at });
+        }
         body.close("event");
+        eventCount++;
       }
 
       for (const t of reg.transactions) {
@@ -613,8 +781,9 @@ export function buildSaftXml(data, generatedAt) {
     x.el("dateOfEntry", entered.date);
     x.el("timeOfEntry", entered.time);
     if (staff) {
-      x.el("firstName", clip(staff.username, 50));
-      x.el("surName", "-");
+      if (!staff.firstName || !staff.lastName) unnamedStaff.add(staff.username);
+      x.el("firstName", clip(staff.firstName || staff.username, 50));
+      x.el("surName", clip(staff.lastName || "-", 100));
     } else if (empID === OWNER_EMP_ID) {
       x.el("firstName", clip(ownerName[0] || "Ejer", 50));
       x.el("surName", clip(ownerName.slice(1).join(" ") || "-", 100));
@@ -628,6 +797,11 @@ export function buildSaftXml(data, generatedAt) {
     x.close("employee");
   }
   x.close("employees");
+  if (unnamedStaff.size) {
+    warnings.push(
+      `Staff without first and last name (the username is used instead): ${[...unnamedStaff].sort().join(", ")}. SKAT expects the employee's real name; add it under Staff.`
+    );
+  }
 
   x.open("articles");
   if (!articles.size) {
@@ -670,6 +844,7 @@ export function buildSaftXml(data, generatedAt) {
       vatAmount: oreToDkk(totals.vatOre),
       grossAmount: oreToDkk(totals.grossOre),
       zReportCount: data.zInPeriod.length,
+      eventCount: eventCount + data.zInPeriod.length,
       registerCount: registers.size,
       keyVersions: [...data.certificateByVersion.keys()],
       warnings,
@@ -764,18 +939,22 @@ function writeCashTransaction(x, t, ctx) {
   x.close("cashtransaction");
 }
 
-function writeZReport(x, { z, b, zAt, reg, cvr, companyName, paymentType, articleGroup, employeeFor, addVatRate, addBasic }) {
+/**
+ * eventReport of a Z-report (z_reports row) or a printed X-report (X_REPORT journal data); both
+ * carry the same totals. `b` holds the figures from loadReportBreakdown.
+ */
+function writeReport(x, { type, reportID, r: z, b, at, reg, cvr, companyName, paymentType, articleGroup, employeeFor, addVatRate, addBasic }) {
   const noPayments = () => addBasic(BASIC.PAYMENT, NONE, "Ingen betalinger", "12999");
   const vatRows = typeof z.vatBreakdown === "string" ? JSON.parse(z.vatBreakdown) : z.vatBreakdown || [];
   const paymentRows = typeof z.paymentBreakdown === "string" ? JSON.parse(z.paymentBreakdown) : z.paymentBreakdown || [];
 
   x.open("eventReport");
-  x.el("reportID", String(z.zNumber));
-  x.el("reportType", "Z report");
+  x.el("reportID", clip(reportID, 36));
+  x.el("reportType", type);
   x.el("companyIdent", cvr);
   x.el("companyName", companyName);
-  x.el("reportDate", zAt.date);
-  x.el("reportTime", zAt.time);
+  x.el("reportDate", at.date);
+  x.el("reportTime", at.time);
   x.el("registerID", clip(reg.registerID, 100));
 
   x.open("reportTotalCashSales");
@@ -792,6 +971,19 @@ function writeZReport(x, { z, b, zAt, reg, cvr, companyName, paymentType, articl
     x.close("reportArtGroup");
   }
   x.close("reportArtGroups");
+
+  if (b.empArtGroups.length) {
+    x.open("reportEmpArtGroups");
+    for (const g of b.empArtGroups) {
+      x.open("reportEmpArtGroup");
+      x.el("empID", employeeFor(g.staffId));
+      x.el("artGroupID", articleGroup(g.categoryId));
+      x.el("artGroupNum", String(g.num));
+      x.el("artGroupAmnt", amount(g.amountOre));
+      x.close("reportEmpArtGroup");
+    }
+    x.close("reportEmpArtGroups");
+  }
 
   x.open("reportPayments");
   if (!paymentRows.length) {
@@ -845,10 +1037,21 @@ function writeZReport(x, { z, b, zAt, reg, cvr, companyName, paymentType, articl
   x.close("reportCashSalesVat");
 
   x.el("reportOpeningChangeFloat", amount(b.openingFloatOre));
+  if (b.empFloats.length) {
+    x.open("reportEmpOpeningChangeFloats");
+    for (const f of b.empFloats) {
+      x.open("reportEmpOpeningChangeFloat");
+      x.el("empID", employeeFor(f.staffId));
+      x.el("openingChangeFloatAmnt", amount(f.amountOre));
+      x.close("reportEmpOpeningChangeFloat");
+    }
+    x.close("reportEmpOpeningChangeFloats");
+  }
   x.el("reportReceiptNum", String(z.saleCount));
   x.el("reportOpenCashBoxNum", String(b.cashBoxNum));
-  x.el("reportReceiptCopyNum", "0");
-  x.el("reportReceiptCopyAmnt", "0.00");
+  // Proforma, delivery, price look-up and line-correction functions do not exist in StarPay: always 0.
+  x.el("reportReceiptCopyNum", String(b.copyNum));
+  x.el("reportReceiptCopyAmnt", saftAbsAmount(b.copyOre));
   x.el("reportReceiptProformaNum", "0");
   x.el("reportReceiptProformaAmnt", "0.00");
   x.el("reportReturnNum", String(z.refundCount));

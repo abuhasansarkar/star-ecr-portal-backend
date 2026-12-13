@@ -247,6 +247,8 @@ export async function createStaffAccount(merchantId, payload) {
       branchId: payload.branchId ?? null,
       roleId: payload.roleId ?? null,
       username: payload.username.trim().toLowerCase(),
+      firstName: payload.firstName ?? null,
+      lastName: payload.lastName ?? null,
       passwordHash: hashStaffPassword(payload.password),
       active: payload.active ?? true,
       ...scheduleValues(payload),
@@ -267,6 +269,8 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
   if (patch.branchId !== undefined) updates.branchId = patch.branchId;
   if (patch.roleId !== undefined) updates.roleId = patch.roleId;
   if (patch.username !== undefined) updates.username = patch.username.trim().toLowerCase();
+  if (patch.firstName !== undefined) updates.firstName = patch.firstName;
+  if (patch.lastName !== undefined) updates.lastName = patch.lastName;
   if (patch.password !== undefined) {
     updates.passwordHash = hashStaffPassword(patch.password);
     // A PIN reset by the merchant also clears any lockout.

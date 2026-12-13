@@ -75,7 +75,8 @@ const certificatePem = publicKey.export({ type: "spki", format: "pem" }).toStrin
 const merchant = { id: "m1", cvr: CVR, companyName: "Café Test ApS", name: "Jens Hansen", addressStreet: "Vestergade", addressNumber: "12", postCode: "8000", city: "Aarhus C", createdAt: new Date("2026-01-01T08:00:00Z") };
 const register = { id: "dev-1", terminalId: "POS-TERM-01", name: "Kasse 1", branchId: "b1" };
 const branch = { id: "b1", name: "Café Test - Vestergade", addressStreet: "Vestergade 12, 2. th.", addressPostal: "8000", addressCity: "Aarhus C" };
-const staff = { id: "8c0f2d36-6d9e-4f3a-9c55-2f8a1b8f0a11", username: "cashier1", createdAt: new Date("2026-02-01T09:00:00Z") };
+const staff = { id: "8c0f2d36-6d9e-4f3a-9c55-2f8a1b8f0a11", username: "cashier1", firstName: "Mette", lastName: "Sørensen", createdAt: new Date("2026-02-01T09:00:00Z") };
+const unnamedStaff = { id: "9d1e3e47-7eaf-4a4b-8d66-3a9b2c9a1b22", username: "temp2", firstName: null, lastName: null, createdAt: new Date("2026-02-01T09:00:00Z") };
 const cash = { id: "pm-cash", code: "CASH", description: "Cash (DKK)", isDigital: false };
 const mobilepay = { id: "pm-mp", code: "MOBILEPAY", description: "MobilePay", isDigital: true };
 
@@ -83,7 +84,7 @@ function signedTx({ id, receiptNumber, at, grossOre, netOre, previous, originalT
   const { date, time } = danishDateTime(at);
   const fields = {
     previousSignature: previous,
-    nr: isTraining ? `T${receiptNumber}` : String(receiptNumber),
+    nr: String(receiptNumber),
     transID: id,
     transType: originalTransactionId ? "T-RETURN" : "T-SALE",
     transDate: date,
@@ -118,6 +119,30 @@ const z = {
   grandTotalSalesOre: 11600, grandTotalRefundsOre: -11600, grandTotalOre: 0,
 };
 
+const breakdown = (extra = {}) => ({
+  artGroups: [{ categoryId: "11111111-2222-3333-4444-555555555555", num: 1, amountOre: 11600 }],
+  empArtGroups: [{ staffId: staff.id, categoryId: "11111111-2222-3333-4444-555555555555", num: 1, amountOre: 11600 }],
+  empPayments: [{ staffId: staff.id, code: "CASH", num: 1, amountOre: 11600 }, { staffId: staff.id, code: "MOBILEPAY", num: 1, amountOre: -11600 }],
+  discountNum: 1, discountOre: 500, cashBoxNum: 1, voidNum: 0, voidOre: 0, openingFloatOre: 100000,
+  empFloats: [{ staffId: staff.id, amountOre: 100000 }], copyNum: 1, copyOre: 11600,
+  ...extra,
+});
+const journal = (id, eventType, at, fields = {}, parsed = {}) => ({
+  id, eventType, eventDatetime: new Date(at), deviceId: register.id, branchId: "b1", staffUserId: staff.id, transactionId: null, ...fields, parsed,
+});
+const journalEvents = [
+  journal(11, "STAFF_LOGIN", "2026-11-30T08:00:00Z", { staffUserId: unnamedStaff.id }),
+  journal(12, "SALE", "2026-11-30T11:49:44Z", { transactionId: sale.id }, { receiptNumber: 1 }),
+  journal(13, "RECEIPT_COPY", "2026-11-30T11:55:00Z", { transactionId: sale.id }, { receiptNumber: 1 }),
+  journal(14, "X_REPORT", "2026-11-30T12:00:00Z", {}, {
+    scope: register.id, nextZNumber: 1, receiptWatermark: 1, previousReceiptWatermark: 0, saleCount: 1, refundCount: 0,
+    grossSalesOre: 11600, refundsOre: 0, trainingCount: 0, trainingGrossOre: 0,
+    vatBreakdown: [{ rateBps: 2500, netOre: 9280, vatOre: 2320, grossOre: 11600 }], paymentBreakdown: [{ code: "CASH", amountOre: 11600, count: 1 }],
+    grandTotalSalesOre: 11600, grandTotalRefundsOre: 0, grandTotalOre: 11600,
+  }),
+  journal(15, "CUSTOM_THING", "2026-11-30T13:00:00Z"),
+];
+
 const { xml, summary } = buildSaftXml(
   {
     merchant,
@@ -130,17 +155,14 @@ const { xml, summary } = buildSaftXml(
     ]),
     branchRows: [branch],
     registerRows: [register],
-    staffRows: [staff],
+    staffRows: [staff, unnamedStaff],
     methodRows: [cash, mobilepay],
     taxRows: [{ rateBps: 2500, isActive: true, createdAt: new Date("2026-01-01T08:00:00Z") }],
     productById: new Map([["p1", { id: "p1", categoryId: "11111111-2222-3333-4444-555555555555", createdAt: new Date("2026-01-05T08:00:00Z") }]]),
     categoryById: new Map([["11111111-2222-3333-4444-555555555555", { id: "11111111-2222-3333-4444-555555555555", name: "Kaffe" }]]),
     zInPeriod: [z],
-    zBreakdowns: new Map([[z.id, {
-      artGroups: [{ categoryId: "11111111-2222-3333-4444-555555555555", num: 1, amountOre: 11600 }],
-      empPayments: [{ staffId: staff.id, code: "CASH", num: 1, amountOre: 11600 }, { staffId: staff.id, code: "MOBILEPAY", num: 1, amountOre: -11600 }],
-      discountNum: 1, discountOre: 500, cashBoxNum: 1, voidNum: 0, voidOre: 0, openingFloatOre: 100000,
-    }]]),
+    journalEvents,
+    reportBreakdowns: new Map([[z.id, breakdown()], ["journal:14", breakdown({ empFloats: [], copyNum: 1 })]]),
     certificateByVersion: new Map([[keyVersion, { keyVersion, certificatePem, isDevelopmentKey: true }]]),
     start: new Date("2026-11-30T00:00:00Z"),
     end: new Date("2026-12-01T00:00:00Z"),
@@ -163,6 +185,21 @@ assert(xml.includes("<streetname>Vestergade</streetname>") && xml.includes("<num
 assert(xml.includes("Cappuccino &amp; kage"), "text is XML-escaped");
 assert(!/<(\w+)><\/\1>/.test(xml), "no empty elements");
 assert(!xml.includes("<rounding>"), "zero rounding is left out");
+const events = [...xml.matchAll(/<event>([\s\S]*?)<\/event>/g)].map((m) => m[1]);
+const eventTypeOf = (e) => (e.match(/<eventType>([^<]*)<\/eventType>/) || [])[1];
+assert(events.length === 6, "journal events and the Z-report are exported as events", String(events.length));
+assert(events.map(eventTypeOf).join(",") === "E-LOGIN,E-SALESRECEIPT,E-COPY,E-XREPORT,E-CUSTOM_THING,E-ZREPORT", "events are in time order", events.map(eventTypeOf).join(","));
+for (const [id, code] of [["E-LOGIN", "13003"], ["E-SALESRECEIPT", "13012"], ["E-COPY", "13014"], ["E-XREPORT", "13008"], ["E-CUSTOM_THING", "13999"]]) {
+  assert(new RegExp(`<basicID>${id}</basicID>\\s*<predefinedBasicID>${code}</predefinedBasicID>`).test(xml), `${id} maps to ${code}`);
+}
+assert(events[1].includes(`<transID>${sale.id}</transID>`) && events[1].includes("<eventText>Kvittering nr. 1</eventText>"), "receipt events carry the transaction id and receipt number");
+assert(events[3].includes("<reportType>X report</reportType>") && events[3].includes("<reportID>X-14</reportID>"), "a printed X-report is an event with an X report");
+assert(!events[3].includes("<reportEmpOpeningChangeFloats>"), "no empty per-employee float list");
+assert(events[5].includes("<reportReceiptCopyNum>1</reportReceiptCopyNum>") && events[5].includes("<reportReceiptCopyAmnt>116.00</reportReceiptCopyAmnt>"), "Z-report counts receipt copies");
+assert(events[5].includes(`<reportEmpArtGroup>`) && events[5].includes("<openingChangeFloatAmnt>1000.00</openingChangeFloatAmnt>"), "Z-report has per-employee article groups and opening floats");
+assert(xml.includes("<firstName>Mette</firstName>") && xml.includes("<surName>Sørensen</surName>"), "employees carry their real names");
+assert(xml.includes("<firstName>temp2</firstName>") && summary.warnings.some((w) => w.includes("temp2")), "staff without a name fall back to the username, with a warning");
+assert(summary.eventCount === 6, "summary counts events", String(summary.eventCount));
 assert(summary.transactionCount === 2 && summary.warnings.some((w) => w.includes("development key")), "summary counts transactions and warns about the development key");
 
 let tampered = false;
@@ -177,7 +214,7 @@ function tamperedExportData() {
   return {
     merchant, branchId: null, txs: [{ ...sale, grossAmountOre: 11700 }], linesByTx: new Map(), paymentsByTx: new Map(),
     branchRows: [branch], registerRows: [register], staffRows: [staff], methodRows: [cash], taxRows: [], productById: new Map(), categoryById: new Map(),
-    zInPeriod: [], zBreakdowns: new Map(), certificateByVersion: new Map([[keyVersion, { keyVersion, certificatePem, isDevelopmentKey: true }]]),
+    zInPeriod: [], journalEvents: [], reportBreakdowns: new Map(), certificateByVersion: new Map([[keyVersion, { keyVersion, certificatePem, isDevelopmentKey: true }]]),
     start: new Date("2026-11-30T00:00:00Z"), end: new Date("2026-12-01T00:00:00Z"),
   };
 }

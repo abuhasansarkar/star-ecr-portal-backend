@@ -222,7 +222,7 @@ export async function signPosTransaction(tx, merchantId, row, { key = getSaftSig
   const fields = {
     previousSignature: previous?.signature || "0",
     // Training receipts have their own numbering; the prefix keeps nr unique within the journal.
-    nr: row.isTraining ? `T${row.receiptNumber}` : String(row.receiptNumber),
+    nr: String(row.receiptNumber),
     transID: row.id,
     transType: row.originalTransactionId ? SAFT_TRANS_TYPE.RETURN : SAFT_TRANS_TYPE.SALE,
     transDate: date,

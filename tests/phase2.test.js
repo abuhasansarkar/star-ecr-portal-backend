@@ -183,7 +183,7 @@ async function run() {
     const refundReceipt = await api("GET", `/api/v1/transactions/${r1.json.data.id}/receipt`);
     assert((refundReceipt.text || "").includes(`RETUR AF KVITTERING NR. ${s3.json.data.receiptNumber}`), "refund receipt names the original receipt");
     const trainingReceipt = await api("GET", `/api/v1/transactions/${t1.json.data.id}/receipt`);
-    assert((trainingReceipt.text || "").includes("TRÆNING") && (trainingReceipt.text || "").includes("T-"), "training receipt is marked as not valid");
+    assert((trainingReceipt.text || "").includes("TRÆNING") && (trainingReceipt.text || "").includes(`Kvittering nr.`) && (trainingReceipt.text || "").includes(String(t1.json.data.receiptNumber)), "training receipt is marked as not valid and uses the shared receipt number");
     const copies = await api("GET", "/api/v1/compliance/journal?eventType=RECEIPT_COPY&limit=50");
     assert((copies.json?.data || []).some((e) => e.transactionId === s1.json.data.id), "each receipt copy is logged in the journal");
 

@@ -106,12 +106,14 @@ export async function lockMerchantReceipts(tx, merchantId) {
  * Next gap-free receipt number. Training receipts have their own sequence so they never
  * consume (or leave gaps in) the real fiscal receipt numbering.
  */
-async function nextReceiptNumber(tx, merchantId, isTraining) {
+// One receipt series per merchant, training receipts included: SAF-T needs nr to be unique and
+// sequential per CVR. Training receipts are marked as training on the receipt and in the export.
+async function nextReceiptNumber(tx, merchantId) {
   await lockMerchantReceipts(tx, merchantId);
   const [maxReceiptRow] = await tx
     .select({ maxNo: sql`COALESCE(MAX(${posTransactions.receiptNumber}), 0)::int` })
     .from(posTransactions)
-    .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.isTraining, Boolean(isTraining))));
+    .where(eq(posTransactions.merchantId, merchantId));
   return (maxReceiptRow?.maxNo || 0) + 1;
 }
 
@@ -454,7 +456,7 @@ export async function createPosTransaction(merchantId, payload) {
     }
 
     const isTraining = payload.isTraining ?? false;
-    const receiptNumber = await nextReceiptNumber(tx, merchantId, isTraining);
+    const receiptNumber = await nextReceiptNumber(tx, merchantId);
 
     // SAF-T: sign at completion, with the exact id, time and amounts stored on the row.
     const txId = crypto.randomUUID();
@@ -634,7 +636,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       plan = await planPartialRefund(tx, merchantId, { orig, origLines, origPayments, priorRefunds, requestedLines, payload });
     }
 
-    const receiptNumber = await nextReceiptNumber(tx, merchantId, orig.isTraining);
+    const receiptNumber = await nextReceiptNumber(tx, merchantId);
 
     const refundId = crypto.randomUUID();
     const refundDatetime = new Date();

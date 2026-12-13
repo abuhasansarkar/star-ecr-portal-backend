@@ -56,6 +56,11 @@ export async function backfillSaftSignatures(tx, { merchantIds = null } = {}) {
       .where(eq(posTransactions.merchantId, merchantId))
       .orderBy(asc(posTransactions.transactionDatetime), asc(posTransactions.isTraining), asc(posTransactions.receiptNumber));
 
+    // Training receipts from before the shared series may repeat a live number; only those get
+    // a "T" prefix so nr stays unique per CVR.
+    const liveNumbers = new Set(rows.filter((r) => !r.isTraining).map((r) => r.receiptNumber));
+    const nrFor = (r) => (r.isTraining && liveNumbers.has(r.receiptNumber) ? `T${r.receiptNumber}` : String(r.receiptNumber));
+
     const byRegister = new Map();
     for (const row of rows) {
       const registerId = row.saftRegisterId || (row.deviceId && terminalById.get(row.deviceId)) || WEB_REGISTER_ID;
@@ -79,7 +84,7 @@ export async function backfillSaftSignatures(tx, { merchantIds = null } = {}) {
         const { date, time } = danishDateTime(row.transactionDatetime);
         const fields = {
           previousSignature,
-          nr: row.isTraining ? `T${row.receiptNumber}` : String(row.receiptNumber),
+          nr: nrFor(row),
           transID: row.id,
           transType: row.originalTransactionId ? SAFT_TRANS_TYPE.RETURN : SAFT_TRANS_TYPE.SALE,
           transDate: date,

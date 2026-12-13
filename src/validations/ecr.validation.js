@@ -118,11 +118,23 @@ export const updatePosRoleSchema = z.object({
     .refine((d) => Object.keys(d).length > 0, "At least one role field is required"),
 });
 
+// Real names for the SAF-T employee list. An empty string clears the value.
+const staffNameField = (max) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullable()
+    .optional()
+    .transform((v) => (v === "" ? null : v));
+
 export const createStaffAccountSchema = z.object({
   body: z.object({
     branchId: z.string().uuid().nullable().optional(),
     roleId: z.string().uuid().nullable().optional(),
     username: z.string().trim().min(2).max(50),
+    firstName: staffNameField(50),
+    lastName: staffNameField(100),
     password: staffPinField,
     active: z.boolean().optional().default(true),
     ...staffScheduleFields,
@@ -136,6 +148,8 @@ export const updateStaffAccountSchema = z.object({
       branchId: z.string().uuid().nullable().optional(),
       roleId: z.string().uuid().nullable().optional(),
       username: z.string().trim().min(2).max(50).optional(),
+      firstName: staffNameField(50),
+      lastName: staffNameField(100),
       password: staffPinField.optional(),
       active: z.boolean().optional(),
       ...staffScheduleFields,

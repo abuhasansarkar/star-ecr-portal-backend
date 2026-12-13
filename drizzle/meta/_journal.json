@@ -127,6 +127,13 @@
       "when": 1797177088287,
       "tag": "0017_saft_signatures",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797180230812,
+      "tag": "0018_staff_names_and_shared_receipt_series",
+      "breakpoints": true
     }
   ]
 }

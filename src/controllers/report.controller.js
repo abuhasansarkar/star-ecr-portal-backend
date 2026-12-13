@@ -1,5 +1,5 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
-import { createZReport, getXReport, getZReport, listZReports, verifyZReportChains } from "../services/report.service.js";
+import { createZReport, getXReport, getZReport, listZReports, takeXReport, verifyZReportChains } from "../services/report.service.js";
 import { renderReportHtml } from "../services/receipt.service.js";
 import { getSalesAnalytics, getVatReport, salesAnalyticsCsv, vatReportCsv } from "../services/analytics.service.js";
 
@@ -15,8 +15,12 @@ function sendHtml(res, html, filename) {
 
 export async function handleGetXReport(req, res, next) {
   try {
+    // The printable report is a taken X-report and is journaled; the JSON view is only a preview.
+    if (query(req).format === "html") {
+      const printed = await takeXReport(req.user.id, query(req).deviceId, req.user.id);
+      return sendHtml(res, await renderReportHtml(req.user.id, printed), "x-report.html");
+    }
     const report = await getXReport(req.user.id, query(req).deviceId);
-    if (query(req).format === "html") return sendHtml(res, await renderReportHtml(req.user.id, report), "x-report.html");
     return res.status(200).json(new ApiResponse(200, report, "X-report generated (not closed)"));
   } catch (error) {
     next(error);

@@ -305,7 +305,7 @@ async function runEcrTests() {
       "All-Cash Sale Applies 50 øre Cash Rounding"
     );
 
-    // 7e. Training receipts use their own numbering
+    // 7e. Training receipts share the merchant's receipt series (SAF-T: nr is sequential per CVR)
     const trainingRes = await fetch(`${BASE_URL}/api/v1/transactions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: cookie },
@@ -316,8 +316,8 @@ async function runEcrTests() {
       }),
     }).then((r) => r.json());
     assert(
-      trainingRes.success && trainingRes.data.isTraining === true && trainingRes.data.receiptNumber === 1,
-      "Training Sale Uses Separate Receipt Sequence"
+      trainingRes.success && trainingRes.data.isTraining === true && trainingRes.data.receiptNumber === roundingRes.data.receiptNumber + 1,
+      "Training Sale Takes The Next Number In The Shared Receipt Series"
     );
 
     // Cross-tenant IDOR check on branchId in shift open
