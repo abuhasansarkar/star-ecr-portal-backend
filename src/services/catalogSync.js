@@ -2,6 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { productPriceHistory, syncOutboundQueue } from "../db/schema.js";
 import { calculateProductMetrics } from "../utils/pricing.js";
 import { recordConfigAudit } from "../utils/audit.js";
+import { localDateString } from "../utils/localDate.js";
 
 /**
  * Serializes catalog writes per merchant for the rest of the transaction.
@@ -16,7 +17,7 @@ export async function lockMerchantCatalog(tx, merchantId) {
 }
 
 export async function recordPriceHistorySnapshot(tx, merchantId, productRow) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateString();
   const metrics = calculateProductMetrics({
     salePriceOre: productRow.salePriceOre,
     purchasePriceOre: productRow.purchasePriceOre,

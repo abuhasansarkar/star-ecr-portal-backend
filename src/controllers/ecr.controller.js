@@ -35,6 +35,7 @@ import { listConfigAuditLogs, listAuditLogFacets, configAuditLogsCsv } from "../
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { ApiError } from "../utils/ApiError.js";
 import { verifyJournalChain } from "../utils/journal.js";
+import { localDateString } from "../utils/localDate.js";
 
 // Branches
 export async function handleListBranches(req, res, next) {
@@ -333,7 +334,7 @@ export async function handleListConfigAuditLogs(req, res, next) {
     const query = req.validated?.query || req.query;
     if (query.format === "csv") {
       const csv = await configAuditLogsCsv(req.user.id, query);
-      const day = new Date().toISOString().slice(0, 10);
+      const day = localDateString();
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
       res.setHeader("Content-Disposition", `attachment; filename="aktivitetslog-${day}.csv"`);
       res.setHeader("Cache-Control", "no-store");

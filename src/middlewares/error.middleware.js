@@ -21,7 +21,7 @@ function normalizeStatusCode(err) {
   const { code } = getPgError(err);
   if (code === "23505") return 409;
   if (code === "23503" && String(err?.detail || err?.cause?.detail || "").includes("still referenced")) return 409;
-  if (code === "23503" || code === "22P02") return 400;
+  if (code === "23503" || code === "22P02" || code === "22003") return 400;
   if (code === "P0001" && String(err?.message || err?.cause?.message || "").includes("append-only")) return 409;
 
   if (typeof err?.status === "string" && TEXT_STATUS_MAP[err.status]) {
@@ -74,6 +74,8 @@ export function errorHandler(err, req, res, next) {
     message = "Fiscal records (sales, payments, journal) are append-only and cannot be changed or deleted.";
   } else if (code === "22P02") {
     message = "Invalid request data.";
+  } else if (code === "22003") {
+    message = "A number in the request is too large.";
   } else if (statusCode >= 500 && env.NODE_ENV === "production") {
     message = "Internal Server Error";
   }

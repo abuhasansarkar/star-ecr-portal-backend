@@ -101,7 +101,8 @@ export function renderReceiptHtml({ tx, merchant, branch, register, staff, metho
     .map((l) => {
       const qty = Number(l.quantity);
       const qtyText = Number.isInteger(qty) ? String(qty) : new Intl.NumberFormat("da-DK", { maximumFractionDigits: 3 }).format(qty);
-      const unitGross = qty !== 0 ? toOre(l.lineGrossAmount) / qty : 0;
+      // List price per unit: the discount is shown separately, so it must not already be taken off here.
+      const unitGross = qty !== 0 ? (toOre(l.lineGrossAmount) + toOre(l.lineDiscount)) / qty : 0;
       return `
         <tr><td colspan="2">${escapeHtml(l.productName)}</td></tr>
         <tr><td class="muted">&nbsp;${escapeHtml(qtyText)} x ${formatOreDa(unitGross)}${

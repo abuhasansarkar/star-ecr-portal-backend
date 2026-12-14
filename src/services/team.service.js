@@ -102,9 +102,18 @@ const ROLE_RULES = {
   ],
 };
 
+/**
+ * The path as Express routes it: case-insensitively, so "/TEAM" reaches the /team router. The deny
+ * rules (OWNER_ONLY, /team) must see the same spelling, or "/BILLING/cancel" slips past them.
+ */
+export function normalizePermissionPath(path) {
+  const p = String(path || "/").toLowerCase().replace(/\/{2,}/g, "/");
+  return p.length > 1 ? p.replace(/\/+$/, "") : p;
+}
+
 /** Decides whether a team member with `role` may call `method path` (path relative to /api/v1). */
 export function isAllowedForTeamRole(role, method, path) {
-  const p = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const p = normalizePermissionPath(path);
   if (OWNER_ONLY.some(([m, re]) => (!m || m === method) && re.test(p))) return false;
   // Team & Access: the owner and administrators only (administrators within assertMayManage's limits),
   // checked before the "all reads" rules so other roles cannot even list the team.

@@ -98,6 +98,8 @@ function serializeTransaction(txRow, lines = undefined, payments = undefined) {
   return result;
 }
 
+const MAX_RECEIPT_ORE = 2_147_483_647;
+
 export async function lockMerchantReceipts(tx, merchantId) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('receipt_seq:' || ${merchantId}))`);
 }
@@ -371,6 +373,11 @@ export async function createPosTransaction(merchantId, payload) {
       });
     }
 
+    // Amounts are stored as 32-bit øre (max 21,474,836.47 DKK per receipt).
+    if (computedLines.some((l) => Math.abs(l.lineGrossOre) > MAX_RECEIPT_ORE) || Math.abs(totalGrossOre) > MAX_RECEIPT_ORE) {
+      throw new ApiError(400, `A single receipt cannot exceed ${oreToDkk(MAX_RECEIPT_ORE)} DKK. Split the sale.`);
+    }
+
     const computedPayments = [];
     const claimedIntents = [];
     let totalTenderedOre = 0;
@@ -418,6 +425,10 @@ export async function createPosTransaction(merchantId, payload) {
         externalReference,
         isChange: false,
       });
+    }
+
+    if (totalTenderedOre > MAX_RECEIPT_ORE) {
+      throw new ApiError(400, `The amount tendered cannot exceed ${oreToDkk(MAX_RECEIPT_ORE)} DKK.`);
     }
 
     // Danish cash rounding applies when the whole sale is settled with cash (non-digital) tenders.
@@ -909,7 +920,7 @@ export async function listPosTransactions(merchantId, filters) {
   const whereExpr = and(...conditions);
   const offset = (page - 1) * limit;
 
-  const [rows, summaryRows] = await Promise.all([
+  const [rows, countRows, summaryRows] = await Promise.all([
     db
       .select()
       .from(posTransactions)
@@ -917,6 +928,8 @@ export async function listPosTransactions(merchantId, filters) {
       .orderBy(desc(posTransactions.transactionDatetime), desc(posTransactions.receiptNumber))
       .limit(limit)
       .offset(offset),
+    // Pagination counts every listed row (training included); the money summary below does not.
+    db.select({ count: sql`COUNT(*)::int` }).from(posTransactions).where(whereExpr),
     db
       .select({
         count: sql`COUNT(*)::int`,
@@ -930,14 +943,15 @@ export async function listPosTransactions(merchantId, filters) {
   ]);
 
   const s = summaryRows[0] || { count: 0, totalNetOre: 0, totalVatOre: 0, totalGrossOre: 0 };
+  const total = countRows[0]?.count ?? 0;
 
   return {
     items: rows.map((r) => serializeTransaction(r)),
     pagination: {
       page,
       limit,
-      total: s.count,
-      totalPages: Math.max(1, Math.ceil(s.count / limit)),
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
     },
     summary: {
       transactionCount: s.count,

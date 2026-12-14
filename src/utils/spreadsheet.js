@@ -2,6 +2,7 @@ import ExcelJS from "exceljs";
 import { parse as parseCsv } from "csv-parse/sync";
 import { ApiError } from "./ApiError.js";
 import { parseMoneyInputToDkk, MAX_PRICE_DKK } from "./pricing.js";
+import { localDateString } from "./localDate.js";
 
 /** An .xlsx file is a zip archive; these bounds keep a small upload from unpacking into gigabytes. */
 export const XLSX_MAX_UNPACKED_BYTES = 50 * 1024 * 1024;
@@ -490,7 +491,7 @@ export async function buildProductExportFile(
   items,
   { format = "xlsx", delimiter = "comma" } = {}
 ) {
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const dateStamp = localDateString();
   const rows = items.map(toExportRow);
 
   if (format === "csv") {
