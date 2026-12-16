@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Audit coverage (item 28): every endpoint that changes data either writes a row to the activity
  * log (config_audit_logs) or is listed below with the reason it does not.
  *
@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
+import {provisionTestStaff} from "./helpers/platform.js";
 import { auth } from "../src/config/auth.js";
 
 const PORT = 5090;
@@ -312,6 +313,7 @@ async function run() {
 
     // Platform admin: whitelist entries are filed in the admin's own log; manual CVR approval in the merchant's.
     const admin = await createMerchant(`audit_admin_${stamp}@example.test`, String(stamp + 42).slice(-8), { role: "admin" });
+    await provisionTestStaff(`audit_admin_${stamp}@example.test`,"admin");
     const adminApi = client(admin.cookie);
     const asAdmin = { merchantId: admin.id };
     const wl = await check("POST /auth/crypto-whitelist", () => adminApi("POST", "/auth/crypto-whitelist", { email: `wl_${stamp}@example.test`, merchantName: "Nordic Coffee AB", country: "SE", registrationNumber: "556677-8899" }), asAdmin);

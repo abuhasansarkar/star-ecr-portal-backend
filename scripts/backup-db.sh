@@ -31,5 +31,8 @@ pg_dump --format=custom --compress=9 --no-owner --file="$TMP" "$DATABASE_URL"
 pg_restore --list "$TMP" > /dev/null
 mv "$TMP" "$FILE"
 echo "Backup written: $FILE ($(du -h "$FILE" | cut -f1))"
+# Reports the verified backup to System Health in the platform console. A failure here never fails the backup.
+psql "$DATABASE_URL" -q -c "INSERT INTO platform_job_runs(job,status,duration_ms) VALUES ('backup','completed',0)" ||
+  echo "The backup is fine, but could not be recorded for System Health" >&2
 
 find "$BACKUP_DIR" -name 'starpay-*.dump' -type f -mtime +"$BACKUP_RETENTION_DAYS" -print -delete

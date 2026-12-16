@@ -1,3 +1,4 @@
+import { checkOperations, platformOnly } from "../services/platformPolicy.js";
 import { auth } from "../config/auth.js";
 import { ApiError } from "../utils/ApiError.js";
 import { isCvrVerified } from "../services/cvrVerification.service.js";
@@ -16,7 +17,7 @@ const ALLOWED_WITHOUT_2FA = [["GET", /^\/auth\/me$/]];
  */
 export async function requireAuth(req, res, next) {
   // Already authenticated by a paired POS device token (see device.middleware.js).
-  if (req.device && req.user) return next();
+  if (req.device && req.user) return checkOperations(req,res,next);
 
   let session;
   let membership = null;
@@ -72,12 +73,12 @@ export async function requireAuth(req, res, next) {
     req.teamRole = membership.role;
     req.user = { ...membership.owner, role: `team_${membership.role}` };
     req.session = session.session;
-    return runWithRequestContext({ actorUserId: session.user.id }, () => next());
+    return runWithRequestContext({ actorUserId: session.user.id }, () => checkOperations(req,res,next));
   }
 
   req.user = session.user;
   req.session = session.session;
-  return next();
+  return checkOperations(req,res,next);
 }
 
 /**
@@ -87,10 +88,10 @@ export function requireAdmin(req, res, next) {
   if (!req.user) {
     return next(new ApiError(401, "Unauthorized. Please sign in to access this resource."));
   }
-  if (req.user.role !== "admin") {
-    return next(new ApiError(403, "Forbidden. Admin privileges are required for this action."));
-  }
-  return next();
+  const path=req.originalUrl.toLowerCase().split("?")[0];
+  const permission=path.includes("/billing/") ? (req.method==="GET" ? "invoices" : "invoice")
+    : path.includes("/crypto-whitelist") ? "whitelist" : "verify";
+  return platformOnly(permission)(req,res,next);
 }
 
 /**

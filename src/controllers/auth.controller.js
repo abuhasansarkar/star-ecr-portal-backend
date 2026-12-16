@@ -17,7 +17,8 @@ import {
 import { lookupCvr } from "../services/cvr.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
-import { db } from "../config/db.js";
+import { db, pool } from "../config/db.js";
+import { accountRestriction, audit } from "../services/platformPolicy.js";
 import { env } from "../config/env.js";
 import { account as accountTable, user as userTable } from "../db/schema.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -320,6 +321,7 @@ export async function addCryptoWhitelist(req, res, next) {
   try {
     const { email, merchantName, notes, country, registrationNumber } = req.body;
     const entry = await addToWhitelist({ email, merchantName, notes, country, registrationNumber, approvedByUserId: req.user.id });
+    await audit(pool, req, "whitelist_added", { target: String(entry.id), after: { country, registrationNumber } });
     return res.status(201).json(new ApiResponse(201, entry, "Business approved for signup without a Danish CVR"));
   } catch (error) {
     next(error);
@@ -348,6 +350,7 @@ export async function updateCryptoWhitelist(req, res, next) {
     if (!updated) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
+    await audit(pool, req, "whitelist_updated", { target: String(id), details: { fields: Object.keys(req.body) } });
     return res.status(200).json(new ApiResponse(200, updated, "Approved merchant entry updated"));
   } catch (error) {
     next(error);
@@ -364,6 +367,7 @@ export async function deleteCryptoWhitelist(req, res, next) {
     if (!deleted) {
       throw new ApiError(404, "Whitelist entry not found.");
     }
+    await audit(pool, req, "whitelist_removed", { target: String(id) });
     return res.status(200).json(new ApiResponse(200, { deleted: true, id: deleted.id }, "Approved merchant entry removed"));
   } catch (error) {
     next(error);
@@ -539,6 +543,8 @@ export async function getMerchantProfile(req, res, next) {
         {
           user: userProfile,
           session: safeSession,
+          // Set while StarPay has suspended or closed the account; the portal shows the reason.
+          restriction: req.user.role === "admin" ? null : await accountRestriction(userId),
         },
         "Merchant profile retrieved successfully"
       )
@@ -613,6 +619,7 @@ export async function adminReleaseMerchant(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
     const result = await adminReleaseMerchantCvr(req.user.id, id);
+    await audit(pool, req, "cvr_released", { merchant: id, target: id, before: { cvr: result.cvr } });
     return res.status(200).json(new ApiResponse(200, result, "CVR released so the company can register"));
   } catch (error) {
     next(error);
@@ -623,6 +630,7 @@ export async function adminVerifyMerchant(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
     const result = await adminVerifyMerchantCvr(req.user.id, id);
+    if (!result.alreadyVerified) await audit(pool, req, "cvr_verified", { merchant: id, target: id, after: { method: "admin" } });
     return res.status(200).json(new ApiResponse(200, result, "Merchant CVR marked as verified"));
   } catch (error) {
     next(error);

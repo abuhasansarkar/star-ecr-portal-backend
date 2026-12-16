@@ -213,6 +213,8 @@ export async function markAllNotificationsRead(merchantId) {
  * switched on in Portal Settings; anything outside the groups only when it is critical.
  */
 function isEmailWorthy(n, emailGroups) {
+  if (n.type === "platform_notice") return n.data?.mail===true;
+  if (n.type === "support_notice") return true;
   if (n.type === "team_access_expired") return true; // who can reach the account is always worth an email
   if (n.type === "register_offline" && n.data?.openShift === false) return false; // closed for the day
   const group = notificationGroupOf(n.type);
@@ -304,11 +306,13 @@ export async function dispatchNotificationEmails({ limit = 300 } = {}) {
   let sent = 0;
   let skipped = 0;
   let failed = 0;
+  const outcome = { sent: [], not_sent: [], failed: [] }; // shown per recipient in the platform console
   const owners = new Map();
   const batches = new Map(); // merchant + type (for product alerts) -> alerts sent in one email
   for (const row of claimed.rows) {
     const n = { ...row, merchantId: row.merchant_id, createdAt: new Date(row.created_at) };
-    if (!enabled || n.createdAt < cutoff) {
+    if (!enabled || (n.createdAt < cutoff && !n.data?.mailRetry)) {
+      outcome.not_sent.push(n.id);
       skipped++;
       continue;
     }
@@ -319,6 +323,7 @@ export async function dispatchNotificationEmails({ limit = 300 } = {}) {
     }
     const owner = owners.get(n.merchantId);
     if (!owner?.recipients?.length || !isEmailWorthy(n, owner.emailGroups)) {
+      outcome.not_sent.push(n.id);
       skipped++;
       continue;
     }
@@ -331,12 +336,22 @@ export async function dispatchNotificationEmails({ limit = 300 } = {}) {
     const ids = group.map((n) => n.id);
     try {
       const result = await sendMail({ to: owner.recipients.join(", "), ...(group.length > 1 ? digestEmail(group, company) : alertEmail(group[0], company)) });
+      outcome[result?.delivered === false ? "not_sent" : "sent"].push(...ids);
       if (result?.delivered === false) skipped += group.length;
       else sent += group.length;
     } catch (error) {
       failed += group.length;
+      outcome.failed.push(...ids);
       log("warn", "Alert email failed; will retry on the next run", { notificationIds: ids, ...errorFields(error) });
       await db.update(notifications).set({ emailedAt: null }).where(inArray(notifications.id, ids));
+    }
+  }
+  for (const [status, ids] of Object.entries(outcome)) {
+    if (ids.length) {
+      await db
+        .update(notifications)
+        .set({ data: sql`${notifications.data} || ${JSON.stringify({ mailStatus: status })}::jsonb` })
+        .where(and(inArray(notifications.id, ids), eq(notifications.type, "platform_notice")));
     }
   }
   return { claimed: claimed.rows.length, sent, skipped, failed };

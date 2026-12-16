@@ -2,6 +2,7 @@ import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
+import { provisionTestStaff } from "./helpers/platform.js";
 
 const PORT = 5055;
 let server;
@@ -121,7 +122,7 @@ async function runTests() {
     );
     assert(wlNon.success && wlNon.data.isWhitelisted === false, "Crypto Whitelist Check: Unauthorized email");
 
-    // 7. Create an admin user and verify role-based whitelist management
+    // 7. A merchant edits their own contact details; whitelist management needs a platform membership
     const ts = Date.now();
     const adminEmail = `admin_${ts}@starpay.com`;
     createdEmails.push(adminEmail);
@@ -131,10 +132,7 @@ async function runTests() {
       name: "Admin User",
       cvr: "00000000",
     });
-    await executeQuery('UPDATE "user" SET role = $1, "emailVerified" = true WHERE LOWER(email) = $2;', [
-      "admin",
-      adminEmail,
-    ]);
+    await executeQuery('UPDATE "user" SET "emailVerified" = true WHERE LOWER(email) = $1;', [adminEmail]);
 
     const adminSignInRes = await fetch(`${BASE_URL}/api/auth/sign-in/email`, {
       method: "POST",
@@ -146,6 +144,25 @@ async function runTests() {
     });
     const adminCookie = adminSignInRes.headers.get("set-cookie");
     assert(adminSignInRes.ok && Boolean(adminCookie), "Admin Sign-In Returns Session Cookie");
+
+    const patchMe = await fetch(`${BASE_URL}/api/v1/auth/me`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ mobileNo: "+45 11 22 33 44", countryCode: "dk" }),
+    }).then((r) => r.json());
+    assert(
+      patchMe.success && patchMe.data.user.mobileNo === "+45 11 22 33 44" && patchMe.data.user.countryCode === "DK",
+      "Merchant Updates Contact Info via PATCH /me"
+    );
+
+    // The role alone opens nothing: staff also need an active membership and two-factor sign-in.
+    await executeQuery('UPDATE "user" SET role = $1 WHERE LOWER(email) = $2;', ["admin", adminEmail]);
+    const noMembership = await fetch(`${BASE_URL}/api/v1/admin/me`, { headers: { Cookie: adminCookie } });
+    assert(noMembership.status === 403, "Admin role without a platform membership is refused (403)");
+    await provisionTestStaff(adminEmail, "admin");
 
     // Admin adds new email to crypto whitelist
     const uniqueCryptoEmail = `crypto_merchant_${ts}@starpay.com`;
@@ -195,19 +212,6 @@ async function runTests() {
       },
       body: JSON.stringify({ isActive: true }),
     });
-
-    const patchMe = await fetch(`${BASE_URL}/api/v1/auth/me`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Cookie: adminCookie,
-      },
-      body: JSON.stringify({ mobileNo: "+45 11 22 33 44", countryCode: "dk" }),
-    }).then((r) => r.json());
-    assert(
-      patchMe.success && patchMe.data.user.mobileNo === "+45 11 22 33 44" && patchMe.data.user.countryCode === "DK",
-      "Merchant Updates Contact Info via PATCH /me"
-    );
 
     const tempWl = await fetch(`${BASE_URL}/api/v1/auth/crypto-whitelist`, {
       method: "POST",

@@ -23,7 +23,9 @@ const failures = [];
 
 const vars = Object.fromEntries(collection.variable.map((v) => [v.key, v.value]));
 const sub = (s) => (typeof s === "string" ? s.replace(/\{\{(\w+)\}\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== "" ? vars[k] : m)) : s);
+import {provisionTestStaff} from "./helpers/platform.js";
 const cookies = new Map();
+let platformCookie;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function storeCookies(res) {
@@ -92,10 +94,12 @@ async function runItem(item) {
   for (const h of r.header || []) headers[h.key] = sub(h.value);
   if (r.auth?.type === "bearer") headers.Authorization = `Bearer ${sub(r.auth.bearer.find((b) => b.key === "token").value)}`;
   if (cookies.size) headers.Cookie = [...cookies].map(([k, v]) => `${k}=${v}`).join("; ");
+  const staffCall = /\/api\/v1\/(auth\/admin\/|billing\/admin\/|auth\/crypto-whitelist(?!\/check))/.test(url);
+  if(staffCall) headers.Cookie=platformCookie;
   const body = r.body?.mode === "raw" ? sub(r.body.raw) : undefined;
 
   const res = await fetch(url, { method: r.method, headers, body });
-  storeCookies(res);
+  if(!staffCall) storeCookies(res);
   const text = await res.text();
   const testEvent = item.event?.find((e) => e.listen === "test");
   let results = [];
@@ -122,18 +126,27 @@ async function run() {
   await initializeDatabase();
   const server = app.listen(PORT);
   try {
-    // A fresh verified admin merchant (like the seeded demo account) so the run is repeatable.
+    // Keep platform and merchant identities separate.
     const stamp = Date.now();
     const email = `postman_${stamp}@example.test`;
     const password = "Postman#Run2026";
     await auth.api.signUpEmail({ body: { email, password, name: "Postman Runner" } });
     await executeQuery(
       `UPDATE "user" SET cvr = $1, "companyName" = 'Postman Café ApS', "addressStreet" = 'Nørregade', "addressNumber" = '7',
-         "postCode" = '1165', city = 'København K', "emailVerified" = true, role = 'admin',
+         "postCode" = '1165', city = 'København K', "emailVerified" = true, role = 'merchant',
          "cvrVerifiedAt" = NOW(), "cvrVerificationMethod" = 'test'
        WHERE LOWER(email) = $2;`,
       [String(stamp).slice(-8), email.toLowerCase()]
     );
+    const staffEmail="staff_"+email;
+    await auth.api.signUpEmail({body:{email:staffEmail,password,name:"Test Staff"}});
+    await executeQuery(`UPDATE "user" SET "emailVerified"=true,role='admin' WHERE email=$1`,[staffEmail]);
+    const login=await fetch(`http://localhost:${PORT}/api/auth/sign-in/email`,{
+      method:"POST",headers:{"Content-Type":"application/json",Origin:"http://localhost:3000"},
+      body:JSON.stringify({email:staffEmail,password})
+    });
+    platformCookie=login.headers.getSetCookie().map(c=>c.split(";")[0]).join("; ");
+    await provisionTestStaff(staffEmail,"super_admin");
     vars.email = email;
     vars.password = password;
     vars.origin = "http://localhost:3000";

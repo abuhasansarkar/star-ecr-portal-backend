@@ -24,7 +24,26 @@ async function status(req,res,id) {
   if (!rows.length) throw new ApiError(404,"No active pairing.");
   return ok(res,{...rows[0],fcmEnabled:fcmEnabled()});
 }
+/** Announcements for one register ($1 merchant, $2 device token). Those sent to chosen registers reach only them. */
+const inbox=`SELECT c.id,c.title,c.body,c.sent_at,d.acknowledged_at FROM announcement_campaigns c
+  JOIN announcement_recipients a ON a.campaign_id=c.id AND a.merchant_id=$1
+  LEFT JOIN announcement_devices d ON d.campaign_id=c.id AND d.device_token_id=$2
+  WHERE c.send_device AND c.sent_at IS NOT NULL
+    AND (d.campaign_id IS NOT NULL OR c.audience->>'type' IN ('active','merchants','trial','expiring'))`;
 export function deviceSyncRoutes(router) {
+  router.get("/announcements",requireDevice,async(req,res)=>{
+    const {rows}=await pool.query(`${inbox} ORDER BY c.sent_at DESC LIMIT 100`,[req.user.id,req.device.tokenId]);
+    return ok(res,rows);
+  });
+  // The register confirms that the announcement was shown. Safe to repeat: the first time is kept.
+  router.post("/announcements/ack",requireDevice,async(req,res)=>{
+    const ids=parse(z.array(uuid).min(1).max(100),req.body?.announcementIds);
+    const result=await pool.query(`INSERT INTO announcement_devices(campaign_id,device_token_id,acknowledged_at)
+      SELECT i.id,$2,now() FROM (${inbox}) i WHERE i.id=ANY($3::uuid[]) AND i.acknowledged_at IS NULL
+      ON CONFLICT(campaign_id,device_token_id) DO UPDATE SET acknowledged_at=coalesce(announcement_devices.acknowledged_at,excluded.acknowledged_at)`,
+      [req.user.id,req.device.tokenId,ids]);
+    return ok(res,{updated:result.rowCount});
+  });
   router.post("/push-token",requireDevice,async(req,res)=>{
     const token=parse(z.string().trim().min(20).max(4096),req.body?.token);
     const values=[req.user.id,req.device.tokenId,token];

@@ -1,5 +1,7 @@
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { ApiError } from "../utils/ApiError.js";
+import { pool } from "../config/db.js";
+import { audit } from "../services/platformPolicy.js";
 import { adjustStock, bulkUpdateStockSettings, listInventory, listStockMovements, updateStockSettings } from "../services/inventory.service.js";
 import {
   anonymizeCustomer,
@@ -90,11 +92,15 @@ export const handleTestNotificationEmail = handle(async (req) => {
 
 /* Billing */
 export const handleBillingOverview = handle(async (req) => [200, await getBillingOverview(req.user.id), "Billing"]);
-export const handleChoosePlan = handle(async (req, { body }) => [200, await choosePlan(req.user.id, body.plan, actor(req)), "Plan updated"]);
+export const handleChoosePlan = handle(async (req, { body }) => [200, await choosePlan(req.user.id, body.plan, actor(req), { interval: body.interval }), "Plan updated"]);
 export const handleCancelSubscription = handle(async (req) => [200, await cancelSubscription(req.user.id, actor(req)), "Subscription canceled"]);
 export const handleResumeSubscription = handle(async (req) => [200, await resumeSubscription(req.user.id, actor(req)), "Subscription continues"]);
 export const handleAdminInvoices = handle(async (req, { query }) => [200, await listInvoicesForAdmin(query), "Invoices"]);
-export const handleMarkInvoicePaid = handle(async (req, { params }) => [200, await markInvoicePaid(params.id, req.user.id), "Invoice marked as paid"]);
+export const handleMarkInvoicePaid = handle(async (req, { params, body }) => {
+  const { merchantId, ...invoice } = await markInvoicePaid(params.id, req.user.id, { reference: body?.reference || null, paidAt: body?.paidAt || null });
+  await audit(pool, req, "invoice_paid", { merchant: merchantId, target: invoice.invoiceNumber, after: { status: "paid", paidAt: invoice.paidAt, reference: body?.reference || null } });
+  return [200, invoice, "Invoice marked as paid"];
+});
 
 function sendInvoiceHtml(load) {
   return async (req, res, next) => {

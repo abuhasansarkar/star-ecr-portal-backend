@@ -171,6 +171,9 @@ export async function pairDevice({ code, terminalId, serialNumber = null, model 
       .returning();
     if (!pairing) throw new ApiError(400, "This pairing code is invalid, expired or already used. Create a new one in the portal.");
 
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('platform:' || ${pairing.merchantId}::text))`);
+    const restricted = await tx.execute(sql`SELECT 1 FROM merchant_account_status WHERE merchant_id=${pairing.merchantId} AND status <> 'active'`);
+    if (restricted.rows.length) throw new ApiError(403, "This merchant is suspended.");
     const now = new Date();
     const [register] = await tx
       .insert(posRegisters)

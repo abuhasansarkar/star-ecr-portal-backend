@@ -179,6 +179,10 @@ function buildVirkAuthHeader() {
   return "";
 }
 
+/** Outcome of the latest calls to Virk since this process started, for the system health page. */
+const registryCalls = { lastSuccessAt: null, lastFailureAt: null };
+export const cvrRegistryStatus = () => ({ ...registryCalls });
+
 /**
  * Looks up Danish company data by CVR number from Erhvervsstyrelsen Virk.
  * Supports special crypto-only bypass ("00000000").
@@ -252,6 +256,7 @@ export async function lookupCvr(cvr) {
 
     if (response.ok) {
       const data = await response.json();
+      registryCalls.lastSuccessAt = new Date();
       const firstHit = data?.hits?.hits?.[0]?._source;
       if (firstHit) {
         const parsed = parseVirkCompany(firstHit, cleanCvr);
@@ -267,10 +272,12 @@ export async function lookupCvr(cvr) {
     if (response.status === 401) {
       console.warn(`[Virk CVR API] 401 Unauthorized from ${searchUrl}. Check CVR_API_USER / CVR_API_PASSWORD.`);
     }
+    registryCalls.lastFailureAt = new Date();
     upstreamError = new ApiError(502, "CVR registry service returned an unexpected error.");
   } catch (error) {
     if (error instanceof ApiError) throw error;
     console.warn(`[Virk CVR API] Query failed to ${searchUrl}:`, error.message);
+    registryCalls.lastFailureAt = new Date();
     upstreamError = new ApiError(503, "CVR registry service is currently unreachable.");
   }
 

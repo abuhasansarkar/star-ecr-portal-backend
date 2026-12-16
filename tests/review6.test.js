@@ -280,12 +280,15 @@ async function run() {
     const squatId = (await executeQuery(`SELECT id FROM "user" WHERE email = $1`, [squatEmail])).rows[0].id;
     assert((await api("POST", `/api/v1/auth/admin/merchants/${squatId}/release-cvr`, {})).status === 403, "only StarPay administrators can release a CVR");
     await executeQuery(`UPDATE "user" SET role = 'admin' WHERE id = $1`, [ownerId]);
+    await executeQuery(`UPDATE "user" SET "twoFactorEnabled"=true WHERE id=$1`,[ownerId]);
+    await executeQuery(`INSERT INTO platform_members(user_id,role) VALUES ($1,'compliance')`,[ownerId]);
     const released = await api("POST", `/api/v1/auth/admin/merchants/${squatId}/release-cvr`, {});
     const own = await api("POST", `/api/v1/auth/admin/merchants/${ownerId}/release-cvr`, {});
     const left = await executeQuery(`SELECT cvr FROM "user" WHERE id = $1`, [squatId]);
     const logged = await executeQuery(`SELECT 1 FROM config_audit_logs WHERE entity_type = 'cvr_ownership' AND merchant_id = $1`, [squatId]);
     assert(released.status === 200 && left.rows[0].cvr === null && own.status === 409 && logged.rows.length === 1, "an unproven CVR is released and logged; a proven one is not", j(released) + j(own) + JSON.stringify([left.rows, logged.rows.length]));
-    await executeQuery(`UPDATE "user" SET role = 'merchant' WHERE id = $1`, [ownerId]);
+    await executeQuery("DELETE FROM platform_members WHERE user_id=$1",[ownerId]);
+    await executeQuery(`UPDATE "user" SET role = 'merchant', "twoFactorEnabled"=false WHERE id = $1`, [ownerId]);
 
     // ---------- Every way to sign in asks for the second factor ----------
     const enable = await api("POST", "/api/auth/two-factor/enable", { password: PASSWORD });

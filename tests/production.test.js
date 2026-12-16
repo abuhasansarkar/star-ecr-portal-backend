@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
+import {provisionTestStaff} from "./helpers/platform.js";
 import { auth } from "../src/config/auth.js";
 import { env } from "../src/config/env.js";
 import { collectConfigIssues } from "../src/config/productionCheck.js";
@@ -176,6 +177,7 @@ async function run() {
 
     // ============================ ADMIN INVOICES ============================
     const admin = await createMerchant(`jobs_admin_${stamp}@example.test`, String(stamp + 34).slice(-8), { role: "admin" });
+    await provisionTestStaff(`jobs_admin_${stamp}@example.test`,"finance");
     const adminApi = client(admin.cookie);
     const list = await adminApi("GET", "/api/v1/billing/admin/invoices?status=open");
     const overdueInv = list.json?.data?.find((i) => i.merchantEmail === `jobs_c_${stamp}@example.test`);

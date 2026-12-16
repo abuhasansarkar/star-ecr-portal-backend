@@ -169,6 +169,20 @@
       "when": 1797400187269,
       "tag": "0023_push_delivery",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797400287269,
+      "tag": "0024_platform",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797431000000,
+      "tag": "0025_platform_administration",
+      "breakpoints": true
     }
   ]
 }

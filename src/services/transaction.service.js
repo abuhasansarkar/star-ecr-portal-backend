@@ -254,6 +254,13 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
       }
     }
 
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('platform:' || ${merchantId}::text))`);
+    const restriction = await tx.execute(sql`SELECT updated_at FROM merchant_account_status WHERE merchant_id=${merchantId} AND status <> 'active'`);
+    const suspendedAt = restriction.rows[0]?.updated_at;
+    if (suspendedAt && (!payload.payments?.length || payload.payments.some(p => !p.paymentIntentId))) {
+      throw new ApiError(403, "New sales are paused. Contact StarPay support.");
+    }
+
     await assertMerchantRefsOwned(tx, merchantId, {
       branchId: payload.branchId,
       deviceId: payload.deviceId,
@@ -449,6 +456,9 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
         });
         if (!payload.isTraining && isPilotMerchant(merchantId) && intent.provider === "simulated") {
           throw new ApiError(409, "Simulated payments cannot settle a live pilot sale.");
+        }
+        if (suspendedAt && (intent.createdAt > new Date(suspendedAt) || intent.provider === "simulated" || payload.isTraining)) {
+          throw new ApiError(403, "Only earlier real payments can be recovered during suspension.");
         }
         externalReference = intent.providerReference;
         claimedIntents.push({ intentId: intent.id, methodId: method.id, intent });

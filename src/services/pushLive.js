@@ -6,6 +6,9 @@ import { authenticateDeviceToken } from "./device.service.js";
 import { dispatchPush } from "./pushWorker.js";
 
 const portals = new Set();
+let deviceSockets = null;
+/** Open connections on this API instance (other instances have their own). */
+export const liveConnections = () => ({ devices: deviceSockets?.size ?? 0, portals: portals.size, listening: deviceSockets !== null });
 export function portalStream(req,res) {
   res.set({"Content-Type":"text/event-stream","Cache-Control":"no-cache, no-transform","X-Accel-Buffering":"no"});
   res.write(": connected\n\n");
@@ -22,6 +25,7 @@ export function startPush(server, {
   jobs = env.JOBS_ENABLED
 } = {}) {
   const ws = new WebSocketServer({noServer:true,maxPayload:1024});
+  deviceSockets = ws.clients;
   server.on("upgrade",async (req,socket,head)=>{
     socket.on("error",()=>socket.destroy());
     if (req.url !== "/api/v1/devices/live") return socket.destroy();
@@ -81,6 +85,7 @@ export function startPush(server, {
   },5000);
   return async ()=>{
     stopped=true;
+    deviceSockets=null;
     clearInterval(worker); clearInterval(ping); clearTimeout(reconnect);
     for (const p of portals) p.res.end();
     for (const c of ws.clients) c.terminate();

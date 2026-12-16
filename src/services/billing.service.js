@@ -19,6 +19,58 @@ export const PLANS = {
   pro: { code: "pro", name: "Pro", priceOre: env.BILLING_PRICE_PRO_ORE, limits: { registers: null, branches: null, staff: null, teamMembers: null } },
 };
 export const PLAN_CODES = Object.keys(PLANS);
+
+// Optional parts of a plan. They are set per price revision in the platform console.
+const PLAN_EXTRAS = { yearlyPriceOre: null, extraRegisterOre: null, trialDays: null, features: [], archived: false };
+
+/** Every price revision, oldest first. There are only ever a handful per plan. */
+async function loadRevisions(executor) {
+  const { rows } = await executor.execute(sql`
+    SELECT code, name, price_ore, limits, archived, yearly_price_ore, extra_register_ore, trial_days, features, effective_at
+    FROM platform_plan_versions ORDER BY effective_at, id`);
+  return rows.map((r) => ({
+    effectiveAt: new Date(r.effective_at),
+    plan: {
+      code: r.code, name: r.name, priceOre: r.price_ore, limits: r.limits, archived: r.archived,
+      yearlyPriceOre: r.yearly_price_ore, extraRegisterOre: r.extra_register_ore, trialDays: r.trial_days, features: r.features ?? [],
+    },
+  }));
+}
+
+function buildCatalog(revisions, asOf = null) {
+  const plans = Object.create(null);
+  for (const plan of Object.values(PLANS)) plans[plan.code] = { ...PLAN_EXTRAS, ...plan };
+  for (const { plan, effectiveAt } of revisions) {
+    if (!asOf || effectiveAt <= asOf || !(plan.code in plans)) plans[plan.code] = plan;
+  }
+  return plans;
+}
+
+/**
+ * The plan catalog: the built-in plans overlaid with the newest revision of each plan made in the
+ * platform console. With `asOf`, plans keep the price they had then (a paid period never changes price);
+ * a plan first created after that date is included at its first price.
+ */
+export const planCatalog = async (executor = db, asOf = null) => buildCatalog(await loadRevisions(executor), asOf);
+
+/** Registers beyond the plan's included number, when the plan sells them. */
+function extraRegisterCount(plan, registers) {
+  return plan.extraRegisterOre && plan.limits.registers !== null ? Math.max(0, registers - plan.limits.registers) : 0;
+}
+
+/** What one billing period costs excl. VAT, with its invoice text. A yearly period has 12 months of extra registers. */
+function periodCharge(plan, interval, registers) {
+  const yearly = interval === "year" && Boolean(plan.yearlyPriceOre);
+  const extra = extraRegisterCount(plan, registers);
+  const months = yearly ? 12 : 1;
+  return {
+    interval: yearly ? "year" : "month",
+    months,
+    netOre: (yearly ? plan.yearlyPriceOre : plan.priceOre) + extra * (plan.extraRegisterOre ?? 0) * months,
+    description: `StarPay ${plan.name}, ${yearly ? "yearly" : "monthly"} subscription${extra ? ` incl. ${extra} additional register${extra > 1 ? "s" : ""}` : ""}`,
+  };
+}
+
 const VAT_RATE_BPS = 2500;
 const TRIAL_PLAN = "pro"; // the trial includes everything
 const INACTIVE = new Set(["expired", "canceled", "past_due"]);
@@ -38,14 +90,26 @@ function addMonths(date, months) {
 const invoiceLabel = (n) => `SP-${String(n).padStart(6, "0")}`;
 
 function serializePlan(p) {
-  return { code: p.code, name: p.name, price: oreToDkk(p.priceOre), priceInclVat: oreToDkk(p.priceOre + Math.round((p.priceOre * VAT_RATE_BPS) / 10000)), limits: p.limits };
+  const inclVat = (ore) => oreToDkk(ore + Math.round((ore * VAT_RATE_BPS) / 10000));
+  return {
+    code: p.code,
+    name: p.name,
+    price: oreToDkk(p.priceOre),
+    priceInclVat: inclVat(p.priceOre),
+    yearlyPrice: p.yearlyPriceOre ? oreToDkk(p.yearlyPriceOre) : null,
+    yearlyPriceInclVat: p.yearlyPriceOre ? inclVat(p.yearlyPriceOre) : null,
+    extraRegisterPrice: p.extraRegisterOre ? oreToDkk(p.extraRegisterOre) : null,
+    features: p.features ?? [],
+    limits: p.limits,
+  };
 }
 
-function serializeSubscription(s) {
+function serializeSubscription(s,plans=PLANS) {
   return {
     plan: s.plan,
-    planName: PLANS[s.plan]?.name ?? s.plan,
+    planName: plans[s.plan]?.name ?? s.plan,
     status: s.status,
+    billingInterval: s.billingInterval,
     provider: s.provider,
     trialEndsAt: s.trialEndsAt,
     currentPeriodStart: s.currentPeriodStart,
@@ -76,14 +140,18 @@ function serializeInvoice(i) {
   };
 }
 
+const trialDaysOf = (plans) => plans[TRIAL_PLAN].trialDays ?? env.BILLING_TRIAL_DAYS;
+
 async function ensureSubscriptionRow(tx, merchantId) {
-  const provider = getBillingProvider().name;
+  const load = async () => (await tx.select().from(subscriptions).where(eq(subscriptions.merchantId, merchantId)).for("update").limit(1))[0];
+  const existing = await load();
+  if (existing) return existing;
+  const trialEndsAt = new Date(Date.now() + trialDaysOf(await planCatalog(tx)) * DAY_MS);
   await tx
     .insert(subscriptions)
-    .values({ merchantId, plan: TRIAL_PLAN, status: "trialing", provider, trialEndsAt: new Date(Date.now() + env.BILLING_TRIAL_DAYS * DAY_MS) })
+    .values({ merchantId, plan: TRIAL_PLAN, status: "trialing", provider: getBillingProvider().name, trialEndsAt })
     .onConflictDoNothing();
-  const [row] = await tx.select().from(subscriptions).where(eq(subscriptions.merchantId, merchantId)).for("update").limit(1);
-  return row;
+  return load();
 }
 
 async function hasOverdueInvoice(tx, merchantId, now) {
@@ -188,11 +256,13 @@ async function syncSubscription(tx, merchantId) {
         break;
       }
       if (await hasOverdueInvoice(tx, merchantId, now)) break;
-      const plan = PLANS[sub.plan];
+      const plan = (await planCatalog(tx,periodEnd))[sub.plan];
+      // Falls back to monthly when the plan no longer has a yearly price.
+      const charge = periodCharge(plan, sub.billingInterval, plan.extraRegisterOre ? (await getUsage(tx, merchantId)).registers : 0);
       periodStart = periodEnd;
-      periodEnd = addMonths(periodStart, 1);
-      await issueInvoice(tx, merchantId, { plan: plan.code, description: `StarPay ${plan.name}, monthly subscription`, periodStart, periodEnd, netOre: plan.priceOre });
-      Object.assign(patch, { currentPeriodStart: periodStart, currentPeriodEnd: periodEnd });
+      periodEnd = addMonths(periodStart, charge.months);
+      await issueInvoice(tx, merchantId, { plan: plan.code, description: charge.description, periodStart, periodEnd, netOre: charge.netOre });
+      Object.assign(patch, { currentPeriodStart: periodStart, currentPeriodEnd: periodEnd, billingInterval: charge.interval });
     }
     const overdue = (patch.status ?? status) === "active" ? await hasOverdueInvoice(tx, merchantId, now) : null;
     if (overdue) {
@@ -253,26 +323,27 @@ export async function getUsage(executor, merchantId) {
   return { registers, branches: branchCount, staff, teamMembers: members + invites };
 }
 
-function effectiveLimits(sub) {
-  return PLANS[sub.status === "trialing" ? TRIAL_PLAN : sub.plan]?.limits ?? PLANS.starter.limits;
+function effectiveLimits(sub,plans) {
+  return plans[sub.status === "trialing" ? TRIAL_PLAN : sub.plan]?.limits ?? PLANS.starter.limits;
 }
 
 export async function getBillingOverview(merchantId) {
   const sub = await db.transaction((tx) => syncSubscription(tx, merchantId));
-  const [usage, invoices] = await Promise.all([
+  const [usage, invoices, plans, current] = await Promise.all([
     getUsage(db, merchantId),
     db.select().from(billingInvoices).where(eq(billingInvoices.merchantId, merchantId)).orderBy(desc(billingInvoices.issuedAt), desc(billingInvoices.invoiceNumber)).limit(24),
+    planCatalog(),planCatalog(db,sub.currentPeriodStart),
   ]);
   const provider = getBillingProvider();
   return {
-    subscription: serializeSubscription(sub),
+    subscription: serializeSubscription(sub,current),
     active: !INACTIVE.has(sub.status),
-    limits: effectiveLimits(sub),
+    limits: effectiveLimits(sub,current),
     usage,
-    plans: Object.values(PLANS).map(serializePlan),
+    plans: Object.values(plans).filter(p=>!p.archived).map(serializePlan),
     invoices: invoices.map(serializeInvoice),
     provider: { name: provider.name, label: provider.label, simulated: provider.simulated },
-    trialDays: env.BILLING_TRIAL_DAYS,
+    trialDays: trialDaysOf(plans),
   };
 }
 
@@ -288,31 +359,44 @@ export async function assertWithinPlanLimit(merchantId, resource, { replacing = 
     const why = sub.status === "past_due" ? "an invoice is overdue" : sub.status === "expired" ? "your free trial has ended" : "your subscription is canceled";
     throw new ApiError(402, `You cannot add more ${label} because ${why}. Open Billing to choose a plan or pay the invoice.`);
   }
-  const limit = effectiveLimits(sub)[resource];
+  const current=await planCatalog(db,sub.currentPeriodStart);
+  const limit = effectiveLimits(sub,current)[resource];
   if (limit === null || limit === undefined) return;
   const usage = await getUsage(db, merchantId);
+  // Plans that sell additional registers have no hard limit on them: the extra ones are invoiced.
+  if (resource === "registers" && sub.status === "active" && current[sub.plan]?.extraRegisterOre) return;
   if (usage[resource] - replacing >= limit) {
-    throw new ApiError(403, `Your ${PLANS[sub.plan].name} plan includes ${limit} ${label}. Upgrade your plan on the Billing page to add more.`);
+    throw new ApiError(403, `Your ${current[sub.plan].name} plan includes ${limit} ${label}. Upgrade your plan on the Billing page to add more.`);
   }
 }
 
-/** Starts a paid plan (from a trial, after expiry/cancellation) or changes plan mid-period. */
-export async function choosePlan(merchantId, planCode, actorUserId = merchantId) {
-  const plan = PLANS[planCode];
-  if (!plan) throw new ApiError(400, "Choose a valid plan.");
+/**
+ * Starts a paid plan (from a trial, after expiry/cancellation) or changes plan mid-period.
+ * `interval` ("month" or "year") keeps the current one when left out.
+ */
+export async function choosePlan(merchantId, planCode, actorUserId = merchantId, { interval: wanted } = {}) {
+  const plan = (await planCatalog())[planCode];
+  if (!plan || plan.archived) throw new ApiError(400, "Choose a valid plan.");
+  if (wanted === "year" && !plan.yearlyPriceOre) throw new ApiError(400, `The ${plan.name} plan has no yearly price.`);
   return db.transaction(async (tx) => {
     const sub = await syncSubscription(tx, merchantId);
     // Also after cancelling: an unpaid invoice cannot be left behind by starting over.
     if (sub.status === "past_due" || (await hasOverdueInvoice(tx, merchantId, new Date()))) {
       throw new ApiError(409, "Pay the overdue invoice before changing plan.");
     }
-    if (sub.status === "active" && sub.plan === plan.code) {
+    const running = sub.status === "active";
+    const interval = wanted ?? (running ? sub.billingInterval : "month");
+    if (running && sub.billingInterval === "year") {
+      if (interval === "month") throw new ApiError(409, "A yearly subscription cannot change to monthly before the paid period ends.");
+      if (!plan.yearlyPriceOre) throw new ApiError(409, `The ${plan.name} plan has no yearly price, so it can be chosen when the paid year ends.`);
+    }
+    if (running && sub.plan === plan.code && sub.billingInterval === interval) {
       if (sub.cancelAtPeriodEnd) throw new ApiError(409, "You are already on this plan. Use “Keep subscription” to undo the cancellation.");
       throw new ApiError(409, `You are already on the ${plan.name} plan.`);
     }
 
     const usage = await getUsage(tx, merchantId);
-    const over = Object.entries(plan.limits).filter(([k, limit]) => limit !== null && usage[k] > limit);
+    const over = Object.entries(plan.limits).filter(([k, limit]) => limit !== null && usage[k] > limit && !(k === "registers" && plan.extraRegisterOre));
     if (over.length) {
       const list = over.map(([k, limit]) => `${usage[k]} ${RESOURCE_LABELS[k]} (plan allows ${limit})`).join(", ");
       throw new ApiError(409, `The ${plan.name} plan is too small for your current setup: ${list}. Remove some first or pick a larger plan.`);
@@ -320,13 +404,28 @@ export async function choosePlan(merchantId, planCode, actorUserId = merchantId)
 
     const now = new Date();
     let patch;
-    if (sub.status === "active") {
-      // Mid-period change: upgrades pay the price difference for the days left; downgrades apply
-      // at once without a credit (stated in the portal).
-      const oldPlan = PLANS[sub.plan];
+    if (running) {
+      const oldPlan = (await planCatalog(tx,sub.currentPeriodStart))[sub.plan];
       const total = sub.currentPeriodEnd - sub.currentPeriodStart;
       const left = Math.max(0, sub.currentPeriodEnd - now);
-      const diffOre = Math.round(((plan.priceOre - oldPlan.priceOre) * left) / (total || 1));
+      if (interval !== sub.billingInterval) {
+        // Monthly to yearly: the year starts today and the unused part of the paid month is deducted.
+        const charge = periodCharge(plan, interval, usage.registers);
+        const unusedOre = Math.round((oldPlan.priceOre * left) / (total || 1));
+        const periodEnd = addMonths(now, charge.months);
+        await issueInvoice(tx, merchantId, { plan: plan.code, description: `${charge.description}, less unused monthly payment`, periodStart: now, periodEnd, netOre: Math.max(0, charge.netOre - unusedOre) });
+        const [updated] = await tx
+          .update(subscriptions)
+          .set({ plan: plan.code, billingInterval: interval, currentPeriodStart: now, currentPeriodEnd: periodEnd, cancelAtPeriodEnd: false, updatedAt: now })
+          .where(eq(subscriptions.merchantId, merchantId))
+          .returning();
+        await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "subscription", entityId: merchantId, action: "change_plan", oldValues: serializeSubscription(sub), newValues: serializeSubscription(updated) });
+        return serializeSubscription(updated, await planCatalog(tx));
+      }
+      // Mid-period change: upgrades pay the price difference for the days left; downgrades apply
+      // at once without a credit (stated in the portal).
+      const priceOre = (p) => (interval === "year" ? p.yearlyPriceOre ?? p.priceOre * 12 : p.priceOre);
+      const diffOre = Math.round(((priceOre(plan) - priceOre(oldPlan)) * left) / (total || 1));
       if (diffOre >= 100) {
         await issueInvoice(tx, merchantId, {
           plan: plan.code,
@@ -338,13 +437,14 @@ export async function choosePlan(merchantId, planCode, actorUserId = merchantId)
       }
       patch = { plan: plan.code, cancelAtPeriodEnd: false };
     } else {
-      const periodEnd = addMonths(now, 1);
-      await issueInvoice(tx, merchantId, { plan: plan.code, description: `StarPay ${plan.name}, monthly subscription`, periodStart: now, periodEnd, netOre: plan.priceOre });
-      patch = { plan: plan.code, status: "active", currentPeriodStart: now, currentPeriodEnd: periodEnd, cancelAtPeriodEnd: false, canceledAt: null, trialEndsAt: sub.status === "trialing" ? now : sub.trialEndsAt };
+      const charge = periodCharge(plan, interval, usage.registers);
+      const periodEnd = addMonths(now, charge.months);
+      await issueInvoice(tx, merchantId, { plan: plan.code, description: charge.description, periodStart: now, periodEnd, netOre: charge.netOre });
+      patch = { plan: plan.code, status: "active", billingInterval: charge.interval, currentPeriodStart: now, currentPeriodEnd: periodEnd, cancelAtPeriodEnd: false, canceledAt: null, trialEndsAt: sub.status === "trialing" ? now : sub.trialEndsAt };
     }
     const [updated] = await tx.update(subscriptions).set({ ...patch, provider: getBillingProvider().name, updatedAt: now }).where(eq(subscriptions.merchantId, merchantId)).returning();
     await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "subscription", entityId: merchantId, action: "change_plan", oldValues: serializeSubscription(sub), newValues: serializeSubscription(updated) });
-    return serializeSubscription(updated);
+    return serializeSubscription(updated,await planCatalog(tx));
   });
 }
 
@@ -358,7 +458,7 @@ export async function cancelSubscription(merchantId, actorUserId = merchantId) {
     else throw new ApiError(409, "There is no active subscription to cancel.");
     const [updated] = await tx.update(subscriptions).set({ ...patch, updatedAt: new Date() }).where(eq(subscriptions.merchantId, merchantId)).returning();
     await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "subscription", entityId: merchantId, action: "cancel", oldValues: serializeSubscription(sub), newValues: serializeSubscription(updated) });
-    return serializeSubscription(updated);
+    return serializeSubscription(updated,await planCatalog(tx));
   });
 }
 
@@ -368,7 +468,7 @@ export async function resumeSubscription(merchantId, actorUserId = merchantId) {
     if (!["active", "past_due"].includes(sub.status) || !sub.cancelAtPeriodEnd) throw new ApiError(409, "The subscription is not scheduled to end.");
     const [updated] = await tx.update(subscriptions).set({ cancelAtPeriodEnd: false, updatedAt: new Date() }).where(eq(subscriptions.merchantId, merchantId)).returning();
     await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "subscription", entityId: merchantId, action: "resume", oldValues: serializeSubscription(sub), newValues: serializeSubscription(updated) });
-    return serializeSubscription(updated);
+    return serializeSubscription(updated,await planCatalog(tx));
   });
 }
 
@@ -427,15 +527,18 @@ export async function listInvoicesForAdmin({ status = "open" } = {}) {
   return rows.map((r) => ({ ...serializeInvoice(r.invoice), merchantEmail: r.email, companyName: r.companyName }));
 }
 
-export async function markInvoicePaid(invoiceId, adminUserId) {
+/** Records a bank transfer. `reference` is the payment's own text or id; `paidAt` the day it arrived. */
+export async function markInvoicePaid(invoiceId, adminUserId, { reference = null, paidAt = null } = {}) {
   return db.transaction(async (tx) => {
     const [inv] = await tx.select().from(billingInvoices).where(eq(billingInvoices.id, invoiceId)).for("update").limit(1);
     if (!inv) throw new ApiError(404, "Invoice not found.");
     if (inv.status !== "open") throw new ApiError(409, `The invoice is already ${inv.status}.`);
-    const [paid] = await tx.update(billingInvoices).set({ status: "paid", paidAt: new Date() }).where(eq(billingInvoices.id, inv.id)).returning();
-    await recordConfigAudit(tx, { merchantId: inv.merchantId, actorUserId: adminUserId, entityType: "billing_invoice", entityId: inv.id, action: "mark_paid", newValues: { invoiceNumber: invoiceLabel(inv.invoiceNumber) } });
+    const paidOn = paidAt ? new Date(paidAt) : new Date();
+    if (paidOn.getTime() > Date.now() || paidOn.getTime() < inv.issuedAt.getTime() - DAY_MS) throw new ApiError(400, "The payment date must be between the invoice date and today.");
+    const [paid] = await tx.update(billingInvoices).set({ status: "paid", paidAt: paidOn, ...(reference && { providerReference: reference }) }).where(eq(billingInvoices.id, inv.id)).returning();
+    await recordConfigAudit(tx, { merchantId: inv.merchantId, actorUserId: adminUserId, entityType: "billing_invoice", entityId: inv.id, action: "mark_paid", newValues: { invoiceNumber: invoiceLabel(inv.invoiceNumber), reference, paidAt: paidOn } });
     await syncSubscription(tx, inv.merchantId);
-    return serializeInvoice(paid);
+    return { ...serializeInvoice(paid), merchantId: inv.merchantId };
   });
 }
 
@@ -444,6 +547,31 @@ export async function getInvoiceHtmlForAdmin(invoiceId) {
   const [inv] = await db.select({ merchantId: billingInvoices.merchantId }).from(billingInvoices).where(eq(billingInvoices.id, invoiceId)).limit(1);
   if (!inv) throw new ApiError(404, "Invoice not found.");
   return getInvoiceHtml(inv.merchantId, invoiceId);
+}
+
+/**
+ * Recurring revenue from paying subscriptions, excl. VAT: each at the price of its running period,
+ * yearly prices divided by 12, additional registers included. Trials and ended subscriptions count as 0.
+ */
+export async function recurringRevenue() {
+  const subs = await db
+    .select({ merchantId: subscriptions.merchantId, plan: subscriptions.plan, interval: subscriptions.billingInterval, start: subscriptions.currentPeriodStart })
+    .from(subscriptions)
+    .where(sql`${subscriptions.status} IN ('active', 'past_due')`);
+  const revisions = await loadRevisions(db);
+  const byPlan = new Map();
+  let mrrOre = 0;
+  for (const s of subs) {
+    const plan = buildCatalog(revisions, s.start)[s.plan];
+    if (!plan) continue;
+    const charge = periodCharge(plan, s.interval, plan.extraRegisterOre ? (await getUsage(db, s.merchantId)).registers : 0);
+    const monthlyOre = Math.round(charge.netOre / charge.months);
+    mrrOre += monthlyOre;
+    const row = byPlan.get(s.plan) ?? { plan: s.plan, name: plan.name, merchants: 0, mrrOre: 0 };
+    byPlan.set(s.plan, { ...row, merchants: row.merchants + 1, mrrOre: row.mrrOre + monthlyOre });
+  }
+  const merchants = subs.length;
+  return { mrrOre, arrOre: mrrOre * 12, payingMerchants: merchants, arpuOre: merchants ? Math.round(mrrOre / merchants) : 0, byPlan: [...byPlan.values()].sort((a, b) => b.mrrOre - a.mrrOre) };
 }
 
 // ---------------------------------------------------------------------------

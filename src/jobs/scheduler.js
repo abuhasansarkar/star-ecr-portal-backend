@@ -1,3 +1,4 @@
+import {sendDueCampaigns} from "../services/announcement.service.js";
 import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
@@ -79,9 +80,16 @@ export async function runJobsOnce() {
           log("warn", "Notification checks failed", { merchantId, ...errorFields(error) });
         });
       }
+      await client.query(`WITH expired AS (
+        UPDATE support_access_requests SET ended_at=now(),outcome='expired'
+        WHERE expires_at<=now() AND ended_at IS NULL RETURNING ticket_id
+      ) INSERT INTO notifications(merchant_id,type,title,body,link)
+        SELECT t.merchant_id,'support_notice','Support access expired',t.subject,'/dashboard/support'
+        FROM support_tickets t JOIN expired e ON e.ticket_id=t.id`);
       const expiredCheck = await checkExpiredTeamMembers();
+      const campaigns = await sendDueCampaigns();
       const emails = await dispatchNotificationEmails();
-      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, emails };
+      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, campaigns, emails };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [JOBS_LOCK_KEY]);
     }
@@ -105,11 +113,20 @@ export function startScheduler() {
     if (running || stopped) return;
     const started = Date.now();
     running = runJobsOnce()
-      .then((summary) => {
+      .then(async (summary) => {
+        if (!summary.skipped) {
+          const failures=(summary.notificationChecks?.failed||0)+(summary.emails?.failed||0)+(summary.campaigns?.failed||0)+(summary.cardPayments?.failed?1:0);
+          await pool.query("INSERT INTO platform_job_runs(status,duration_ms,checked,failures) VALUES ($1,$2,$3,$4)",
+            [failures?"partial":"completed",Date.now()-started,summary.notificationChecks?.merchants||0,failures]);
+          await pool.query("DELETE FROM platform_job_runs WHERE completed_at<now()-interval '90 days'");
+        }
         const busy = summary.skipped || summary.subscriptions?.checked || summary.cardPayments?.checked || summary.emails?.claimed || summary.notificationChecks?.merchants;
         if (busy) log("info", "Background jobs finished", { ms: Date.now() - started, ...summary });
       })
-      .catch((error) => log("error", "Background jobs failed", errorFields(error)))
+      .catch(async error=>{
+        log("error","Background jobs failed",errorFields(error));
+        await pool.query("INSERT INTO platform_job_runs(status,duration_ms) VALUES ('failed',$1)",[Date.now()-started]).catch(()=>{});
+      })
       .finally(() => {
         running = null;
       });

@@ -1,3 +1,4 @@
+import { adminRouter, supportRouter } from "./platform.routes.js";
 import { Router } from "express";
 import authRoutes from "./auth.routes.js";
 import cvrRoutes from "./cvr.routes.js";
@@ -86,6 +87,8 @@ router.get("/health/oauth", (req, res, next) => {
 });
 
 // Resource Routers
+router.use("/admin",adminRouter);
+router.use("/support",supportRouter);
 router.use("/auth", authRoutes);
 router.use("/cvr", cvrRoutes);
 router.use("/products", productRoutes);

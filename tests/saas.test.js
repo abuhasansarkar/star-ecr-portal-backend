@@ -4,6 +4,7 @@
 import { env } from "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
+import {provisionTestStaff} from "./helpers/platform.js";
 import { auth } from "../src/config/auth.js";
 import { resetNotificationChecks } from "../src/services/notification.service.js";
 import { isAllowedForTeamRole } from "../src/services/team.service.js";
@@ -319,6 +320,7 @@ async function run() {
     assert(planWhileDue.status === 409, "cannot change plan while an invoice is overdue");
 
     const admin = client(await createMerchant(`saasadmin_${stamp}@example.test`, String(stamp + 14).slice(-8), { role: "admin" }));
+    await provisionTestStaff(`saasadmin_${stamp}@example.test`,"finance");
     const notAdmin = await b("GET", "/api/v1/billing/admin/invoices");
     const adminList = await admin("GET", "/api/v1/billing/admin/invoices?status=open");
     const openForB = (adminList.json?.data || []).filter((i) => i.merchantEmail === `saasbill_${stamp}@example.test`);

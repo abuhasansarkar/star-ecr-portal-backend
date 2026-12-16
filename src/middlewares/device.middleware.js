@@ -10,8 +10,9 @@ const UUID = "[0-9a-fA-F-]{36}";
  * reserved for the signed-in merchant in the portal.
  */
 const DEVICE_ALLOWLIST = [
+  ["GET", /^\/devices\/announcements$/],
   ["GET", /^\/devices\/(sync-events|sync-status)$/],
-  ["POST", /^\/devices\/(push-token|sync-events\/ack)$/],
+  ["POST", /^\/devices\/(push-token|sync-events\/ack|announcements\/ack)$/],
   ["DELETE", /^\/devices\/push-token$/],
   ["GET", /^\/devices\/me$/],
   ["GET", /^\/products$/],

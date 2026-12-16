@@ -302,6 +302,7 @@ export const registerHeartbeatSchema = z.object({
     name: z.string().trim().min(1).max(100).optional(),
     serialNumber: z.string().trim().max(50).nullable().optional(),
     model: z.string().trim().max(50).nullable().optional(),
+    appVersion: z.string().trim().max(40).nullable().optional(),
     saftVersion: z.string().trim().max(20).optional().default("1.0"),
     status: z.enum(["online", "offline", "syncing"]).optional().default("online"),
     lastSyncedVersion: z.coerce.number().int().min(0).default(0),

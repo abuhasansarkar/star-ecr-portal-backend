@@ -417,6 +417,8 @@ export const posRegisters = pgTable(
     registerPrefix: varchar("register_prefix", { length: 20 }),
     serialNumber: varchar("serial_number", { length: 50 }),
     model: varchar("model", { length: 50 }),
+    // Version of the Android ECR app, as reported in its heartbeat.
+    appVersion: varchar("app_version", { length: 40 }),
     saftVersion: varchar("saft_version", { length: 20 }).default("1.0").notNull(),
     status: varchar("status", { length: 24 }).default("online").notNull(),
     lastSyncedVersion: integer("last_synced_version").default(0).notNull(),
@@ -1327,6 +1329,7 @@ export const subscriptions = pgTable("subscriptions", {
   currentPeriodStart: timestamp("current_period_start", { withTimezone: true, mode: "date" }),
   currentPeriodEnd: timestamp("current_period_end", { withTimezone: true, mode: "date" }),
   cancelAtPeriodEnd: boolean("cancel_at_period_end").default(false).notNull(),
+  billingInterval: varchar("billing_interval", { length: 5 }).default("month").notNull(), // month | year
   canceledAt: timestamp("canceled_at", { withTimezone: true, mode: "date" }),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })
     .default(sql`CURRENT_TIMESTAMP`)

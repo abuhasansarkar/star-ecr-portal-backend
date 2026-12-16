@@ -33,6 +33,20 @@ export function isMailerConfigured() {
   return transporter !== null;
 }
 
+let verified = { at: 0, ok: false };
+/** Signs in to the mail server without sending anything. Cached for five minutes. */
+export async function verifyMailer() {
+  if (!transporter) return null;
+  if (Date.now() - verified.at > 5 * 60_000) {
+    const ok = await Promise.race([
+      transporter.verify().then(() => true, () => false),
+      new Promise((resolve) => setTimeout(resolve, 5000, false).unref()),
+    ]);
+    verified = { at: Date.now(), ok };
+  }
+  return verified.ok;
+}
+
 /**
  * Generic transactional email. Returns { delivered } so callers can tell the user when email is
  * not configured in development. In production a missing or failing transport is an error.

@@ -5,6 +5,7 @@
 import "../src/config/env.js";
 import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
+import {provisionTestStaff} from "./helpers/platform.js";
 import { auth } from "../src/config/auth.js";
 
 const PORT = 5059;
@@ -247,6 +248,7 @@ async function run() {
     await executeQuery(`UPDATE "user" SET cvr = NULL WHERE cvr = '12345678'`);
     await createMerchant(`p2_e_${stamp}@example.test`, { cvr: "12345678", verified: false });
     const admin = client(await createMerchant(`p2_admin_${stamp}@example.test`, { cvr: String(stamp + 5).slice(-8), role: "admin" }));
+    await provisionTestStaff(`p2_admin_${stamp}@example.test`,"compliance");
     const queue = await admin("GET", "/api/v1/auth/admin/unverified-merchants");
     const pendingRow = (queue.json?.data || []).find((m) => m.cvr === "12345678");
     assert(queue.status === 200 && Boolean(pendingRow), "admin sees merchants awaiting CVR verification");

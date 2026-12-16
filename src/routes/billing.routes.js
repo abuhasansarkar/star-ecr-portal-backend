@@ -12,14 +12,14 @@ import {
 import { requireAdmin, requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
 import { rejectDevices } from "../middlewares/device.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
-import { adminInvoicesSchema, choosePlanSchema, invoiceIdSchema } from "../validations/saas.validation.js";
+import { adminInvoicesSchema, choosePlanSchema, invoiceIdSchema, markInvoicePaidSchema } from "../validations/saas.validation.js";
 
 const router = Router();
 router.use(requireAuth, rejectDevices);
 
 // StarPay administrators: reconcile bank transfers.
 router.get("/admin/invoices", requireAdmin, validate(adminInvoicesSchema), handleAdminInvoices);
-router.post("/admin/invoices/:id/mark-paid", requireAdmin, validate(invoiceIdSchema), handleMarkInvoicePaid);
+router.post("/admin/invoices/:id/mark-paid", requireAdmin, validate(markInvoicePaidSchema), handleMarkInvoicePaid);
 router.get("/admin/invoices/:id", requireAdmin, validate(invoiceIdSchema), handleAdminInvoiceHtml);
 
 // Merchant. Plan changes are owner-only (team members are blocked by their role rules).

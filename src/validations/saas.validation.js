@@ -161,8 +161,17 @@ export const notificationIdSchema = z.object({ params: id });
 
 /* ----------------------------------------------------------------- Billing */
 
-export const choosePlanSchema = z.object({ body: z.object({ plan: z.enum(["starter", "business", "pro"]) }) });
+export const choosePlanSchema = z.object({ body: z.object({ plan: z.string().regex(/^[a-z][a-z0-9_-]{1,19}$/), interval: z.enum(["month", "year"]).optional() }) });
 export const invoiceIdSchema = z.object({ params: id });
+export const markInvoicePaidSchema = z.object({
+  params: id,
+  body: z
+    .object({
+      reference: z.string().trim().max(100).optional(),
+      paidAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD").optional(),
+    })
+    .optional(),
+});
 export const adminInvoicesSchema = z.object({
   query: z.object({ status: z.enum(["open", "paid", "void", "all"]).optional().default("open") }),
 });

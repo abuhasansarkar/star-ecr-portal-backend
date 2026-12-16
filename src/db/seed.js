@@ -43,7 +43,7 @@ async function ensureDemoMerchant() {
        "cvrVerifiedAt" = COALESCE("cvrVerifiedAt", NOW()), "cvrVerificationMethod" = COALESCE("cvrVerificationMethod", 'seed')
      WHERE id = $9;`,
     [
-      "admin",
+      "merchant",
       effectiveCvr,
       "Copenhagen Flagship Cafe",
       "Vestergade",
