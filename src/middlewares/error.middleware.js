@@ -21,7 +21,7 @@ function normalizeStatusCode(err) {
   const { code } = getPgError(err);
   if (code === "23505") return 409;
   if (code === "23503" && String(err?.detail || err?.cause?.detail || "").includes("still referenced")) return 409;
-  if (code === "23503" || code === "22P02" || code === "22003") return 400;
+  if (code === "23503" || code === "22P02" || code === "22003" || code === "22P05") return 400;
   if (code === "P0001" && String(err?.message || err?.cause?.message || "").includes("append-only")) return 409;
 
   if (typeof err?.status === "string" && TEXT_STATUS_MAP[err.status]) {
@@ -45,6 +45,7 @@ function conflictMessageFromConstraint(constraint) {
   if (constraint.includes("pos_transactions_merchant_receipt_idx")) {
     return "Receipt number conflict detected. Please retry the transaction.";
   }
+  if (constraint.startsWith("uq_skat_")) return "This register has already sent another record with this number.";
   if (constraint.includes("barcode")) return "A product with this barcode already exists.";
   if (constraint.includes("products_merchant_unique_seq_idx")) {
     return "This sequence is already used by another product. Choose another sequence.";
@@ -72,7 +73,7 @@ export function errorHandler(err, req, res, next) {
       : "Referenced resource does not exist.";
   } else if (statusCode === 409 && code === "P0001") {
     message = "Fiscal records (sales, payments, journal) are append-only and cannot be changed or deleted.";
-  } else if (code === "22P02") {
+  } else if (code === "22P02" || code === "22P05") {
     message = "Invalid request data.";
   } else if (code === "22003") {
     message = "A number in the request is too large.";

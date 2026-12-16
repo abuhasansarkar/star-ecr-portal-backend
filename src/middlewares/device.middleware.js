@@ -42,6 +42,9 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/loyalty\/settings$/],
   ["GET", /^\/reports\/x$/],
   ["POST", /^\/reports\/z$/],
+  // Records the till signs itself (SKAT fiscal tables).
+  ["GET", /^\/skat\/state$/],
+  ["POST", /^\/skat\/(certificates|transactions|journal-events|z-reports)$/],
 ];
 
 /**
@@ -120,6 +123,12 @@ export async function deviceAuth(req, res, next) {
   } catch (error) {
     return next(error);
   }
+}
+
+/** For routes that only a paired register may call. */
+export function requireDevice(req, res, next) {
+  if (!req.device) return next(new ApiError(403, "Only a paired register can use this endpoint."));
+  return next();
 }
 
 /** For routes that must only ever be used from the portal (rejects device tokens explicitly). */

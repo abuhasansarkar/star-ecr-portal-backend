@@ -71,8 +71,9 @@ export async function handleDeviceMe(req, res) {
           name: req.device.registerName,
           terminalId: req.device.terminalId,
           branchId: req.device.branchId,
+          registerPrefix: req.device.registerPrefix,
         },
-        merchant: { companyName: req.user.companyName ?? null, cvr: req.user.cvr ?? null },
+        merchant: { id: req.user.id, companyName: req.user.companyName ?? null, cvr: req.user.cvr ?? null },
       },
       "Device identity"
     )

@@ -11,6 +11,9 @@ import {
   bigint,
   uuid,
   jsonb,
+  numeric,
+  char,
+  check,
   index,
   unique,
   uniqueIndex,
@@ -410,6 +413,8 @@ export const posRegisters = pgTable(
     branchId: uuid("branch_id").references(() => branches.id, { onDelete: "set null" }),
     name: varchar("name", { length: 100 }).notNull(),
     terminalId: varchar("terminal_id", { length: 64 }).notNull(),
+    // Receipt prefix for records signed on the till ("ECR1" -> "ECR1-000042"). Assigned at pairing, never changed.
+    registerPrefix: varchar("register_prefix", { length: 20 }),
     serialNumber: varchar("serial_number", { length: 50 }),
     model: varchar("model", { length: 50 }),
     saftVersion: varchar("saft_version", { length: 20 }).default("1.0").notNull(),
@@ -426,6 +431,7 @@ export const posRegisters = pgTable(
   },
   (table) => [
     uniqueIndex("pos_registers_merchant_terminal_idx").on(table.merchantId, table.terminalId),
+    uniqueIndex("pos_registers_merchant_prefix_idx").on(table.merchantId, table.registerPrefix),
   ]
 );
 
@@ -1363,5 +1369,246 @@ export const billingInvoices = pgTable(
   (table) => [
     uniqueIndex("billing_invoices_number_idx").on(table.invoiceNumber),
     index("billing_invoices_merchant_issued_idx").on(table.merchantId, table.issuedAt),
+  ]
+);
+
+// ---------------------------------------------------------------------------
+// SKAT fiscal records signed on the till (Topwise T1). Layout follows
+// starpay-skat-backend-postgres-guide.md; the one difference is merchant_id (and actor_user_id), which
+// is TEXT because Better Auth user ids are not UUIDs. All six tables are append-only (DB triggers, migration 0021).
+// Sales recorded by the server itself stay in pos_transactions with their own SAF-T signature.
+// ---------------------------------------------------------------------------
+
+const skatId = () => uuid("id").defaultRandom().primaryKey();
+const skatTime = (name) => timestamp(name, { withTimezone: true, mode: "date" });
+const skatAmount = (name) => numeric(name, { precision: 14, scale: 4 });
+const skatGrandTotal = (name) => numeric(name, { precision: 16, scale: 4 });
+const skatSeq = (name) => bigint(name, { mode: "number" });
+
+export const SKAT_EVENT_TYPES = [
+  "NO_SALE_DRAWER_OPEN",
+  "VOID_TRANSACTION",
+  "PRICE_OVERRIDE",
+  "MANUAL_DISCOUNT",
+  "RECEIPT_REPRINT",
+  "X_REPORT",
+  "TRAINING_MODE_ON",
+  "TRAINING_MODE_OFF",
+  "OFFLINE_MODE_START",
+  "OFFLINE_MODE_END",
+  "SYSTEM_CLOCK_CHANGE",
+  "REGISTER_STARTUP",
+  "REGISTER_SHUTDOWN",
+];
+
+export const SKAT_AUDIT_CATEGORIES = [
+  "CERTIFICATE_REGISTERED",
+  "CERTIFICATE_ROTATED",
+  "MERCHANT_CVR_SNAPSHOT",
+  "REGISTER_INITIALIZED",
+  "SOFTWARE_VERSION_UPDATE",
+  "TAX_RATE_CONFIG_CHANGE",
+  "SIGNATURE_CHAIN_GAP_ALERT",
+];
+
+const sqlList = (values) => sql.raw(values.map((v) => `'${v}'`).join(", "));
+
+/** Table 1 (A): receipt header and cryptographic seal. */
+export const skatTransactions = pgTable(
+  "skat_transactions",
+  {
+    id: skatId(),
+    clientTransactionId: uuid("client_transaction_id").notNull().unique("skat_transactions_client_transaction_id_key"),
+    merchantId: text("merchant_id").notNull(),
+    branchId: uuid("branch_id").notNull(),
+    deviceId: uuid("device_id").notNull(),
+    staffUserId: uuid("staff_user_id"),
+    shiftId: uuid("shift_id"),
+    staffSessionId: uuid("staff_session_id"),
+    customerId: uuid("customer_id"),
+    customerReference: varchar("customer_reference", { length: 100 }),
+    sequenceNumber: skatSeq("sequence_number").notNull(),
+    receiptNumber: varchar("receipt_number", { length: 36 }).notNull(),
+    zReportNumber: skatSeq("z_report_number").notNull(),
+    transactionType: varchar("transaction_type", { length: 20 }).notNull(),
+    isTraining: boolean("is_training").default(false).notNull(),
+    ecrTransactionAt: skatTime("ecr_transaction_at").notNull(),
+    syncedAt: skatTime("synced_at").default(sql`NOW()`).notNull(),
+    currencyCode: char("currency_code", { length: 3 }).default("DKK").notNull(),
+    totalNetAmount: skatAmount("total_net_amount").notNull(),
+    totalVatAmount: skatAmount("total_vat_amount").notNull(),
+    totalGrossAmount: skatAmount("total_gross_amount").notNull(),
+    signature: text("signature").notNull(),
+    previousSignature: text("previous_signature").notNull(),
+    signatureAlgorithm: varchar("signature_algorithm", { length: 50 }).default("SHA256withRSA").notNull(),
+    certificateSerialNumber: varchar("certificate_serial_number", { length: 128 }).notNull(),
+    softwareVersion: varchar("software_version", { length: 50 }).notNull(),
+  },
+  (table) => [
+    unique("uq_skat_tx_device_seq").on(table.deviceId, table.sequenceNumber),
+    unique("uq_skat_tx_device_receipt").on(table.deviceId, table.receiptNumber),
+    check("skat_transactions_transaction_type_check", sql`transaction_type IN ('SALE', 'RETURN', 'TRAINING', 'COPY')`),
+    index("idx_skat_tx_branch_date").on(table.branchId, table.ecrTransactionAt),
+    index("idx_skat_tx_device_z").on(table.deviceId, table.zReportNumber),
+  ]
+);
+
+/** Table 2 (B): receipt lines with product and VAT snapshots. */
+export const skatTransactionLines = pgTable(
+  "skat_transaction_lines",
+  {
+    id: skatId(),
+    transactionId: uuid("transaction_id")
+      .notNull()
+      .references(() => skatTransactions.id, { onDelete: "restrict" }),
+    lineNumber: integer("line_number").notNull(),
+    lineType: varchar("line_type", { length: 20 }).notNull(),
+    productId: uuid("product_id"),
+    productCode: varchar("product_code", { length: 64 }).notNull(),
+    productName: varchar("product_name", { length: 255 }).notNull(),
+    revenueAccountCode: varchar("revenue_account_code", { length: 32 }).notNull(),
+    quantity: skatAmount("quantity").notNull(),
+    unitPrice: skatAmount("unit_price").notNull(),
+    isTaxInclusive: boolean("is_tax_inclusive").default(true).notNull(),
+    taxCode: varchar("tax_code", { length: 10 }).notNull(),
+    vatRate: numeric("vat_rate", { precision: 6, scale: 4 }).notNull(),
+    discountAmount: skatAmount("discount_amount").default("0.0000").notNull(),
+    lineNetAmount: skatAmount("line_net_amount").notNull(),
+    lineVatAmount: skatAmount("line_vat_amount").notNull(),
+    lineGrossAmount: skatAmount("line_gross_amount").notNull(),
+  },
+  (table) => [
+    unique("uq_skat_line_tx_num").on(table.transactionId, table.lineNumber),
+    check("skat_transaction_lines_line_type_check", sql`line_type IN ('SALE', 'RETURN', 'DISCOUNT', 'DEPOSIT')`),
+    index("idx_skat_lines_tx_id").on(table.transactionId),
+  ]
+);
+
+/** Table 3 (C): tenders, change and cash rounding (øreafrunding). */
+export const skatTransactionPayments = pgTable(
+  "skat_transaction_payments",
+  {
+    id: skatId(),
+    transactionId: uuid("transaction_id")
+      .notNull()
+      .references(() => skatTransactions.id, { onDelete: "restrict" }),
+    paymentSequence: integer("payment_sequence").default(1).notNull(),
+    paymentMethodId: uuid("payment_method_id"),
+    paymentMethodCode: varchar("payment_method_code", { length: 50 }).notNull(),
+    paymentTypeSaftCode: varchar("payment_type_saft_code", { length: 20 }).notNull(),
+    currencyCode: char("currency_code", { length: 3 }).default("DKK").notNull(),
+    amount: skatAmount("amount").notNull(),
+    tenderedAmount: skatAmount("tendered_amount").notNull(),
+    changeAmount: skatAmount("change_amount").default("0.0000").notNull(),
+    roundingAmount: skatAmount("rounding_amount").default("0.0000").notNull(),
+    externalReference: varchar("external_reference", { length: 128 }),
+    paymentIntentId: varchar("payment_intent_id", { length: 128 }),
+  },
+  (table) => [
+    unique("uq_skat_pay_tx_seq").on(table.transactionId, table.paymentSequence),
+    check(
+      "skat_transaction_payments_payment_type_saft_code_check",
+      sql`payment_type_saft_code IN ('CASH', 'CARD', 'MOBILE', 'VOUCHER', 'OTHER')`
+    ),
+    index("idx_skat_payments_tx_id").on(table.transactionId),
+  ]
+);
+
+/** Table 4 (D): signed non-sale events and X-reports. */
+export const skatElectronicJournal = pgTable(
+  "skat_electronic_journal",
+  {
+    id: skatId(),
+    clientEventId: uuid("client_event_id").notNull().unique("skat_electronic_journal_client_event_id_key"),
+    merchantId: text("merchant_id").notNull(),
+    branchId: uuid("branch_id").notNull(),
+    deviceId: uuid("device_id").notNull(),
+    staffUserId: uuid("staff_user_id"),
+    eventSequenceNumber: skatSeq("event_sequence_number").notNull(),
+    eventNumberFormatted: varchar("event_number_formatted", { length: 36 }).notNull(),
+    eventType: varchar("event_type", { length: 40 }).notNull(),
+    ecrEventAt: skatTime("ecr_event_at").notNull(),
+    syncedAt: skatTime("synced_at").default(sql`NOW()`).notNull(),
+    eventPayload: jsonb("event_payload").default({}).notNull(),
+    signature: text("signature").notNull(),
+    previousSignature: text("previous_signature").notNull(),
+    certificateSerialNumber: varchar("certificate_serial_number", { length: 128 }).notNull(),
+    softwareVersion: varchar("software_version", { length: 50 }).notNull(),
+  },
+  (table) => [
+    unique("uq_skat_ej_device_seq").on(table.deviceId, table.eventSequenceNumber),
+    check("skat_electronic_journal_event_type_check", sql`event_type IN (${sqlList(SKAT_EVENT_TYPES)})`),
+    index("idx_skat_ej_branch_date").on(table.branchId, table.ecrEventAt),
+  ]
+);
+
+/** Table 5 (E): end-of-day closings with cumulative grand totals. */
+export const skatZReports = pgTable(
+  "skat_z_reports",
+  {
+    id: skatId(),
+    clientZReportId: uuid("client_z_report_id").notNull().unique("skat_z_reports_client_z_report_id_key"),
+    merchantId: text("merchant_id").notNull(),
+    branchId: uuid("branch_id").notNull(),
+    deviceId: uuid("device_id").notNull(),
+    staffUserId: uuid("staff_user_id"),
+    zReportNumber: skatSeq("z_report_number").notNull(),
+    zReportFormatted: varchar("z_report_formatted", { length: 36 }).notNull(),
+    periodStartAt: skatTime("period_start_at").notNull(),
+    periodEndAt: skatTime("period_end_at").notNull(),
+    ecrGeneratedAt: skatTime("ecr_generated_at").notNull(),
+    syncedAt: skatTime("synced_at").default(sql`NOW()`).notNull(),
+    startTransactionSeq: skatSeq("start_transaction_seq"),
+    endTransactionSeq: skatSeq("end_transaction_seq"),
+    transactionCount: integer("transaction_count").default(0).notNull(),
+    returnCount: integer("return_count").default(0).notNull(),
+    voidCount: integer("void_count").default(0).notNull(),
+    drawerOpenCount: integer("drawer_open_count").default(0).notNull(),
+    periodNetSales: skatAmount("period_net_sales").notNull(),
+    periodVatSales: skatAmount("period_vat_sales").notNull(),
+    periodGrossSales: skatAmount("period_gross_sales").notNull(),
+    periodGrossReturns: skatAmount("period_gross_returns").default("0.0000").notNull(),
+    periodRoundingTotal: skatAmount("period_rounding_total").default("0.0000").notNull(),
+    grandTotalGrossSales: skatGrandTotal("grand_total_gross_sales").notNull(),
+    grandTotalGrossReturns: skatGrandTotal("grand_total_gross_returns").notNull(),
+    grandTotalNetCumulative: skatGrandTotal("grand_total_net_cumulative").notNull(),
+    vatBreakdown: jsonb("vat_breakdown").default([]).notNull(),
+    paymentBreakdown: jsonb("payment_breakdown").default([]).notNull(),
+    cashDrawerSummary: jsonb("cash_drawer_summary").default({}).notNull(),
+    signature: text("signature").notNull(),
+    previousSignature: text("previous_signature").notNull(),
+    certificateSerialNumber: varchar("certificate_serial_number", { length: 128 }).notNull(),
+    softwareVersion: varchar("software_version", { length: 50 }).notNull(),
+  },
+  (table) => [
+    unique("uq_skat_z_device_num").on(table.deviceId, table.zReportNumber),
+    index("idx_skat_z_branch_date").on(table.branchId, table.ecrGeneratedAt),
+  ]
+);
+
+/** Table 6 (F): certificates, CVR snapshots, configuration changes and chain alerts. */
+export const skatFiscalAuditLogs = pgTable(
+  "skat_fiscal_audit_logs",
+  {
+    id: skatId(),
+    merchantId: text("merchant_id").notNull(),
+    branchId: uuid("branch_id"),
+    deviceId: uuid("device_id"),
+    // TEXT for the same reason as merchant_id: portal users have Better Auth ids.
+    actorUserId: text("actor_user_id"),
+    auditCategory: varchar("audit_category", { length: 40 }).notNull(),
+    recordedAt: skatTime("recorded_at").default(sql`NOW()`).notNull(),
+    certificateSerialNumber: varchar("certificate_serial_number", { length: 128 }),
+    certificatePublicKeyPem: text("certificate_public_key_pem"),
+    certificateValidFrom: skatTime("certificate_valid_from"),
+    certificateValidTo: skatTime("certificate_valid_to"),
+    merchantCvr: varchar("merchant_cvr", { length: 20 }),
+    merchantCompanyName: varchar("merchant_company_name", { length: 255 }),
+    branchAddressSnapshot: jsonb("branch_address_snapshot"),
+    auditDetails: jsonb("audit_details").default({}).notNull(),
+  },
+  (table) => [
+    check("skat_fiscal_audit_logs_audit_category_check", sql`audit_category IN (${sqlList(SKAT_AUDIT_CATEGORIES)})`),
+    index("idx_skat_audit_merchant_date").on(table.merchantId, table.recordedAt),
   ]
 );

@@ -148,6 +148,13 @@
       "when": 1797184204034,
       "tag": "0020_unique_sequence_per_merchant",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797399987269,
+      "tag": "0021_skat_fiscal_tables",
+      "breakpoints": true
     }
   ]
 }

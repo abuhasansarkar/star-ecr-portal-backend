@@ -17,6 +17,7 @@ import {
 } from "../db/schema.js";
 import { eq, ne, and, desc, asc, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
+import { hasSkatHistory } from "./skat.service.js";
 import { ALL_DAYS, describeSchedule, formatExpiryDay, isExpired, isWithinSchedule, parseStaffExpiry } from "../utils/staffSchedule.js";
 import { env } from "../config/env.js";
 import { dkkToOre, oreToDkk } from "../utils/pricing.js";
@@ -131,7 +132,7 @@ async function hasFiscalHistory(merchantId, column, journalColumn, id) {
     .from(electronicJournalEvents)
     .where(and(eq(electronicJournalEvents.merchantId, merchantId), eq(journalColumn, id)))
     .limit(1);
-  return Boolean(ej);
+  return Boolean(ej) || hasSkatHistory(merchantId, id);
 }
 
 export { hasFiscalHistory };

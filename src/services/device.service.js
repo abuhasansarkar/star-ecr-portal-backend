@@ -124,6 +124,22 @@ export async function cancelPairingCode(merchantId, codeId, actorUserId = mercha
 }
 
 /**
+ * Gives the register its permanent receipt prefix (ECR1, ECR2, ... per merchant). It is part of every
+ * receipt number the till signs, so it is set once and kept when the register is paired again.
+ */
+async function ensureRegisterPrefix(tx, register) {
+  if (register.registerPrefix) return register.registerPrefix;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('register_prefix:' || ${register.merchantId}))`);
+  const [{ last }] = await tx
+    .select({ last: sql`COALESCE(MAX(SUBSTRING(${posRegisters.registerPrefix} FROM '^ECR([0-9]{1,9})$')::int), 0)::int` })
+    .from(posRegisters)
+    .where(eq(posRegisters.merchantId, register.merchantId));
+  const registerPrefix = `ECR${last + 1}`;
+  await tx.update(posRegisters).set({ registerPrefix }).where(eq(posRegisters.id, register.id));
+  return registerPrefix;
+}
+
+/**
  * Device: exchange a pairing code for a long-lived device token. The register is created (or
  * re-used for the same terminal id) and any earlier token for that register is revoked.
  */
@@ -174,6 +190,8 @@ export async function pairDevice({ code, terminalId, serialNumber = null, model 
       })
       .returning();
 
+    const registerPrefix = await ensureRegisterPrefix(tx, register);
+
     await tx
       .update(posDeviceTokens)
       .set({ revokedAt: now, revokedByUserId: pairing.createdByUserId })
@@ -216,8 +234,9 @@ export async function pairDevice({ code, terminalId, serialNumber = null, model 
         name: register.name,
         terminalId: register.terminalId,
         branchId: register.branchId,
+        registerPrefix,
       },
-      merchant: { companyName: merchant?.companyName ?? null, cvr: merchant?.cvr ?? null },
+      merchant: { id: pairing.merchantId, companyName: merchant?.companyName ?? null, cvr: merchant?.cvr ?? null },
     };
   });
 }
@@ -233,6 +252,7 @@ export async function authenticateDeviceToken(token, ipAddress = null) {
       terminalId: posRegisters.terminalId,
       registerName: posRegisters.name,
       branchId: posRegisters.branchId,
+      registerPrefix: posRegisters.registerPrefix,
       merchant: user,
     })
     .from(posDeviceTokens)
@@ -257,6 +277,7 @@ export async function authenticateDeviceToken(token, ipAddress = null) {
       terminalId: row.terminalId,
       registerName: row.registerName,
       branchId: row.branchId,
+      registerPrefix: row.registerPrefix,
     },
   };
 }

@@ -34,6 +34,7 @@ npm run dev                   # http://localhost:5000, restarts on change
 | `npm run db:migrate` | Apply pending migrations |
 | `npm run jobs:run` | Run one pass of the background jobs and print a summary |
 | `npm run db:backup` | `pg_dump` backup with verification and retention (`scripts/backup-db.sh`) |
+| `npm run test:skat` | Till signing: format checks (no database), then the HTTP suite |
 | `npm run saft:validate` | Check generated SAF-T files against the XSD in `compliance/saft/` |
 
 ## Layout
@@ -80,6 +81,7 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 - **Money** is stored as whole øre (integers), and VAT rates as basis points. Danish cash rounding goes to the nearest 50 øre, and the difference is stored in `rounding`.
 - **Fiscal records are append-only.** Database triggers block UPDATE and DELETE on sales, lines, payments, the journal, stock movements and the loyalty ledger. A receipt may only change status: `completed → partially_refunded → refunded`.
 - **Hash-chained journal.** Every event stores `chain_seq`, `prev_hash` and a SHA-256 `hash`. Check it with `GET /api/v1/compliance/journal/verify`. Z-reports have their own chain (`GET /api/v1/reports/z/verify`).
+- **Records signed on the till.** A paired register can sign its own receipts, journal events and Z-reports (`/api/v1/skat/*`, tables `skat_*`). The API verifies each signature and reports chain gaps. They are separate from `pos_transactions` and are not in the SAF-T export. See `docs/SKAT-TILL-SIGNING.md`.
 - **Idempotent sales.** A retry with the same `clientTransactionId` or `Idempotency-Key` returns the original sale.
 - **Catalog VAT is authoritative.** Lines that reference a product cannot override its VAT.
 - **Training receipts** have their own numbering and are left out of SAF-T and totals.

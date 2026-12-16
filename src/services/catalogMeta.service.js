@@ -6,6 +6,7 @@ import { taxRateToBps, bpsToTaxRate, serializeProduct } from "../utils/pricing.j
 import { env } from "../config/env.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { lockMerchantCatalog } from "./catalogSync.js";
+import { recordSkatTaxChange } from "./skat.service.js";
 
 function toSlug(name) {
   return name
@@ -361,6 +362,7 @@ export async function createTax(
       action: "create",
       newValues: created,
     });
+    await recordSkatTaxChange(tx, merchantId, "create", created);
     return serializeTax(created);
   });
 }
@@ -418,6 +420,7 @@ export async function updateTax(merchantId, taxId, patch, actorUserId = merchant
       oldValues: { isDefault: existing.isDefault, isActive: existing.isActive },
       newValues: { isDefault: updated.isDefault, isActive: updated.isActive },
     });
+    await recordSkatTaxChange(tx, merchantId, "update", updated);
     return serializeTax(updated);
   });
 }
