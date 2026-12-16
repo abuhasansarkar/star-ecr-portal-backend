@@ -45,6 +45,7 @@ if (NODE_ENV === "production") {
   if (
     !rawSecret ||
     rawSecret.length < 32 ||
+    rawSecret === DEFAULT_DEV_SECRET ||
     rawSecret === "your_better_auth_secret_minimum_32_characters" ||
     rawSecret === "starpay-default-secret-key-min-32-chars-long"
   ) {

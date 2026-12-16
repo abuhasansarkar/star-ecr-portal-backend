@@ -1,14 +1,15 @@
 import crypto from "crypto";
-import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { assertWithinPlanLimit } from "./billing.service.js";
 import { env } from "../config/env.js";
 import { auth } from "../config/auth.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
-import { session as sessionTable, teamInvitations, teamMembers, user } from "../db/schema.js";
+import { account, session as sessionTable, teamInvitations, teamMembers, user } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { escapeHtml } from "../utils/html.js";
+import { errorFields, log } from "../utils/logger.js";
 
 export const TEAM_ROLES = ["administrator", "manager", "supervisor", "accountant"];
 const INVITE_TTL_DAYS = 7;
@@ -30,6 +31,15 @@ const OWNER_ONLY = [
   // Subscription and payment of StarPay itself is the account owner's decision.
   ["POST", /^\/billing(\/|$)/],
 ];
+
+/**
+ * Exceptions to "all reads", per role. The customer data file holds everything known about a person
+ * (contact details and every purchase), so only roles that handle GDPR requests can download it.
+ */
+const ROLE_DENIED = {
+  supervisor: [[null, /^\/customers\/[^/]+\/(export|anonymize)$/]],
+  accountant: [[null, /^\/customers\/[^/]+\/(export|anonymize)$/]],
+};
 
 /** Per-role permission rules: each role has a list of (method, path-regex) it MAY call.
  *  Order: first match wins. Owner-only routes are checked first and always denied.
@@ -86,7 +96,7 @@ const ROLE_RULES = {
     ["POST", /^\/inventory\/[^/]+\/movements$/],
     ["GET", /^\/customers/],
     ["PATCH", /^\/customers/],
-    ["POST", /^\/customers\//], // points endpoints
+    ["POST", /^\/customers/], // new customers and points
     ["GET", /^\/reports/],
     ["POST", /^\/reports/],
     ["GET", /^\/analytics/],
@@ -118,6 +128,7 @@ export function isAllowedForTeamRole(role, method, path) {
   // Team & Access: the owner and administrators only (administrators within assertMayManage's limits),
   // checked before the "all reads" rules so other roles cannot even list the team.
   if (/^\/team(\/|$)/.test(p)) return role === "administrator";
+  if (ROLE_DENIED[role]?.some(([m, re]) => (!m || m === method) && re.test(p))) return false;
   const rules = ROLE_RULES[role];
   if (!rules) return false;
   return rules.some(([m, re]) => (!m || m === method) && re.test(p));
@@ -165,11 +176,25 @@ ${accessExpiresAt ? `<p>Din adgang udløber: ${new Date(accessExpiresAt).toLocal
 
 export async function createInvitation(merchantId, { email, name, role, accessExpiresAt }, inviter, { actorRole = null } = {}) {
   assertMayManage(actorRole, { newRole: role });
-  await assertWithinPlanLimit(merchantId, "teamMembers");
   const normalized = normalizeEmail(email);
   if (!TEAM_ROLES.includes(role)) throw new ApiError(400, "Choose a valid role.");
+  // Sending an invitation again replaces the pending one, so it takes no extra place in the plan.
+  const pending = await db
+    .select({ id: teamInvitations.id })
+    .from(teamInvitations)
+    .where(
+      and(
+        eq(teamInvitations.merchantId, merchantId),
+        eq(teamInvitations.email, normalized),
+        isNull(teamInvitations.acceptedAt),
+        isNull(teamInvitations.revokedAt),
+        gt(teamInvitations.expiresAt, new Date())
+      )
+    );
+  await assertWithinPlanLimit(merchantId, "teamMembers", { replacing: pending.length });
   const [existing] = await db.select({ id: user.id }).from(user).where(sql`LOWER(${user.email}) = ${normalized}`).limit(1);
-  if (existing) {
+  // Someone who was removed from this team can be invited back; they keep their login.
+  if (existing && !(await findRemovedMembership(db, merchantId, existing.id))) {
     throw new ApiError(409, "This email already has a StarPay account. Invite a different email address.");
   }
   const [owner] = await db.select({ companyName: user.companyName, name: user.name }).from(user).where(eq(user.id, merchantId)).limit(1);
@@ -204,7 +229,15 @@ export async function createInvitation(merchantId, { email, name, role, accessEx
   });
 
   const link = `${env.CLIENT_URL.replace(/\/+$/, "")}/accept-invite?token=${encodeURIComponent(token)}`;
-  const { delivered } = await sendInviteEmail({ email: normalized, link, companyName: owner?.companyName, role, inviterName: inviter?.name || owner?.name, accessExpiresAt: row.accessExpiresAt });
+  let delivered;
+  try {
+    ({ delivered } = await sendInviteEmail({ email: normalized, link, companyName: owner?.companyName, role, inviterName: inviter?.name || owner?.name, accessExpiresAt: row.accessExpiresAt }));
+  } catch (error) {
+    // The link exists only in that email: without it the invitation is useless, so withdraw it.
+    await db.update(teamInvitations).set({ revokedAt: new Date() }).where(eq(teamInvitations.id, row.id));
+    log("warn", "Invitation email failed", { invitationId: row.id, ...errorFields(error) });
+    throw new ApiError(502, "The invitation email could not be sent, so no invitation was created. Please try again shortly.");
+  }
   return {
     id: row.id,
     email: normalized,
@@ -216,6 +249,17 @@ export async function createInvitation(merchantId, { email, name, role, accessEx
     // Only outside production without a mail server (local development and tests).
     ...(env.NODE_ENV !== "production" && !isMailerConfigured() ? { devLink: link } : {}),
   };
+}
+
+/** The membership of a login that was removed from this merchant's team, if any. */
+async function findRemovedMembership(executor, merchantId, userId) {
+  const [row] = await executor
+    .select({ id: teamMembers.id })
+    .from(teamMembers)
+    .innerJoin(user, eq(user.id, teamMembers.userId))
+    .where(and(eq(teamMembers.userId, userId), eq(teamMembers.merchantId, merchantId), isNotNull(teamMembers.disabledAt), eq(user.role, "team")))
+    .limit(1);
+  return row ?? null;
 }
 
 async function findUsableInvitation(executor, token) {
@@ -242,7 +286,8 @@ export async function lookupInvitation(token) {
 export async function acceptInvitation({ token, name, password }) {
   const inv = await findUsableInvitation(db, token);
   const [existing] = await db.select({ id: user.id }).from(user).where(sql`LOWER(${user.email}) = ${inv.email}`).limit(1);
-  if (existing) throw new ApiError(409, "This email already has a StarPay account.");
+  const returning = existing ? await findRemovedMembership(db, inv.merchantId, existing.id) : null;
+  if (existing && !returning) throw new ApiError(409, "This email already has a StarPay account.");
 
   // Claim the invitation first so it can be used once even under concurrent requests.
   const [claimed] = await db
@@ -251,6 +296,33 @@ export async function acceptInvitation({ token, name, password }) {
     .where(and(eq(teamInvitations.id, inv.id), isNull(teamInvitations.acceptedAt), isNull(teamInvitations.revokedAt), gt(teamInvitations.expiresAt, new Date())))
     .returning({ id: teamInvitations.id });
   if (!claimed) throw new ApiError(410, "This invitation has already been used.");
+
+  if (returning) {
+    try {
+      const passwordHash = await (await auth.$context).password.hash(password);
+      await db.transaction(async (tx) => {
+        await tx.update(user).set({ name, emailVerified: true, updatedAt: new Date() }).where(eq(user.id, existing.id));
+        await tx.update(account).set({ password: passwordHash, updatedAt: new Date() }).where(and(eq(account.userId, existing.id), eq(account.providerId, "credential")));
+        await tx.delete(sessionTable).where(eq(sessionTable.userId, existing.id));
+        await tx
+          .update(teamMembers)
+          .set({ role: inv.role, invitedByUserId: inv.invitedByUserId, accessExpiresAt: inv.accessExpiresAt, disabledAt: null, suspendedAt: null, updatedAt: new Date() })
+          .where(eq(teamMembers.id, returning.id));
+        await recordConfigAudit(tx, {
+          merchantId: inv.merchantId,
+          actorUserId: existing.id,
+          entityType: "team_member",
+          entityId: existing.id,
+          action: "join",
+          newValues: { email: inv.email, role: inv.role, accessExpiresAt: inv.accessExpiresAt, returning: true },
+        });
+      });
+    } catch (error) {
+      await db.update(teamInvitations).set({ acceptedAt: null }).where(eq(teamInvitations.id, inv.id));
+      throw error;
+    }
+    return { email: inv.email, role: inv.role, accessExpiresAt: inv.accessExpiresAt };
+  }
 
   let createdUserId;
   try {

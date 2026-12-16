@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
-import { billingInvoices, branches, posRegisters, posStaffAccounts, subscriptions, teamInvitations, teamMembers, user } from "../db/schema.js";
+import { billingInvoices, branches, posDeviceTokens, posRegisters, posStaffAccounts, subscriptions, teamInvitations, teamMembers, user } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { escapeHtml, formatDateTimeDa, formatOreDa } from "../utils/html.js";
@@ -170,7 +170,13 @@ async function syncSubscription(tx, merchantId) {
     });
   }
 
-  if (sub.status === "past_due" && !(await hasOverdueInvoice(tx, merchantId, now))) patch.status = "active";
+  if (sub.status === "past_due") {
+    if (!(await hasOverdueInvoice(tx, merchantId, now))) patch.status = "active";
+    // Canceled while an invoice was overdue: it still ends with the period (the invoice stays due).
+    else if (sub.cancelAtPeriodEnd && sub.currentPeriodEnd && sub.currentPeriodEnd <= now) {
+      Object.assign(patch, { status: "canceled", canceledAt: sub.currentPeriodEnd });
+    }
+  }
   const status = patch.status ?? sub.status;
 
   if (status === "active") {
@@ -220,12 +226,20 @@ export async function getUsage(executor, merchantId) {
   // given parallel queries.
   const count = async (query) => (await query)[0].n;
   const n = sql`COUNT(*)::int`;
-  // A register counts while it is in use: heard from (or added) in the last 30 days.
+  // A register counts while it is in use: heard from (or added) in the last 30 days. Once its device is
+  // revoked it makes room for the replacement.
   const registers = await count(
     executor
       .select({ n })
       .from(posRegisters)
-      .where(and(eq(posRegisters.merchantId, merchantId), or(gt(posRegisters.lastHeartbeatAt, since), gt(posRegisters.createdAt, since))))
+      .where(
+        and(
+          eq(posRegisters.merchantId, merchantId),
+          or(gt(posRegisters.lastHeartbeatAt, since), gt(posRegisters.createdAt, since)),
+          sql`NOT (EXISTS (SELECT 1 FROM ${posDeviceTokens} WHERE ${posDeviceTokens.registerId} = ${posRegisters.id})
+            AND NOT EXISTS (SELECT 1 FROM ${posDeviceTokens} WHERE ${posDeviceTokens.registerId} = ${posRegisters.id} AND ${posDeviceTokens.revokedAt} IS NULL))`
+        )
+      )
   );
   const branchCount = await count(executor.select({ n }).from(branches).where(and(eq(branches.merchantId, merchantId), eq(branches.active, true))));
   const staff = await count(executor.select({ n }).from(posStaffAccounts).where(and(eq(posStaffAccounts.merchantId, merchantId), eq(posStaffAccounts.active, true))));
@@ -265,8 +279,9 @@ export async function getBillingOverview(merchantId) {
 /**
  * Guard used before adding a register, branch, staff account or team member. Sales, refunds and
  * reports are never blocked by billing: a till must keep working even when an invoice is late.
+ * `replacing`: how many counted items the new one takes the place of.
  */
-export async function assertWithinPlanLimit(merchantId, resource) {
+export async function assertWithinPlanLimit(merchantId, resource, { replacing = 0 } = {}) {
   const sub = await db.transaction((tx) => syncSubscription(tx, merchantId));
   const label = RESOURCE_LABELS[resource] || resource;
   if (INACTIVE.has(sub.status)) {
@@ -276,7 +291,7 @@ export async function assertWithinPlanLimit(merchantId, resource) {
   const limit = effectiveLimits(sub)[resource];
   if (limit === null || limit === undefined) return;
   const usage = await getUsage(db, merchantId);
-  if (usage[resource] >= limit) {
+  if (usage[resource] - replacing >= limit) {
     throw new ApiError(403, `Your ${PLANS[sub.plan].name} plan includes ${limit} ${label}. Upgrade your plan on the Billing page to add more.`);
   }
 }
@@ -287,7 +302,10 @@ export async function choosePlan(merchantId, planCode, actorUserId = merchantId)
   if (!plan) throw new ApiError(400, "Choose a valid plan.");
   return db.transaction(async (tx) => {
     const sub = await syncSubscription(tx, merchantId);
-    if (sub.status === "past_due") throw new ApiError(409, "Pay the overdue invoice before changing plan.");
+    // Also after cancelling: an unpaid invoice cannot be left behind by starting over.
+    if (sub.status === "past_due" || (await hasOverdueInvoice(tx, merchantId, new Date()))) {
+      throw new ApiError(409, "Pay the overdue invoice before changing plan.");
+    }
     if (sub.status === "active" && sub.plan === plan.code) {
       if (sub.cancelAtPeriodEnd) throw new ApiError(409, "You are already on this plan. Use “Keep subscription” to undo the cancellation.");
       throw new ApiError(409, `You are already on the ${plan.name} plan.`);
@@ -335,7 +353,7 @@ export async function cancelSubscription(merchantId, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
     const sub = await syncSubscription(tx, merchantId);
     let patch;
-    if (sub.status === "active") patch = { cancelAtPeriodEnd: true };
+    if (sub.status === "active" || (sub.status === "past_due" && !sub.cancelAtPeriodEnd)) patch = { cancelAtPeriodEnd: true };
     else if (sub.status === "trialing") patch = { status: "canceled", canceledAt: new Date() };
     else throw new ApiError(409, "There is no active subscription to cancel.");
     const [updated] = await tx.update(subscriptions).set({ ...patch, updatedAt: new Date() }).where(eq(subscriptions.merchantId, merchantId)).returning();
@@ -347,7 +365,7 @@ export async function cancelSubscription(merchantId, actorUserId = merchantId) {
 export async function resumeSubscription(merchantId, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
     const sub = await syncSubscription(tx, merchantId);
-    if (sub.status !== "active" || !sub.cancelAtPeriodEnd) throw new ApiError(409, "The subscription is not scheduled to end.");
+    if (!["active", "past_due"].includes(sub.status) || !sub.cancelAtPeriodEnd) throw new ApiError(409, "The subscription is not scheduled to end.");
     const [updated] = await tx.update(subscriptions).set({ cancelAtPeriodEnd: false, updatedAt: new Date() }).where(eq(subscriptions.merchantId, merchantId)).returning();
     await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "subscription", entityId: merchantId, action: "resume", oldValues: serializeSubscription(sub), newValues: serializeSubscription(updated) });
     return serializeSubscription(updated);
@@ -437,23 +455,31 @@ export async function getInvoiceHtmlForAdmin(invoiceId) {
  * status, cancellations at period end) without waiting for the merchant to open the portal.
  * Each merchant runs in its own transaction, so one failure never blocks the others.
  */
-export async function syncAllSubscriptions({ limit = 1000 } = {}) {
-  const due = await db
-    .select({ merchantId: subscriptions.merchantId })
-    .from(subscriptions)
-    .where(sql`${subscriptions.status} IN ('trialing', 'active', 'past_due')`)
-    .orderBy(subscriptions.updatedAt)
-    .limit(limit);
+export async function syncAllSubscriptions({ pageSize = 1000 } = {}) {
+  let checked = 0;
   let synced = 0;
   let failed = 0;
-  for (const { merchantId } of due) {
-    try {
-      await db.transaction((tx) => syncSubscription(tx, merchantId));
-      synced++;
-    } catch (error) {
-      failed++;
-      console.error(`Subscription sync failed for merchant ${merchantId}:`, error.message);
+  let after = "";
+  // Page through all of them by id, so no merchant is left out however many there are.
+  for (;;) {
+    const due = await db
+      .select({ merchantId: subscriptions.merchantId })
+      .from(subscriptions)
+      .where(and(sql`${subscriptions.status} IN ('trialing', 'active', 'past_due')`, gt(subscriptions.merchantId, after)))
+      .orderBy(subscriptions.merchantId)
+      .limit(pageSize);
+    for (const { merchantId } of due) {
+      try {
+        await db.transaction((tx) => syncSubscription(tx, merchantId));
+        synced++;
+      } catch (error) {
+        failed++;
+        console.error(`Subscription sync failed for merchant ${merchantId}:`, error.message);
+      }
     }
+    checked += due.length;
+    if (due.length < pageSize) break;
+    after = due[due.length - 1].merchantId;
   }
-  return { checked: due.length, synced, failed };
+  return { checked, synced, failed };
 }

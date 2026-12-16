@@ -77,6 +77,8 @@ export const merchantSignupSchema = z
       countryCode: z.string().trim().max(2).toUpperCase().optional(),
       // The merchant ticked "I agree to the terms" (stored with the time and TERMS_VERSION).
       acceptedTerms: z.literal(true, { error: "Accept the terms of service to create an account." }),
+      // Sent when someone goes back from the code step to correct their details: the sign-up it replaces.
+      replaces: z.object({ email: z.string().trim().email(), password: z.string().min(1).max(200) }).optional(),
     }),
   })
   .superRefine(({ body }, ctx) => requireCompanyAddressWhenNonCrypto(body, ctx));

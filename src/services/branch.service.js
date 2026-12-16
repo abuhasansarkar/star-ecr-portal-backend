@@ -15,7 +15,7 @@ import {
   transactionPayments,
   electronicJournalEvents,
 } from "../db/schema.js";
-import { eq, ne, and, desc, asc, isNull, sql } from "drizzle-orm";
+import { eq, ne, and, desc, asc, inArray, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { hasSkatHistory } from "./skat.service.js";
 import { ALL_DAYS, describeSchedule, formatExpiryDay, isExpired, isWithinSchedule, parseStaffExpiry } from "../utils/staffSchedule.js";
@@ -100,6 +100,10 @@ export async function createBranch(merchantId, payload) {
 }
 
 export async function updateBranch(merchantId, branchId, patch) {
+  if (patch.active === true) {
+    const [current] = await db.select({ active: branches.active }).from(branches).where(and(eq(branches.id, branchId), eq(branches.merchantId, merchantId))).limit(1);
+    if (current && !current.active) await assertWithinPlanLimit(merchantId, "branches");
+  }
   const updates = { updatedAt: new Date() };
   if (patch.name !== undefined) updates.name = patch.name.trim();
   if (patch.addressStreet !== undefined) updates.addressStreet = patch.addressStreet;
@@ -266,6 +270,12 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
     roleId: patch.roleId,
   });
 
+  if (patch.active === true) {
+    // Switching an account on again counts against the plan just like creating one.
+    const [current] = await db.select({ active: posStaffAccounts.active }).from(posStaffAccounts).where(and(eq(posStaffAccounts.id, staffId), eq(posStaffAccounts.merchantId, merchantId))).limit(1);
+    if (current && !current.active) await assertWithinPlanLimit(merchantId, "staff");
+  }
+
   const updates = { updatedAt: new Date() };
   if (patch.branchId !== undefined) updates.branchId = patch.branchId;
   if (patch.roleId !== undefined) updates.roleId = patch.roleId;
@@ -298,6 +308,7 @@ export async function updateStaffAccount(merchantId, staffId, patch) {
   return sanitizeStaff(updated);
 }
 
+const DUMMY_STAFF_HASH = hashStaffPassword(crypto.randomBytes(16).toString("hex"));
 const STAFF_MAX_FAILED_ATTEMPTS = 5;
 // Lockout duration is 15 minutes (see the INTERVAL literal in loginStaffSession).
 
@@ -481,18 +492,28 @@ export async function loginStaffSession(merchantId, { username, password, device
     throw refuse(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.", "STAFF_LOCKED", { lockedUntil: staff.lockedUntil });
   }
 
-  if (!staff || !verifyStaffPassword(password, staff.passwordHash)) {
-    if (staff) {
-      await db
-        .update(posStaffAccounts)
-        .set({
-          failedLoginCount: sql`CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL AND ${posStaffAccounts.lockedUntil} <= NOW() THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END`,
-          lockedUntil: sql`CASE WHEN (CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL AND ${posStaffAccounts.lockedUntil} <= NOW() THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END) >= ${STAFF_MAX_FAILED_ATTEMPTS} THEN NOW() + INTERVAL '15 minutes' ELSE NULL END`,
-        })
-        .where(eq(posStaffAccounts.id, staff.id));
+  if (staff) {
+    // Count the attempt before checking the PIN. One UPDATE at a time touches the row, so guesses sent
+    // in parallel share the same 5 tries. A correct PIN resets the counter below.
+    const [counted] = await db
+      .update(posStaffAccounts)
+      .set({
+        failedLoginCount: sql`CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END`,
+        lockedUntil: sql`CASE WHEN (CASE WHEN ${posStaffAccounts.lockedUntil} IS NOT NULL THEN 1 ELSE ${posStaffAccounts.failedLoginCount} + 1 END) >= ${STAFF_MAX_FAILED_ATTEMPTS} THEN NOW() + INTERVAL '15 minutes' ELSE NULL END`,
+      })
+      .where(and(eq(posStaffAccounts.id, staff.id), sql`(${posStaffAccounts.lockedUntil} IS NULL OR ${posStaffAccounts.lockedUntil} <= NOW())`))
+      .returning({ lockedUntil: posStaffAccounts.lockedUntil });
+    if (!counted) {
+      throw refuse(429, "Too many failed POS staff login attempts. Please try again in 15 minutes.", "STAFF_LOCKED");
     }
+  }
+  // An unknown username is checked against a dummy hash, so the answer takes equally long.
+  if (!verifyStaffPassword(password, staff?.passwordHash ?? DUMMY_STAFF_HASH) || !staff) {
     throw refuse(401, "Invalid POS staff credentials or inactive account.", "STAFF_BAD_CREDENTIALS");
   }
+
+  // The PIN was right: the attempt counted above (and any lock it caused) does not stand.
+  await db.update(posStaffAccounts).set({ failedLoginCount: 0, lockedUntil: null }).where(eq(posStaffAccounts.id, staff.id));
 
   // Checked after the PIN, so these messages never reveal anything to someone guessing.
   if (!staff.active) {
@@ -536,13 +557,6 @@ export async function loginStaffSession(merchantId, { username, password, device
   if (register && (!register.lastHeartbeatAt || Date.now() - new Date(register.lastHeartbeatAt).getTime() > REGISTER_OFFLINE_MS)) warnings.push("REGISTER_OFFLINE");
 
   return db.transaction(async (tx) => {
-    if (staff.failedLoginCount > 0 || staff.lockedUntil) {
-      await tx
-        .update(posStaffAccounts)
-        .set({ failedLoginCount: 0, lockedUntil: null })
-        .where(eq(posStaffAccounts.id, staff.id));
-    }
-
     const [sessionRow] = await tx
       .insert(posStaffSessions)
       .values({ merchantId, staffUserId: staff.id, deviceId })
@@ -569,7 +583,8 @@ export async function loginStaffSession(merchantId, { username, password, device
   });
 }
 
-export async function logoutStaffSession(merchantId, sessionId, { source = "till" } = {}) {
+/** `deviceId` (from a till): only sessions on that register can be ended. */
+export async function logoutStaffSession(merchantId, sessionId, { source = "till", deviceId = null } = {}) {
   return db.transaction(async (tx) => {
     const [updated] = await tx
       .update(posStaffSessions)
@@ -578,6 +593,7 @@ export async function logoutStaffSession(merchantId, sessionId, { source = "till
         and(
           eq(posStaffSessions.id, sessionId),
           eq(posStaffSessions.merchantId, merchantId),
+          ...(deviceId ? [eq(posStaffSessions.deviceId, deviceId)] : []),
           isNull(posStaffSessions.logoutTime)
         )
       )
@@ -643,7 +659,8 @@ export async function ensureDefaultPaymentMethods(merchantId) {
       { merchantId, code: "CASH", description: "Cash (DKK)", isDigital: false, isActive: true },
       { merchantId, code: "CARD", description: "Payment Card (Dankort/Visa/MC)", isDigital: true, isActive: true },
       { merchantId, code: "MOBILEPAY", description: "MobilePay", isDigital: true, isActive: true },
-      { merchantId, code: "CRYPTO", description: "Crypto Wallet", isDigital: true, isActive: true },
+      // Off until the merchant has cleared crypto payments with their advisers (see docs/CRYPTO_COMPLIANCE_REVIEW.md).
+      { merchantId, code: "CRYPTO", description: "Crypto Wallet", isDigital: true, isActive: false },
     ])
     .onConflictDoNothing();
 }
@@ -737,6 +754,27 @@ function serializeShift(row) {
   };
 }
 
+/** Net cash taken in a shift's live receipts (change and refunds included), in øre, by shift id. */
+async function cashByShift(executor, merchantId, shiftIds) {
+  if (!shiftIds.length) return new Map();
+  const rows = await executor
+    .select({ shiftId: posTransactions.shiftId, cashNetOre: sql`COALESCE(SUM(${transactionPayments.amountOre}), 0)::bigint` })
+    .from(transactionPayments)
+    .innerJoin(posTransactions, eq(transactionPayments.transactionId, posTransactions.id))
+    .innerJoin(paymentMethods, eq(transactionPayments.paymentMethodId, paymentMethods.id))
+    .where(
+      and(
+        eq(posTransactions.merchantId, merchantId),
+        inArray(posTransactions.shiftId, shiftIds),
+        eq(posTransactions.isTraining, false),
+        ne(posTransactions.status, "voided"),
+        eq(paymentMethods.isDigital, false)
+      )
+    )
+    .groupBy(posTransactions.shiftId);
+  return new Map(rows.map((r) => [r.shiftId, Number(r.cashNetOre)]));
+}
+
 export async function listShifts(merchantId) {
   const rows = await db
     .select()
@@ -744,7 +782,9 @@ export async function listShifts(merchantId) {
     .where(eq(shifts.merchantId, merchantId))
     .orderBy(desc(shifts.startTime))
     .limit(50);
-  return rows.map(serializeShift);
+  // Open shifts show the cash that should be in the drawer now, to compare with the count.
+  const cash = await cashByShift(db, merchantId, rows.filter((r) => !r.endTime).map((r) => r.id));
+  return rows.map((r) => ({ ...serializeShift(r), expectedCash: r.endTime ? null : oreToDkk(r.openingFloatOre + (cash.get(r.id) || 0)) }));
 }
 
 export async function openShift(merchantId, payload) {
@@ -810,27 +850,12 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
       throw new ApiError(403, "This shift belongs to another register.");
     }
 
-    // From a till: the signed-in cashier closing it. From the portal: the staff member who opened it.
-    await assertStaffRolePermission(tx, merchantId, staffUserId ?? existing.staffUserId, "shiftClose");
+    // From a till the signed-in cashier needs the right to close. From the portal the owner or a team
+    // member closes it themselves, also when the cashier who opened it has left or lost that right.
+    if (staffUserId) await assertStaffRolePermission(tx, merchantId, staffUserId, "shiftClose");
 
-    const cashRow = await tx
-      .select({
-        cashNetOre: sql`COALESCE(SUM(${transactionPayments.amountOre}), 0)::bigint`,
-      })
-      .from(transactionPayments)
-      .innerJoin(posTransactions, eq(transactionPayments.transactionId, posTransactions.id))
-      .innerJoin(paymentMethods, eq(transactionPayments.paymentMethodId, paymentMethods.id))
-      .where(
-        and(
-          eq(posTransactions.merchantId, merchantId),
-          eq(posTransactions.shiftId, shiftId),
-          eq(posTransactions.isTraining, false),
-          ne(posTransactions.status, "voided"),
-          eq(paymentMethods.isDigital, false)
-        )
-      );
-
-    const expectedCashOre = existing.openingFloatOre + Number(cashRow[0]?.cashNetOre || 0);
+    const cash = await cashByShift(tx, merchantId, [shiftId]);
+    const expectedCashOre = existing.openingFloatOre + (cash.get(shiftId) || 0);
     const closingCashCountedOre = dkkToOre(closingCashCounted);
     const cashDifferenceOre = closingCashCountedOre - expectedCashOre;
 
@@ -863,10 +888,11 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
       merchantId,
       branchId: closed.branchId,
       deviceId: closed.deviceId,
-      staffUserId: closed.staffUserId,
+      staffUserId: staffUserId ?? null,
       eventType: "SHIFT_CLOSE",
       data: {
         shiftId: closed.id,
+        openedByStaffUserId: closed.staffUserId,
         expectedCash: oreToDkk(expectedCashOre),
         closingCashCounted,
         cashDifference: oreToDkk(cashDifferenceOre),

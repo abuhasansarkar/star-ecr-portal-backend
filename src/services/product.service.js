@@ -39,6 +39,7 @@ import {
   nextSequence,
 } from "./productRules.js";
 import { getLowMarginPct } from "./settings.service.js";
+import { localDateString } from "../utils/localDate.js";
 import {
   lockMerchantCatalog,
   recordPriceHistorySnapshot,
@@ -124,6 +125,11 @@ async function assertCategoryOwned(executor, merchantId, categoryId) {
   }
 }
 
+/** A VAT rate can have a first and last day; outside them it cannot be put on a product. */
+function isTaxValidToday(tax, today = localDateString()) {
+  return (!tax.validFrom || tax.validFrom <= today) && (!tax.validTo || tax.validTo >= today);
+}
+
 async function resolveTaxInput(
   executor,
   merchantId,
@@ -142,6 +148,9 @@ async function resolveTaxInput(
     // Inactive rates stay on the products that already use them but cannot be picked again.
     if (!taxRow.isActive && taxRow.id !== currentTaxId) {
       throw new ApiError(409, `The VAT rate "${taxRow.name}" is inactive. Activate it or choose another rate.`);
+    }
+    if (!isTaxValidToday(taxRow) && taxRow.id !== currentTaxId) {
+      throw new ApiError(409, `The VAT rate "${taxRow.name}" is not valid today. Check its start and end date or choose another rate.`);
     }
     return {
       taxId: taxRow.id,
@@ -632,7 +641,7 @@ export async function createProduct(merchantId, payload, actorUserId) {
       taxRate: payload.taxRate,
     });
 
-    // Sequence: next free number in the product's category, or the given one if it is free there.
+    // Sequence: next free number, or the given one if no other product has it.
     let sequence = payload.sequence;
     if (sequence === undefined) sequence = await nextSequence(tx, merchantId);
     else await assertSequenceFree(tx, merchantId, sequence);
@@ -937,7 +946,7 @@ function toRestorableFields(snapshot) {
   };
 }
 
-export async function undoLastChange(merchantId) {
+export async function undoLastChange(merchantId, actorUserId = merchantId) {
   return db.transaction(async (tx) => {
     await lockMerchantCatalog(tx, merchantId);
     const [lastLog] = await tx
@@ -970,7 +979,7 @@ export async function undoLastChange(merchantId) {
       if (reverted) {
         await recordProductAuditAndSync(tx, {
           merchantId,
-          actorUserId: merchantId,
+          actorUserId,
           productRow: reverted,
           operation: "delete",
         });
@@ -992,7 +1001,7 @@ export async function undoLastChange(merchantId) {
         await recordPriceHistorySnapshot(tx, merchantId, restored);
         await recordProductAuditAndSync(tx, {
           merchantId,
-          actorUserId: merchantId,
+          actorUserId,
           productRow: restored,
           operation: "update",
         });
@@ -1014,7 +1023,7 @@ export async function undoLastChange(merchantId) {
           await recordPriceHistorySnapshot(tx, merchantId, restored);
           await recordProductAuditAndSync(tx, {
             merchantId,
-            actorUserId: merchantId,
+            actorUserId,
             productRow: restored,
             operation: "update",
           });
@@ -1046,7 +1055,7 @@ export async function undoLastChange(merchantId) {
         if (reverted) {
           await recordProductAuditAndSync(tx, {
             merchantId,
-            actorUserId: merchantId,
+            actorUserId,
             productRow: reverted,
             operation: "delete",
           });
@@ -1068,7 +1077,7 @@ export async function undoLastChange(merchantId) {
           await recordPriceHistorySnapshot(tx, merchantId, restored);
           await recordProductAuditAndSync(tx, {
             merchantId,
-            actorUserId: merchantId,
+            actorUserId,
             productRow: restored,
             operation: "update",
           });
@@ -1184,7 +1193,7 @@ export async function importProductsFromSpreadsheet(
   );
 
   // Only active VAT rates and revenue accounts can be picked by an import.
-  const activeTaxes = existingTaxes.filter((t) => t.isActive);
+  const activeTaxes = existingTaxes.filter((t) => t.isActive && isTaxValidToday(t));
   const activeAccounts = existingAccounts.filter((a) => a.isActive);
   const taxByCode = new Map(
     activeTaxes.filter((t) => t.code).map((t) => [t.code.trim().toLowerCase(), t])
@@ -1201,7 +1210,7 @@ export async function importProductsFromSpreadsheet(
   const productByBarcode = new Map(existingProducts.map((p) => [p.barcode, p]));
 
   const seenBarcodes = new Map();
-  // Sequence numbers are unique per category: taken = existing products, plus rows earlier in the file.
+  // Sequence numbers are unique across all products: taken = existing products, plus rows earlier in the file.
   const sequenceOwner = new Map();
   for (const p of existingProducts) if (!p.deletedAt) sequenceOwner.set(p.sequence, { id: p.id, name: p.name });
   const fileSequences = new Map();
@@ -1234,37 +1243,41 @@ export async function importProductsFromSpreadsheet(
       errors.push("Sale price must be a valid non-negative DKK amount of at most 9999.99 (e.g. 45.00 or 45,00)");
     }
 
-    const purchaseParsed = parseSpreadsheetMoney(raw.purchasePrice, 0);
+    // When updating, a missing column or an empty cell keeps what the product already has.
+    const existingProduct = barcode ? productByBarcode.get(barcode) || null : null;
+    const kept = duplicateMode === "upsert" ? existingProduct : null;
+
+    const purchaseParsed = parseSpreadsheetMoney(raw.purchasePrice, kept ? oreToDkk(kept.purchasePriceOre) : 0);
     if (!purchaseParsed.valid) {
       errors.push("Purchase price must be a valid non-negative DKK amount of at most 9999.99");
     }
 
-    const productCode = raw.productCode ? raw.productCode.trim() : null;
+    const productCode = raw.productCode ? raw.productCode.trim() : kept?.productCode ?? null;
     if (productCode && productCode.length > 30) {
       errors.push("Product code exceeds 30 characters");
     }
 
-    const unit = raw.unit ? raw.unit.trim() : "pcs";
-    if (unit.length > MAX_UNIT_LENGTH) {
+    const unit = raw.unit ? raw.unit.trim() : kept?.unit ?? "pcs";
+    if (raw.unit && unit.length > MAX_UNIT_LENGTH) {
       errors.push(`Unit exceeds ${MAX_UNIT_LENGTH} characters`);
     }
 
-    const description = raw.description ? raw.description.trim() : "";
+    const description = raw.description ? raw.description.trim() : kept?.description ?? "";
     if (description.length > 1000) {
       errors.push("Description exceeds 1000 characters");
     }
 
-    const taxInclParsed = parseSpreadsheetBoolean(raw.isTaxInclusive, true);
+    const taxInclParsed = parseSpreadsheetBoolean(raw.isTaxInclusive, kept?.isTaxInclusive ?? true);
     if (!taxInclParsed.valid) {
       errors.push("isTaxInclusive must be true/false, yes/no, or 1/0");
     }
 
-    const starredParsed = parseSpreadsheetBoolean(raw.isStarred, false);
+    const starredParsed = parseSpreadsheetBoolean(raw.isStarred, kept?.isStarred ?? false);
     if (!starredParsed.valid) {
       errors.push("isStarred must be true/false, yes/no, or 1/0");
     }
 
-    const activeParsed = parseSpreadsheetBoolean(raw.isActive, true);
+    const activeParsed = parseSpreadsheetBoolean(raw.isActive, kept?.isActive ?? true);
     if (!activeParsed.valid) {
       errors.push("isActive must be true/false, yes/no, or 1/0");
     }
@@ -1278,8 +1291,6 @@ export async function importProductsFromSpreadsheet(
         sequence = seqNum;
       }
     }
-
-    const existingProduct = barcode ? productByBarcode.get(barcode) || null : null;
 
     // Resolve category
     const categoryRaw = (raw.category || "").trim();
@@ -1306,19 +1317,19 @@ export async function importProductsFromSpreadsheet(
       } else {
         resolvedCategoryName = resolvedCategory.name;
       }
+    } else if (kept) {
+      resolvedCategory = catById.get(kept.categoryId) || null;
+      resolvedCategoryName = resolvedCategory?.name || "";
     } else if (defaultCategory) {
       resolvedCategory = defaultCategory;
       resolvedCategoryName = defaultCategory.name;
-    } else if (existingProduct && duplicateMode === "upsert") {
-      resolvedCategory = catById.get(existingProduct.categoryId) || null;
-      resolvedCategoryName = resolvedCategory?.name || "";
     } else {
       errors.push("Category is required (or select a default fallback category)");
     }
 
     // Resolve tax
-    let resolvedTaxId = defaultTax?.id ?? null;
-    let resolvedTaxRateBps = defaultTax?.rateBps ?? env.DEFAULT_VAT_RATE_BPS;
+    let resolvedTaxId = kept ? kept.taxId : defaultTax?.id ?? null;
+    let resolvedTaxRateBps = kept ? kept.taxRateBps : defaultTax?.rateBps ?? env.DEFAULT_VAT_RATE_BPS;
     const taxRaw = (raw.tax || "").trim();
     if (taxRaw) {
       const taxKey = taxRaw.toLowerCase();
@@ -1342,7 +1353,7 @@ export async function importProductsFromSpreadsheet(
     }
 
     // Resolve revenue account
-    let resolvedRevenueAccountId = defaultAccount?.id ?? null;
+    let resolvedRevenueAccountId = kept ? kept.revenueAccountId : defaultAccount?.id ?? null;
     const acctRaw = (raw.revenueAccount || "").trim();
     if (acctRaw) {
       const acctKey = acctRaw.toLowerCase();

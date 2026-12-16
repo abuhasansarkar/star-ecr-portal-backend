@@ -215,7 +215,7 @@ async function run() {
     assert(me.json?.data?.user?.cvrVerifiedAt == null, "new merchant starts unverified (cvrVerifiedAt exposed to the UI)");
     const uvLive = await uv("POST", "/api/v1/transactions", { lines: [{ productName: "Test", unitPrice: 10, quantity: 1, vatRate: 25 }], payments: [{ paymentMethodCode: "CARD", amount: 10 }] });
     assert(uvLive.status === 403 && /Verify that you own/.test(uvLive.json?.message || ""), "unverified merchant cannot record a live sale", `${uvLive.status} ${uvLive.json?.message}`);
-    const uvTraining = await uv("POST", "/api/v1/transactions", { isTraining: true, lines: [{ productName: "Test", unitPrice: 10, quantity: 1, vatRate: 25 }], payments: [{ paymentMethodCode: "CARD", amount: 12.5 }] });
+    const uvTraining = await uv("POST", "/api/v1/transactions", { isTraining: true, lines: [{ productName: "Test", unitPrice: 10, quantity: 1, vatRate: 25 }], payments: [{ paymentMethodCode: "CARD", amount: 10 }] });
     assert(uvTraining.status === 201, "unverified merchant can use training mode", `${uvTraining.status} ${uvTraining.json?.message}`);
     const uvSaft = await uv("POST", "/api/v1/compliance/saft-exports", { exportType: "PERIODIC", periodStart: new Date(Date.now() - 86400000).toISOString(), periodEnd: new Date().toISOString() });
     assert(uvSaft.status === 403, "unverified merchant cannot export SAF-T");
@@ -233,7 +233,7 @@ async function run() {
     assert(right.status === 200 && right.json?.data?.verified === true, "correct code verifies ownership");
     const meAfter = await uv("GET", "/api/v1/auth/me");
     assert(Boolean(meAfter.json?.data?.user?.cvrVerifiedAt) && meAfter.json?.data?.user?.cvrVerificationMethod === "virk_email", "profile shows verified via Virk email");
-    const uvLive2 = await uv("POST", "/api/v1/transactions", { lines: [{ productName: "Test", unitPrice: 10, quantity: 1, vatRate: 25 }], payments: [{ paymentMethodCode: "CARD", amount: 12.5 }] });
+    const uvLive2 = await uv("POST", "/api/v1/transactions", { lines: [{ productName: "Test", unitPrice: 10, quantity: 1, vatRate: 25 }], payments: [{ paymentMethodCode: "CARD", amount: 10 }] });
     assert(uvLive2.status === 201, "verified merchant can record live sales", `${uvLive2.status} ${uvLive2.json?.message}`);
     const again = await uv("POST", "/api/v1/auth/cvr-verification/send");
     assert(again.status === 409, "sending a code after verification is rejected (409)");

@@ -106,6 +106,18 @@ const emailSendLimiter = rateLimit({
   },
 });
 
+// Test alerts go to every configured recipient, so only a handful are allowed.
+const testEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many test emails sent, please try again later.",
+  },
+});
+
 // Per IP: all tills in a shop usually share one address, so this must allow a busy shift change.
 // Guessing one cashier's PIN is stopped separately: 5 wrong PINs lock that account for 15 minutes.
 const staffLoginLimiter = rateLimit({
@@ -127,7 +139,8 @@ app.use("/api/v1/devices/pair", otpLimiter);
 app.use("/api/v1/team/invitations/accept", otpLimiter);
 app.use("/api/v1/team/invitations/lookup", cvrLimiter);
 app.use("/api/v1/team/invitations", emailSendLimiter);
-app.use(/^\/api\/v1\/transactions\/[^/]+\/receipt\/email$/, emailSendLimiter);
+app.use(/^\/api\/v1\/transactions\/[^/]+\/receipt\/email\/?$/i, emailSendLimiter);
+app.use("/api/v1/settings/merchant/test-email", testEmailLimiter);
 app.use("/api/v1/cvr", cvrLimiter);
 app.use("/api/v1/auth/check-cvr", cvrLimiter);
 app.use("/api/v1/auth/crypto-whitelist/check", cvrLimiter);

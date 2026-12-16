@@ -87,6 +87,17 @@ const MOCK_CVR_DATA = {
 };
 
 /**
+ * Virk keeps every value a company has ever had, each with a validity period. Returns the one that is
+ * valid now (newest start first), or null when all of them have ended.
+ */
+function currentEntry(entries, hasValue = () => true) {
+  if (!Array.isArray(entries)) return null;
+  const today = new Date().toISOString().slice(0, 10);
+  const valid = entries.filter((e) => e && hasValue(e) && (!e.periode?.gyldigTil || String(e.periode.gyldigTil).slice(0, 10) >= today));
+  return valid.sort((a, b) => String(b.periode?.gyldigFra ?? "").localeCompare(String(a.periode?.gyldigFra ?? "")))[0] ?? null;
+}
+
+/**
  * Parses company data from Erhvervsstyrelsen Virk Elasticsearch response
  */
 function parseVirkCompany(hit, cleanCvr) {
@@ -95,12 +106,12 @@ function parseVirkCompany(hit, cleanCvr) {
 
   const companyName =
     company.virksomhedMetadata?.nyesteNavn?.navn ||
-    (Array.isArray(company.navne) && company.navne[0]?.navn) ||
+    currentEntry(company.navne)?.navn ||
     "";
 
   const addr =
     company.virksomhedMetadata?.nyesteBeliggenhedsadresse ||
-    (Array.isArray(company.beliggenhedsadresse) && company.beliggenhedsadresse[0]) ||
+    currentEntry(company.beliggenhedsadresse) ||
     {};
 
   const addressStreet = addr.vejnavn || "";
@@ -115,17 +126,14 @@ function parseVirkCompany(hit, cleanCvr) {
   const postCode = String(addr.postnummer || "");
   const city = addr.postdistrikt || "";
 
-  let registeredEmail = null;
-  if (Array.isArray(company.elektroniskPost)) {
-    const emailEntry = company.elektroniskPost.find((e) => e.kontaktoplysning);
-    if (emailEntry) registeredEmail = emailEntry.kontaktoplysning;
-  }
+  // The ownership code goes to this address, so an old address must never be used.
+  const registeredEmail = currentEntry(company.elektroniskPost, (e) => e.kontaktoplysning)?.kontaktoplysning ?? null;
 
   const statusMeta = company.virksomhedMetadata?.nyesteStatus;
   const statusRaw =
     statusMeta?.statustekst ||
     statusMeta?.statuskode ||
-    (Array.isArray(company.virksomhedsstatus) && company.virksomhedsstatus[0]?.status) ||
+    currentEntry(company.virksomhedsstatus)?.status ||
     "NORMAL";
 
   const upperStatus = String(statusRaw).toUpperCase();
@@ -135,8 +143,8 @@ function parseVirkCompany(hit, cleanCvr) {
     upperStatus.includes("OPHØRT") ||
     upperStatus.includes("KONKURS") ||
     upperStatus.includes("TVANGSOPLØST") ||
-    upperStatus.includes("SLETTET") ||
-    upperStatus.includes("UNDER REKONSTRUKTION");
+    upperStatus.includes("SLETTET");
+  // "Under rekonstruktion" is not a closed company: it keeps trading while it is restructured.
 
   const isActive = !isDeactive;
 

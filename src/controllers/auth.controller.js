@@ -7,7 +7,9 @@ import {
   deleteWhitelistEntry,
 } from "../services/whitelist.service.js";
 import {
+  adminReleaseMerchantCvr,
   adminVerifyMerchantCvr,
+  findCvrHolder,
   listUnverifiedMerchants,
   sendCvrOwnershipCode,
   verifyCvrOwnershipCode,
@@ -17,8 +19,8 @@ import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
-import { user as userTable } from "../db/schema.js";
-import { eq, ne, and } from "drizzle-orm";
+import { account as accountTable, user as userTable } from "../db/schema.js";
+import { and, eq, sql } from "drizzle-orm";
 import { recordConfigAudit } from "../utils/audit.js";
 
 async function assertRealCvrEligible(cvr, excludeUserId = null) {
@@ -30,17 +32,8 @@ async function assertRealCvrEligible(cvr, excludeUserId = null) {
     );
   }
 
-  const whereClause = excludeUserId
-    ? and(eq(userTable.cvr, cvr), ne(userTable.id, excludeUserId))
-    : eq(userTable.cvr, cvr);
-
-  const existing = await db
-    .select({ id: userTable.id })
-    .from(userTable)
-    .where(whereClause)
-    .limit(1);
-
-  if (existing.length > 0) {
+  // Abandoned sign-ups (email never confirmed) give the CVR back, so they cannot block the company.
+  if (await findCvrHolder(cvr, { excludeUserId, releaseAbandoned: true })) {
     throw new ApiError(
       409,
       `A StarPay account is already registered for CVR number ${cvr}. ` +
@@ -50,6 +43,26 @@ async function assertRealCvrEligible(cvr, excludeUserId = null) {
   }
 
   return cvrRecord;
+}
+
+const EMAIL_TAKEN_MESSAGE = "An account with this email already exists. Sign in, or use “Forgot password” if you no longer know the password.";
+
+/**
+ * Removes a sign-up that was started but whose email was never confirmed, so the same person can send
+ * corrected details. They prove it is theirs with the password they chose. Such an account has never
+ * been signed in to, so there is nothing else to lose.
+ */
+async function discardUnfinishedSignup({ email, password }) {
+  const [row] = await db
+    .select({ id: userTable.id, hash: accountTable.password })
+    .from(userTable)
+    .innerJoin(accountTable, and(eq(accountTable.userId, userTable.id), eq(accountTable.providerId, "credential")))
+    .where(and(sql`LOWER(${userTable.email}) = ${email.trim().toLowerCase()}`, eq(userTable.emailVerified, false), eq(userTable.role, "merchant")))
+    .limit(1);
+  if (!row?.hash) return;
+  const context = await auth.$context;
+  if (!(await context.password.verify({ hash: row.hash, password }))) return;
+  await db.delete(userTable).where(and(eq(userTable.id, row.id), eq(userTable.emailVerified, false)));
 }
 
 /**
@@ -69,9 +82,20 @@ export async function signupMerchant(req, res, next) {
       city,
       mobileNo,
       countryCode,
+      replaces,
     } = req.body;
     const cleanEmail = email.trim().toLowerCase();
     const isCrypto = cvr === "00000000";
+
+    if (replaces) await discardUnfinishedSignup(replaces);
+
+    // Better Auth answers a sign-up with a known email as if it worked; say what happened instead.
+    const [sameEmail] = await db
+      .select({ id: userTable.id })
+      .from(userTable)
+      .where(sql`LOWER(${userTable.email}) = ${cleanEmail}`)
+      .limit(1);
+    if (sameEmail) throw new ApiError(409, EMAIL_TAKEN_MESSAGE);
 
     let resolvedCompanyName = companyName;
     if (isCrypto) {
@@ -121,6 +145,8 @@ export async function signupMerchant(req, res, next) {
         })
         .where(eq(userTable.id, userResult.user.id))
         .returning();
+      // No row: the email was registered by a parallel request, so no account was created here.
+      if (!merchantUser) throw new ApiError(409, EMAIL_TAKEN_MESSAGE);
     } catch (linkErr) {
       // e.g. a concurrent signup claimed the same CVR first: don't leave a half-created account behind.
       await db.delete(userTable).where(eq(userTable.id, userResult.user.id)).catch(() => {});
@@ -438,13 +464,7 @@ export async function checkCvrRegistered(req, res, next) {
       );
     }
 
-    const existing = await db
-      .select({ id: userTable.id })
-      .from(userTable)
-      .where(eq(userTable.cvr, cvr))
-      .limit(1);
-
-    const alreadyRegistered = existing.length > 0;
+    const alreadyRegistered = Boolean(await findCvrHolder(cvr));
 
     return res.status(200).json(
       new ApiResponse(
@@ -584,6 +604,16 @@ export async function confirmCvrVerification(req, res, next) {
 export async function adminListUnverifiedMerchants(req, res, next) {
   try {
     return res.status(200).json(new ApiResponse(200, await listUnverifiedMerchants(), "Unverified merchants retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function adminReleaseMerchant(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const result = await adminReleaseMerchantCvr(req.user.id, id);
+    return res.status(200).json(new ApiResponse(200, result, "CVR released so the company can register"));
   } catch (error) {
     next(error);
   }

@@ -1,8 +1,8 @@
-import { and, desc, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
-import { notifications, posRegisters, posDeviceTokens, subscriptions, user, products } from "../db/schema.js";
+import { notifications, posRegisters, posDeviceTokens, shifts, subscriptions, user, products } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { escapeHtml } from "../utils/html.js";
 import { getNotificationDelivery, notificationGroupOf } from "./settings.service.js";
@@ -73,6 +73,10 @@ export async function runNotificationChecks(merchantId, { force = false } = {}) 
     .select({ id: posRegisters.id, name: posRegisters.name, terminalId: posRegisters.terminalId, lastHeartbeatAt: posRegisters.lastHeartbeatAt })
     .from(posRegisters)
     .where(and(eq(posRegisters.merchantId, merchantId), isNotNull(posRegisters.lastHeartbeatAt), lt(posRegisters.lastHeartbeatAt, cutoff)));
+  const openShifts = silent.length
+    ? await db.select({ deviceId: shifts.deviceId }).from(shifts).where(and(eq(shifts.merchantId, merchantId), isNull(shifts.endTime), isNotNull(shifts.deviceId)))
+    : [];
+  const inUse = new Set(openShifts.map((s) => s.deviceId));
   for (const r of silent) {
     // Ignore registers that have been silent for over a week: they are stored away, not failing.
     if (now - r.lastHeartbeatAt.getTime() > 7 * 24 * 60 * 60 * 1000) continue;
@@ -83,7 +87,8 @@ export async function runNotificationChecks(merchantId, { force = false } = {}) 
       title: `Register ${r.name} is offline`,
       body: `No heartbeat from ${r.terminalId} since ${r.lastHeartbeatAt.toISOString()}.`,
       link: "/dashboard/operations",
-      data: { registerId: r.id, name: r.name, terminalId: r.terminalId, lastHeartbeatAt: r.lastHeartbeatAt.toISOString() },
+      // A till switched off at closing time is normal: only one with an open shift is worth an email.
+      data: { registerId: r.id, name: r.name, terminalId: r.terminalId, lastHeartbeatAt: r.lastHeartbeatAt.toISOString(), openShift: inUse.has(r.id) },
       dedupeKey: `register_offline:${r.id}:${r.lastHeartbeatAt.toISOString()}`,
     });
   }
@@ -209,6 +214,7 @@ export async function markAllNotificationsRead(merchantId) {
  */
 function isEmailWorthy(n, emailGroups) {
   if (n.type === "team_access_expired") return true; // who can reach the account is always worth an email
+  if (n.type === "register_offline" && n.data?.openShift === false) return false; // closed for the day
   const group = notificationGroupOf(n.type);
   if (group) return Boolean(emailGroups?.[group]);
   return n.severity === "critical";
@@ -230,8 +236,35 @@ function danishSubject(n) {
     case "invoice_overdue": return `Faktura ${d.invoiceNumber ?? ""} er forfalden`;
     case "low_margin": return `Lav avance: ${d.name ?? ""} (${String(Number(d.margin ?? 0).toFixed(1)).replace(".", ",")} %)`;
     case "team_access_expired": return `Adgangen for ${d.name ?? ""} er udløbet`;
+    case "device_inactive": return `Enheden på ${d.name ?? ""} har ikke været brugt i ${DEVICE_INACTIVE_DAYS} dage`;
     default: return n.title;
   }
+}
+
+/** Danish subject of one email that covers several alerts of the same kind. */
+const DIGEST_SUBJECTS = {
+  low_stock: "varer har lav beholdning",
+  critical_stock: "varer har kritisk lav beholdning",
+  out_of_stock: "varer er udsolgt",
+  low_margin: "varer har lav avance",
+};
+
+function digestEmail(group, companyName) {
+  const title = `${group.length} ${DIGEST_SUBJECTS[group[0].type]}`;
+  const lines = group.slice(0, 50).map(danishSubject);
+  if (group.length > lines.length) lines.push(`… og ${group.length - lines.length} mere`);
+  const url = `${env.CLIENT_URL}${group[0].link || ""}`;
+  return {
+    subject: `StarPay: ${title}`,
+    text: [title, "", ...lines.map((l) => `- ${l}`), "", `Åbn StarPay: ${url}`, "", `(${companyName})`].join("\n"),
+    html: `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e0e0e0; border-radius: 8px;">
+      <h2 style="color:#1a1a1a;margin-top:0;">${escapeHtml(title)}</h2>
+      <ul style="color:#444;">${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
+      <p><a href="${escapeHtml(url)}" style="display:inline-block;background:#2563eb;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;">Åbn StarPay</a></p>
+      <p style="color:#888;font-size:12px;">${escapeHtml(companyName)} · Denne mail er sendt automatisk af StarPay.</p>
+    </div>`,
+  };
 }
 
 function alertEmail(n, companyName) {
@@ -253,7 +286,7 @@ function alertEmail(n, companyName) {
  * set before sending, FOR UPDATE SKIP LOCKED), so several API instances never send duplicates.
  * A failed send is released for the next run; alerts older than 48 hours are never emailed.
  */
-export async function dispatchNotificationEmails({ limit = 50 } = {}) {
+export async function dispatchNotificationEmails({ limit = 300 } = {}) {
   const cutoff = new Date(Date.now() - EMAIL_MAX_AGE_MS);
   const enabled = env.NOTIFICATION_EMAILS && isMailerConfigured();
 
@@ -272,6 +305,7 @@ export async function dispatchNotificationEmails({ limit = 50 } = {}) {
   let skipped = 0;
   let failed = 0;
   const owners = new Map();
+  const batches = new Map(); // merchant + type (for product alerts) -> alerts sent in one email
   for (const row of claimed.rows) {
     const n = { ...row, merchantId: row.merchant_id, createdAt: new Date(row.created_at) };
     if (!enabled || n.createdAt < cutoff) {
@@ -288,14 +322,21 @@ export async function dispatchNotificationEmails({ limit = 50 } = {}) {
       skipped++;
       continue;
     }
+    const key = DIGEST_SUBJECTS[n.type] ? `${n.merchantId}:${n.type}` : n.id;
+    if (!batches.has(key)) batches.set(key, { owner, group: [] });
+    batches.get(key).group.push(n);
+  }
+  for (const { owner, group } of batches.values()) {
+    const company = owner.companyName || owner.name || "";
+    const ids = group.map((n) => n.id);
     try {
-      const result = await sendMail({ to: owner.recipients.join(", "), ...alertEmail(n, owner.companyName || owner.name || "") });
-      if (result?.delivered === false) skipped++;
-      else sent++;
+      const result = await sendMail({ to: owner.recipients.join(", "), ...(group.length > 1 ? digestEmail(group, company) : alertEmail(group[0], company)) });
+      if (result?.delivered === false) skipped += group.length;
+      else sent += group.length;
     } catch (error) {
-      failed++;
-      log("warn", "Alert email failed; will retry on the next run", { notificationId: n.id, ...errorFields(error) });
-      await db.update(notifications).set({ emailedAt: null }).where(eq(notifications.id, n.id));
+      failed += group.length;
+      log("warn", "Alert email failed; will retry on the next run", { notificationIds: ids, ...errorFields(error) });
+      await db.update(notifications).set({ emailedAt: null }).where(inArray(notifications.id, ids));
     }
   }
   return { claimed: claimed.rows.length, sent, skipped, failed };

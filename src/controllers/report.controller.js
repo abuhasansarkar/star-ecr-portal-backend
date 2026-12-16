@@ -75,7 +75,7 @@ function sendCsv(res, csv, filename) {
 export async function handleSalesAnalytics(req, res, next) {
   try {
     const q = query(req);
-    const report = await getSalesAnalytics(req.user.id, q);
+    const report = await getSalesAnalytics(req.user.id, { ...q, allRows: q.format === "csv" });
     if (q.format === "csv") return sendCsv(res, salesAnalyticsCsv(report), `salg-${q.groupBy}-${q.from}-${q.to}.csv`);
     return res.status(200).json(new ApiResponse(200, report, "Sales analytics"));
   } catch (error) {

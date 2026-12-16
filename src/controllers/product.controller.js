@@ -76,7 +76,7 @@ export async function handleBulkUpdateProducts(req, res, next) {
 
 export async function handleUndoProductChange(req, res, next) {
   try {
-    const result = await undoLastChange(req.user.id);
+    const result = await undoLastChange(req.user.id, req.actor?.id ?? req.user.id);
     return res.status(200).json(new ApiResponse(200, result, "Last product change reverted"));
   } catch (error) {
     next(error);

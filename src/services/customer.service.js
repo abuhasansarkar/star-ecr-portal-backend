@@ -1,6 +1,6 @@
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
-import { customers, loyaltyLedger, loyaltySettings, posTransactions, transactionLines } from "../db/schema.js";
+import { configAuditLogs, customers, loyaltyLedger, loyaltySettings, posTransactions, transactionLines } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { recordConfigAudit } from "../utils/audit.js";
 import { oreToDkk } from "../utils/pricing.js";
@@ -267,6 +267,11 @@ export async function exportCustomerData(merchantId, id, actorUserId = merchantI
   };
 }
 
+/** Names of the fields that changed. The audit log never holds the customer's details themselves. */
+function changedFields(before, after) {
+  return ["name", "email", "phone", "notes", "marketingConsent"].filter((k) => (before[k] ?? "") !== (after[k] ?? ""));
+}
+
 export async function updateCustomer(merchantId, id, patch, actorUserId = merchantId) {
   try {
     return await db.transaction(async (tx) => {
@@ -282,7 +287,7 @@ export async function updateCustomer(merchantId, id, patch, actorUserId = mercha
         set.marketingConsentAt = patch.marketingConsent ? new Date() : null;
       }
       const [row] = await tx.update(customers).set(set).where(eq(customers.id, c.id)).returning();
-      await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "customer", entityId: c.id, action: "update", oldValues: serializeCustomer(c), newValues: serializeCustomer(row) });
+      await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "customer", entityId: c.id, action: "update", newValues: { customerNumber: c.customerNumber, changedFields: changedFields(c, row) } });
       return serializeCustomer(row);
     });
   } catch (error) {
@@ -306,6 +311,11 @@ export async function anonymizeCustomer(merchantId, id, actorUserId = merchantId
       .set({ name: ANONYMISED_NAME, email: null, phone: null, notes: "", marketingConsent: false, marketingConsentAt: null, pointsBalance: 0, anonymizedAt: new Date(), updatedAt: new Date() })
       .where(eq(customers.id, c.id))
       .returning();
+    // Entries written before the log stopped holding personal data: keep who and when, drop the details.
+    await tx
+      .update(configAuditLogs)
+      .set({ oldValues: null, newValues: JSON.stringify({ customerNumber: c.customerNumber, erased: true }) })
+      .where(and(eq(configAuditLogs.merchantId, merchantId), eq(configAuditLogs.entityType, "customer"), eq(configAuditLogs.entityId, String(c.id)), eq(configAuditLogs.action, "update")));
     await recordConfigAudit(tx, { merchantId, actorUserId, entityType: "customer", entityId: c.id, action: "anonymize", newValues: { customerNumber: c.customerNumber } });
     return serializeCustomer(row);
   });

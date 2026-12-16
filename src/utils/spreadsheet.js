@@ -172,9 +172,7 @@ function extractExcelCellValue(val) {
     if (Array.isArray(val.richText)) {
       return val.richText.map((part) => part.text ?? "").join("").trim();
     }
-    if ("result" in val) {
-      return val.result === null || val.result === undefined ? "" : String(val.result).trim();
-    }
+    if ("result" in val) return extractExcelCellValue(val.result);
     if ("text" in val) {
       return String(val.text ?? "").trim();
     }
@@ -182,8 +180,13 @@ function extractExcelCellValue(val) {
       return "";
     }
   }
+  // A number cell stays a number: as text, 8.125 would be read as the Danish "8.125" = 8125.
+  if (typeof val === "number") return val;
   return String(val).trim();
 }
+
+/** Money columns of an import row keep number cells as numbers; everything else is text. */
+const NUMERIC_IMPORT_FIELDS = new Set(["salePrice", "purchasePrice"]);
 
 /**
  * Parses flexible boolean spreadsheet values (true/false, 1/0, yes/no, ja/nej).
@@ -214,7 +217,8 @@ export function parseSpreadsheetMoney(raw, defaultValue = undefined) {
   if (parsed === null || parsed < 0 || parsed > MAX_PRICE_DKK) {
     return { valid: false, value: null };
   }
-  return { valid: true, value: parsed };
+  // Whole øre: formulas give values like 0.30000000000000004.
+  return { valid: true, value: Math.round((parsed + Number.EPSILON) * 100) / 100 };
 }
 
 function mapRawTableToRows(indexedMatrix) {
@@ -255,7 +259,9 @@ function mapRawTableToRows(indexedMatrix) {
   return dataRows.map(({ rowNumber, cells }) => {
     const raw = {};
     for (const [field, colIdx] of columnMap.entries()) {
-      raw[field] = cells[colIdx] !== undefined && cells[colIdx] !== null ? String(cells[colIdx]).trim() : "";
+      const cell = cells[colIdx];
+      if (typeof cell === "number" && NUMERIC_IMPORT_FIELDS.has(field)) raw[field] = cell;
+      else raw[field] = cell !== undefined && cell !== null ? String(cell).trim() : "";
     }
     return {
       rowNumber,
@@ -311,7 +317,10 @@ export async function parseProductImportFile({ buffer, originalname }) {
     worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
       const cells = [];
       for (let c = 1; c <= maxCols; c++) {
-        cells.push(extractExcelCellValue(row.getCell(c).value));
+        const cell = row.getCell(c);
+        const value = extractExcelCellValue(cell.value);
+        // A cell formatted as a percentage holds 0.25 for "25%".
+        cells.push(typeof value === "number" && String(cell.numFmt ?? "").includes("%") ? Math.round(value * 1e6) / 1e4 : value);
       }
       indexedMatrix.push({ rowNumber, cells });
     });
@@ -363,7 +372,7 @@ const TEMPLATE_SAMPLE_ROWS = [
     isTaxInclusive: "true",
     isStarred: "true",
     isActive: "true",
-    // Empty sequence = next free number in the category (numbers are unique per category).
+    // Empty sequence = next free number (numbers are unique across all products).
     sequence: "",
   },
   {
@@ -420,11 +429,11 @@ export async function buildProductImportTemplate(format = "xlsx") {
   ];
   guide.getRow(1).font = { bold: true };
   guide.addRows([
-    { col: "barcode", req: "Yes", notes: "Unique barcode / EAN (max 64 chars). Used to match existing products on upsert." },
+    { col: "barcode", req: "Yes", notes: "Unique barcode / EAN (max 20 characters). Used to match existing products when updating." },
     { col: "name", req: "Yes", notes: "Product display name (max 160 chars)." },
     { col: "category", req: "Recommended", notes: "Category name. Missing categories are auto-created if enabled." },
     { col: "salePrice", req: "Yes", notes: "DKK price (supports 45.00 or 45,00)." },
-    { col: "purchasePrice", req: "No", notes: "Cost price in DKK (defaults to 0)." },
+    { col: "purchasePrice", req: "No", notes: "Cost price in DKK (0 for a new product). When updating, an empty or missing column keeps the current value." },
     { col: "tax", req: "No", notes: "Tax code (e.g. MOMS25), name, or percentage (e.g. 25). Defaults to 25% VAT." },
     { col: "revenueAccount", req: "No", notes: "Chart of accounts code (e.g. 1010) or name." },
     { col: "isTaxInclusive", req: "No", notes: "true/false, yes/no, 1/0, ja/nej (defaults to true)." },
@@ -500,7 +509,8 @@ export async function buildProductExportFile(
     const bodyLines = rows.map((row) =>
       EXPORT_COLUMNS.map((c) => {
         const val = row[c.key];
-        if (typeof val === "number") return String(val);
+        // Semicolon files are for Danish Excel, which expects a decimal comma.
+        if (typeof val === "number") return sep === ";" ? String(val).replace(".", ",") : String(val);
         return escapeCsvCell(val);
       }).join(sep)
     );

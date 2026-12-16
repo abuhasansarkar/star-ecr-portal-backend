@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import { cvrVerifications, user } from "../db/schema.js";
@@ -15,6 +15,52 @@ const RESEND_COOLDOWN_SECONDS = 60;
 
 function hashCode(code) {
   return crypto.createHmac("sha256", env.BETTER_AUTH_SECRET).update(String(code)).digest("hex");
+}
+
+/** An account that never confirmed its email may hold on to a CVR number for this long. */
+const ABANDONED_SIGNUP_HOURS = 24;
+
+/**
+ * The account that has claimed `cvr`, or null. A sign-up whose email was never confirmed and that is
+ * more than a day old does not count: anyone can type somebody else's CVR, and it must not keep the
+ * real company out. With `releaseAbandoned` that claim is also removed.
+ */
+export async function findCvrHolder(cvr, { excludeUserId = null, releaseAbandoned = false } = {}) {
+  const [holder] = await db
+    .select({ id: user.id, emailVerified: user.emailVerified, cvrVerifiedAt: user.cvrVerifiedAt, createdAt: user.createdAt })
+    .from(user)
+    .where(excludeUserId ? and(eq(user.cvr, cvr), ne(user.id, excludeUserId)) : eq(user.cvr, cvr))
+    .limit(1);
+  if (!holder) return null;
+  const abandoned =
+    !holder.emailVerified && !holder.cvrVerifiedAt && Date.now() - new Date(holder.createdAt).getTime() > ABANDONED_SIGNUP_HOURS * 3_600_000;
+  if (!abandoned) return holder;
+  if (releaseAbandoned) await releaseCvr(holder.id, cvr, { reason: "email never confirmed" });
+  return null;
+}
+
+async function releaseCvr(userId, cvr, { reason, actorUserId = userId }) {
+  return db.transaction(async (tx) => {
+    const [released] = await tx
+      .update(user)
+      .set({ cvr: null, cvrVerificationMethod: null, updatedAt: new Date() })
+      .where(and(eq(user.id, userId), eq(user.cvr, cvr), isNull(user.cvrVerifiedAt)))
+      .returning({ id: user.id });
+    if (!released) return false;
+    await recordConfigAudit(tx, { merchantId: userId, actorUserId, entityType: "cvr_ownership", entityId: cvr, action: "release", oldValues: { cvr }, newValues: { reason } });
+    return true;
+  });
+}
+
+/** Admin: takes an unproven CVR away from an account, e.g. when the real company asks for it. */
+export async function adminReleaseMerchantCvr(adminUserId, merchantId) {
+  const merchant = await loadMerchant(merchantId);
+  if (!merchant.cvr) throw new ApiError(400, "This account has no CVR linked yet.");
+  if (merchant.cvrVerifiedAt) throw new ApiError(409, "This account has proven that it owns the company, so the CVR cannot be released.");
+  if (!(await releaseCvr(merchantId, merchant.cvr, { reason: "released by StarPay", actorUserId: adminUserId }))) {
+    throw new ApiError(409, "The CVR could not be released. Reload the list and try again.");
+  }
+  return { released: true, cvr: merchant.cvr };
 }
 
 async function loadMerchant(userId) {
@@ -107,16 +153,19 @@ export async function verifyCvrOwnershipCode(userId, code) {
     .limit(1);
   if (!pending || pending.cvr !== merchant.cvr) throw new ApiError(400, "No active verification code. Request a new one.");
   if (new Date(pending.expiresAt).getTime() < Date.now()) throw new ApiError(400, "The code has expired. Request a new one.");
-  if (pending.attempts >= MAX_ATTEMPTS) throw new ApiError(429, "Too many wrong attempts. Request a new code.");
+  // Count the attempt before looking at the code, in one statement: many guesses sent at the same time
+  // can then never get more than MAX_ATTEMPTS tries between them.
+  const [counted] = await db
+    .update(cvrVerifications)
+    .set({ attempts: sql`${cvrVerifications.attempts} + 1` })
+    .where(and(eq(cvrVerifications.id, pending.id), isNull(cvrVerifications.consumedAt), lt(cvrVerifications.attempts, MAX_ATTEMPTS)))
+    .returning({ attempts: cvrVerifications.attempts });
+  if (!counted) throw new ApiError(429, "Too many wrong attempts. Request a new code.");
 
   const expected = Buffer.from(pending.codeHash, "hex");
   const actual = Buffer.from(hashCode(String(code).trim()), "hex");
   if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
-    await db
-      .update(cvrVerifications)
-      .set({ attempts: sql`${cvrVerifications.attempts} + 1` })
-      .where(eq(cvrVerifications.id, pending.id));
-    const left = MAX_ATTEMPTS - pending.attempts - 1;
+    const left = MAX_ATTEMPTS - counted.attempts;
     throw new ApiError(400, left > 0 ? `Wrong code. ${left} attempt(s) left.` : "Wrong code. Request a new one.");
   }
 

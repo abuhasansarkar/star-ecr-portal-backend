@@ -36,7 +36,9 @@ services:
     container_name: starpay-backend
     restart: unless-stopped
     ports:
-      - "5000:5000"
+      # Only reachable from this machine: put a reverse proxy with https (Nginx, Caddy) in front.
+      # Set API_BIND=0.0.0.0 in .env if the proxy or the tills reach the API over the local network.
+      - "${API_BIND:-127.0.0.1}:5000:5000"
     env_file:
       - .env
     environment:
@@ -46,6 +48,10 @@ services:
       SAFT_STORAGE_DIR: /app/storage/saft-exports
     volumes:
       - starpay_saft_exports:/app/storage/saft-exports
+      # SAF-T signing certificate and key (read-only). Put the two PEM files in this folder on the server
+      # and set SAFT_SIGNING_KEY_PATH=/run/saft-signing/saft-key.pem and
+      # SAFT_SIGNING_CERT_PATH=/run/saft-signing/saft-cert.pem in .env.
+      - ${SAFT_SIGNING_DIR:-./storage/saft-signing}:/run/saft-signing:ro
     logging:
       driver: json-file
       options:

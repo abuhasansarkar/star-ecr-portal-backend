@@ -147,6 +147,15 @@ export async function pairDevice({ code, terminalId, serialNumber = null, model 
   const normalized = normalizePairingCode(code);
   if (normalized.length !== 8) throw new ApiError(400, "Enter the 8-character pairing code shown in the portal.");
 
+  // Several codes can be open at once, so the plan is checked again when one adds a new register.
+  const [open] = await db
+    .select({ merchantId: posPairingCodes.merchantId, registerId: posRegisters.id })
+    .from(posPairingCodes)
+    .leftJoin(posRegisters, and(eq(posRegisters.merchantId, posPairingCodes.merchantId), eq(posRegisters.terminalId, terminalId)))
+    .where(and(eq(posPairingCodes.codeHash, hmac(normalized)), isNull(posPairingCodes.consumedAt), gt(posPairingCodes.expiresAt, new Date())))
+    .limit(1);
+  if (open && !open.registerId) await assertWithinPlanLimit(open.merchantId, "registers");
+
   return db.transaction(async (tx) => {
     // Consume atomically so two devices racing with the same code cannot both pair.
     const [pairing] = await tx

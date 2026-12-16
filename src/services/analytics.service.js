@@ -66,14 +66,18 @@ const GROUPS = {
   }),
 };
 
+const SCREEN_ROW_LIMIT = 500;
+
 /**
  * Sales grouped by product, category, day, hour of day, staff member, branch or payment method.
  * Live receipts only (training excluded). Refunds count negative, so figures are net of returns.
+ * Groups of whole receipts (not products) also show sales and refunds apart.
  */
-export async function getSalesAnalytics(merchantId, { from, to, groupBy = "product", timeZone = DEFAULT_TZ }) {
+export async function getSalesAnalytics(merchantId, { from, to, groupBy = "product", timeZone = DEFAULT_TZ, allRows = false }) {
   const period = periodFilter(from, to, timeZone);
   const base = sql`t.merchant_id = ${merchantId} AND NOT t.is_training AND ${period}`;
   let rows;
+  let rowCount = null;
 
   if (groupBy === "payment") {
     const result = await db.execute(sql`
@@ -111,6 +115,10 @@ export async function getSalesAnalytics(merchantId, { from, to, groupBy = "produ
           COALESCE(SUM(l.line_vat_ore), 0)::bigint AS vat,
           COALESCE(SUM(l.line_gross_ore), 0)::bigint AS gross`
       : sql`NULL::bigint AS quantity_milli,
+          COUNT(*) FILTER (WHERE t.original_transaction_id IS NULL)::int AS sale_count,
+          COUNT(*) FILTER (WHERE t.original_transaction_id IS NOT NULL)::int AS refund_count,
+          COALESCE(SUM(t.gross_amount_ore) FILTER (WHERE t.original_transaction_id IS NULL), 0)::bigint AS sale_gross,
+          COALESCE(SUM(t.gross_amount_ore) FILTER (WHERE t.original_transaction_id IS NOT NULL), 0)::bigint AS refund_gross,
           COALESCE(SUM(t.net_amount_ore), 0)::bigint AS net,
           COALESCE(SUM(t.total_vat_amount_ore), 0)::bigint AS vat,
           COALESCE(SUM(t.gross_amount_ore), 0)::bigint AS gross`;
@@ -121,13 +129,16 @@ export async function getSalesAnalytics(merchantId, { from, to, groupBy = "produ
       FROM ${def.from}
       WHERE ${base}
       GROUP BY 1
-      ORDER BY ${def.order}
-      LIMIT 500`);
-    rows = result.rows.map((r) => ({
+      ORDER BY ${def.order}`);
+    rowCount = result.rows.length;
+    // The screen shows the largest groups; the CSV file always has every row.
+    rows = (allRows ? result.rows : result.rows.slice(0, SCREEN_ROW_LIMIT)).map((r) => ({
       key: r.key,
       label: r.label,
       transactionCount: r.transaction_count,
-      ...(def.lineLevel ? { quantity: Number(r.quantity_milli) / 1000 } : {}),
+      ...(def.lineLevel
+        ? { quantity: Number(r.quantity_milli) / 1000 }
+        : { saleCount: r.sale_count, refundCount: r.refund_count, saleAmount: ore(r.sale_gross), refundAmount: ore(r.refund_gross) }),
       netAmount: ore(r.net),
       vatAmount: ore(r.vat),
       grossAmount: ore(r.gross),
@@ -149,6 +160,8 @@ export async function getSalesAnalytics(merchantId, { from, to, groupBy = "produ
     groupBy,
     period: { from, to, timeZone },
     rows,
+    /** All groups in the period; larger than rows.length when the list was shortened. */
+    rowCount: rowCount ?? rows.length,
     totals: {
       saleCount,
       refundCount: t.refund_count,

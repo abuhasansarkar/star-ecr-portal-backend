@@ -26,9 +26,9 @@ export function parseMoneyInputToDkk(value) {
     trimmed = trimmed.replace(/\./g, "").replace(",", ".");
   } else if (trimmed.includes(",")) {
     trimmed = trimmed.replace(",", ".");
-  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(trimmed)) {
+  } else if (/^-?[1-9]\d{0,2}(\.\d{3})+$/.test(trimmed)) {
     // Danish thousands separators without decimals: "1.000" = 1000, "12.500.000" = 12500000.
-    // (Amounts never carry exactly three decimals, so this is unambiguous for money input.)
+    // "0.250" starts with a zero, so it can only be a decimal number (a quarter).
     trimmed = trimmed.replace(/\./g, "");
   }
 

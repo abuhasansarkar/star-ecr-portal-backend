@@ -47,6 +47,19 @@ const staffPinField = z
 export const ecrIdParamSchema = z.object({ params: uuidParam });
 
 // Branches
+const timeZoneField = z
+  .string()
+  .trim()
+  .max(50)
+  .refine((tz) => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: tz });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Unknown time zone. Use a name such as Europe/Copenhagen.");
+
 export const createBranchSchema = z.object({
   body: z.object({
     name: z.string().trim().min(1, "Branch name is required").max(100),
@@ -54,7 +67,7 @@ export const createBranchSchema = z.object({
     addressPostal: z.string().trim().max(200).optional(),
     addressCity: z.string().trim().max(200).optional(),
     phone: z.string().trim().max(20).optional(),
-    timeZone: z.string().trim().max(50).optional(),
+    timeZone: timeZoneField.optional(),
     active: z.boolean().optional().default(true),
   }),
 });
@@ -68,7 +81,7 @@ export const updateBranchSchema = z.object({
       addressPostal: z.string().trim().max(200).nullable().optional(),
       addressCity: z.string().trim().max(200).nullable().optional(),
       phone: z.string().trim().max(20).nullable().optional(),
-      timeZone: z.string().trim().max(50).optional(),
+      timeZone: timeZoneField.optional(),
       active: z.boolean().optional(),
     })
     .refine((d) => Object.keys(d).length > 0, "At least one branch field is required"),
@@ -270,6 +283,8 @@ export const refundTransactionSchema = z.object({
       staffUserId: z.string().uuid().nullable().optional(),
       shiftId: z.string().uuid().nullable().optional(),
       staffSessionId: z.string().uuid().nullable().optional(),
+      /** Idempotency key: the same key never pays a refund out twice (or send an Idempotency-Key header). */
+      clientTransactionId: z.string().trim().min(8).max(64).optional(),
       reason: z.string().trim().max(250).optional(),
       /** Partial refund: lines of the original receipt and how many units of each. Omit to refund everything left. */
       lines: z
@@ -321,8 +336,9 @@ export const createSaftExportSchema = z.object({
     branchId: z.string().uuid().nullable().optional(),
     deviceId: z.string().uuid().nullable().optional(),
     exportType: z.enum(["PERIODIC", "ANNUAL", "AUDIT"]).optional().default("PERIODIC"),
-    periodStart: z.string().datetime(),
-    periodEnd: z.string().datetime(),
+    // A date (2026-12-01) means that whole day in Danish time; an exact time is used as given.
+    periodStart: z.union([z.iso.date(), z.string().datetime()]),
+    periodEnd: z.union([z.iso.date(), z.string().datetime()]),
   }),
 });
 

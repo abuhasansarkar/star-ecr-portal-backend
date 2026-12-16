@@ -10,6 +10,7 @@
  * still reproduce the signed string.
  */
 import fs from "fs/promises";
+import { endOfLocalDay, startOfLocalDay } from "../utils/localDate.js";
 import { existsSync } from "fs";
 import path from "path";
 import crypto from "crypto";
@@ -322,6 +323,15 @@ function groupBy(rows, keyOf) {
   return map;
 }
 
+/** Runs a lookup in portions: PostgreSQL accepts at most 65,535 parameters in one query. */
+async function inChunks(ids, load, size = 5000) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += size) {
+    for (const row of await load(ids.slice(i, i + size))) out.push(row);
+  }
+  return out;
+}
+
 async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
   const conditions = [
     eq(posTransactions.merchantId, merchantId),
@@ -369,17 +379,16 @@ async function loadExportData(merchantId, { branchId, deviceId, start, end }) {
   const txIds = txs.map((t) => t.id);
   const [allLines, allPayments] = txIds.length
     ? await Promise.all([
-        db.select().from(transactionLines).where(inArray(transactionLines.transactionId, txIds)).orderBy(asc(transactionLines.sequenceNo)),
-        db.select().from(transactionPayments).where(inArray(transactionPayments.transactionId, txIds)),
+        inChunks(txIds, (ids) => db.select().from(transactionLines).where(inArray(transactionLines.transactionId, ids)).orderBy(asc(transactionLines.sequenceNo))),
+        inChunks(txIds, (ids) => db.select().from(transactionPayments).where(inArray(transactionPayments.transactionId, ids))),
       ])
     : [[], []];
 
   const productIds = [...new Set(allLines.map((l) => l.productId).filter(Boolean))];
   const productRows = productIds.length
-    ? await db
-        .select({ id: products.id, categoryId: products.categoryId, createdAt: products.createdAt })
-        .from(products)
-        .where(inArray(products.id, productIds))
+    ? await inChunks(productIds, (ids) =>
+        db.select({ id: products.id, categoryId: products.categoryId, createdAt: products.createdAt }).from(products).where(inArray(products.id, ids))
+      )
     : [];
 
   // Z-reports taken in the period, for the registers this export covers.
@@ -1104,8 +1113,9 @@ async function exportFilename(cvr, generatedAt) {
 export async function generateSaftExport(merchantId, { branchId = null, deviceId = null, exportType = "PERIODIC", periodStart, periodEnd }, actorUserId) {
   await assertMerchantRefsOwned(db, merchantId, { branchId, deviceId });
 
-  const start = new Date(periodStart);
-  const end = new Date(periodEnd);
+  const isDay = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+  const start = isDay(periodStart) ? startOfLocalDay(periodStart) : new Date(periodStart);
+  const end = isDay(periodEnd) ? endOfLocalDay(periodEnd) : new Date(periodEnd);
   if (start >= end) {
     throw new ApiError(400, "periodStart must be earlier than periodEnd.");
   }

@@ -58,14 +58,17 @@ const STAFF_SESSION_REQUIRED = [
   ["POST", new RegExp(`^/customers/${UUID}/points$`)],
 ];
 
+/** Express also routes "/transactions/", so every rule below must see the path without trailing slashes. */
+function normalizeDevicePath(path) {
+  return path.length > 1 ? path.replace(/\/+$/, "") || "/" : path;
+}
+
 function needsStaffSession(method, path) {
-  const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
-  return STAFF_SESSION_REQUIRED.some(([m, re]) => m === method && re.test(normalized));
+  return STAFF_SESSION_REQUIRED.some(([m, re]) => m === method && re.test(normalizeDevicePath(path)));
 }
 
 function isAllowedForDevice(method, path) {
-  const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
-  return DEVICE_ALLOWLIST.some(([m, re]) => m === method && re.test(normalized));
+  return DEVICE_ALLOWLIST.some(([m, re]) => m === method && re.test(normalizeDevicePath(path)));
 }
 
 function overrideQuery(req, values) {
@@ -80,13 +83,15 @@ function overrideQuery(req, values) {
 
 /** Pins every device request to the device's own register, whatever the client sent. */
 function bindToRegister(req) {
-  const { registerId, terminalId } = req.device;
-  const path = req.path;
+  const { registerId, terminalId, branchId } = req.device;
+  const path = normalizeDevicePath(req.path);
   if (req.method === "POST" && req.body && typeof req.body === "object") {
     if (/^\/registers\/heartbeat$/.test(path)) req.body.terminalId = terminalId;
     if (/^\/(transactions(\/[^/]+\/refund)?|staff\/sessions\/login|shifts\/open|reports\/z|payments\/intents)$/.test(path)) {
       req.body.deviceId = registerId;
     }
+    // A till opens shifts in its own branch only.
+    if (path === "/shifts/open" && branchId) req.body.branchId = branchId;
   }
   if (req.method === "GET" && /^\/reports\/x$/.test(path)) overrideQuery(req, { deviceId: registerId });
 }

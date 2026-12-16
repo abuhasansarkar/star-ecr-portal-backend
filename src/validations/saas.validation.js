@@ -98,8 +98,9 @@ const phone = z
 
 const customerFields = {
   name: z.string().trim().min(1, "Name is required").max(120),
-  email: z.union([email, z.literal("")]).nullable().optional().transform((v) => v || null),
-  phone: z.union([phone, z.literal("")]).nullable().optional().transform((v) => v || null),
+  // Left out = unchanged, empty = cleared.
+  email: z.union([email, z.literal("")]).nullable().optional().transform((v) => (v === undefined ? undefined : v || null)),
+  phone: z.union([phone, z.literal("")]).nullable().optional().transform((v) => (v === undefined ? undefined : v || null)),
   notes: z.string().trim().max(1000).optional(),
   marketingConsent: z.boolean().optional(),
 };
@@ -119,7 +120,7 @@ export const updateCustomerSchema = z.object({
   params: id,
   body: z
     .object({ ...customerFields, name: customerFields.name.optional() })
-    .refine((b) => Object.keys(b).length > 0, "Nothing to change."),
+    .refine((b) => Object.values(b).some((v) => v !== undefined), "Nothing to change."),
 });
 
 export const customerIdSchema = z.object({ params: id });

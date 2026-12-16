@@ -145,7 +145,7 @@ export async function handleStaffLogin(req, res, next) {
 
 export async function handleStaffLogout(req, res, next) {
   try {
-    const result = await logoutStaffSession(req.user.id, req.body.sessionId, { source: req.device ? "till" : "portal" });
+    const result = await logoutStaffSession(req.user.id, req.body.sessionId, { source: req.device ? "till" : "portal", deviceId: req.device?.registerId ?? null });
     return res.status(200).json(new ApiResponse(200, result, "POS staff session ended"));
   } catch (error) {
     next(error);
@@ -240,17 +240,22 @@ export async function handleGetTransaction(req, res, next) {
   }
 }
 
+/** The request body with its idempotency key, which may come in the body or in the Idempotency-Key header. */
+function withIdempotencyKey(req) {
+  const headerKey = req.get("Idempotency-Key")?.trim();
+  const body = req.body ?? {};
+  if (headerKey && headerKey.length > 64) {
+    throw new ApiError(400, "Idempotency-Key must be at most 64 characters.");
+  }
+  if (headerKey && body.clientTransactionId && headerKey !== body.clientTransactionId) {
+    throw new ApiError(400, "Idempotency-Key header and clientTransactionId must match when both are sent.");
+  }
+  return { ...body, clientTransactionId: body.clientTransactionId || headerKey || undefined };
+}
+
 export async function handleCreateTransaction(req, res, next) {
   try {
-    const headerKey = req.get("Idempotency-Key")?.trim();
-    if (headerKey && headerKey.length > 64) {
-      throw new ApiError(400, "Idempotency-Key must be at most 64 characters.");
-    }
-    if (headerKey && req.body.clientTransactionId && headerKey !== req.body.clientTransactionId) {
-      throw new ApiError(400, "Idempotency-Key header and clientTransactionId must match when both are sent.");
-    }
-    const payload = { ...req.body, clientTransactionId: req.body.clientTransactionId || headerKey || undefined };
-    const { idempotentReplay, ...item } = await createPosTransaction(req.user.id, payload);
+    const { idempotentReplay, ...item } = await createPosTransaction(req.user.id, withIdempotencyKey(req), { fromTill: Boolean(req.device) });
     if (idempotentReplay) {
       return res
         .status(200)
@@ -271,7 +276,12 @@ export async function handleCreateTransaction(req, res, next) {
 export async function handleRefundTransaction(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
-    const item = await refundPosTransaction(req.user.id, id, req.body);
+    const { idempotentReplay, ...item } = await refundPosTransaction(req.user.id, id, withIdempotencyKey(req));
+    if (idempotentReplay) {
+      return res
+        .status(200)
+        .json(new ApiResponse(200, { ...item, idempotentReplay: true }, "Refund already recorded for this idempotency key (nothing was paid out twice)"));
+    }
     return res.status(201).json(new ApiResponse(201, item, "Refund recorded successfully"));
   } catch (error) {
     next(error);

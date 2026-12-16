@@ -2,6 +2,7 @@ import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
 import { syncAllSubscriptions } from "../services/billing.service.js";
+import { releaseOrphanedCardPayments } from "../services/payment.service.js";
 import { createNotification, dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
 import { teamMembers, user } from "../db/schema.js";
 import { errorFields, log } from "../utils/logger.js";
@@ -66,6 +67,10 @@ export async function runJobsOnce() {
     if (!rows[0].locked) return { skipped: "another instance is running the jobs" };
     try {
       const subscriptions = await syncAllSubscriptions();
+      const cardPayments = await releaseOrphanedCardPayments().catch((error) => {
+        log("warn", "Releasing unused card payments failed", errorFields(error));
+        return { failed: true };
+      });
       const merchants = await merchantsToCheck();
       let checkFailures = 0;
       for (const merchantId of merchants) {
@@ -76,7 +81,7 @@ export async function runJobsOnce() {
       }
       const expiredCheck = await checkExpiredTeamMembers();
       const emails = await dispatchNotificationEmails();
-      return { subscriptions, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, emails };
+      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, emails };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [JOBS_LOCK_KEY]);
     }
@@ -101,7 +106,7 @@ export function startScheduler() {
     const started = Date.now();
     running = runJobsOnce()
       .then((summary) => {
-        const busy = summary.skipped || summary.subscriptions?.checked || summary.emails?.claimed || summary.notificationChecks?.merchants;
+        const busy = summary.skipped || summary.subscriptions?.checked || summary.cardPayments?.checked || summary.emails?.claimed || summary.notificationChecks?.merchants;
         if (busy) log("info", "Background jobs finished", { ms: Date.now() - started, ...summary });
       })
       .catch((error) => log("error", "Background jobs failed", errorFields(error)))

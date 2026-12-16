@@ -24,7 +24,10 @@ export async function requireAuth(req, res, next) {
     session = await auth.api.getSession({ headers: req.headers });
     if (session?.user?.role === "team") membership = await resolveTeamMembership(session.user.id);
   } catch (error) {
-    return next(new ApiError(401, error.message || "Invalid or expired session"));
+    // Only a refused session means "sign in again". A database hiccup must not sign the user out.
+    const status = Number(error?.statusCode ?? error?.status);
+    if (status >= 400 && status < 500) return next(new ApiError(401, error.message || "Invalid or expired session"));
+    return next(error);
   }
 
   if (!session || !session.user) {
@@ -44,7 +47,8 @@ export async function requireAuth(req, res, next) {
     if (membership.accessExpiresAt && new Date(membership.accessExpiresAt).getTime() <= Date.now()) {
       return next(new ApiError(403, "Your access to this company has expired. Contact the account owner."));
     }
-    const path = req.originalUrl.split("?")[0].replace(/^\/api\/v1/, "") || "/";
+    // Express matches the mount path case-insensitively, so "/API/V1/billing" must be stripped too.
+    const path = req.originalUrl.split("?")[0].replace(/^\/api\/v1/i, "") || "/";
     let teamTwoFactorRequired = false;
     if (!session.user.twoFactorEnabled) {
       try {

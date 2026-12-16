@@ -17,6 +17,8 @@ import {
   updateRegister,
   deleteRegister,
 } from "../services/register.service.js";
+import { env } from "../config/env.js";
+import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 
 // Categories
@@ -151,6 +153,10 @@ export async function handleGetRegisterSyncStatus(req, res, next) {
 
 export async function handleRegisterHeartbeat(req, res, next) {
   try {
+    // Only the till itself can say that it is online. The portal may send one while developing.
+    if (env.NODE_ENV === "production" && !req.device) {
+      throw new ApiError(403, "Only a paired register can report its status. Add registers under Devices.");
+    }
     const register = await recordRegisterHeartbeat(req.user.id, req.body);
     return res.status(200).json(new ApiResponse(200, register, "Register heartbeat recorded"));
   } catch (error) {

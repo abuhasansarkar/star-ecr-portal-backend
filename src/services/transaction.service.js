@@ -211,7 +211,24 @@ async function expandLinkedLines(tx, merchantId, requestLines) {
   return out;
 }
 
-export async function createPosTransaction(merchantId, payload) {
+/**
+ * A repeated idempotency key must carry the same sale. Otherwise the till would be told "already
+ * recorded" for goods that were never recorded.
+ */
+async function assertSameSale(tx, existingTx, payload) {
+  const conflict = () => new ApiError(409, "This idempotency key was already used for a different sale. Use a new key for each sale.");
+  if (existingTx.originalTransactionId) throw conflict();
+  const stored = await tx
+    .select({ productId: transactionLines.productId, quantityMilli: transactionLines.quantityMilli, parentLineId: transactionLines.parentLineId })
+    .from(transactionLines)
+    .where(eq(transactionLines.transactionId, existingTx.id));
+  const key = (productId, milli) => `${productId ?? "-"}:${milli}`;
+  const own = stored.filter((l) => !l.parentLineId).map((l) => key(l.productId, l.quantityMilli)).sort();
+  const sent = payload.lines.filter((l) => l.linkedFromLineNo === undefined).map((l) => key(l.productId, Math.round(l.quantity * 1000))).sort();
+  if (own.join("|") !== sent.join("|")) throw conflict();
+}
+
+export async function createPosTransaction(merchantId, payload, { fromTill = false } = {}) {
   await ensureDefaultPaymentMethods(merchantId);
 
   return db.transaction(async (tx) => {
@@ -230,6 +247,7 @@ export async function createPosTransaction(merchantId, payload) {
         )
         .limit(1);
       if (existingTx) {
+        await assertSameSale(tx, existingTx, payload);
         return { ...(await loadTransactionDetail(tx, existingTx)), idempotentReplay: true };
       }
     }
@@ -254,12 +272,6 @@ export async function createPosTransaction(merchantId, payload) {
 
     if (payload.staffUserId) {
       await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "sale");
-      const hasDiscountOrOverride = payload.lines.some(
-        (l) => (l.discount ?? 0) > 0 || (Boolean(l.productId) && l.unitPrice !== undefined)
-      );
-      if (hasDiscountOrOverride) {
-        await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "discount");
-      }
     }
 
     const saleLines = await expandLinkedLines(tx, merchantId, payload.lines);
@@ -271,6 +283,17 @@ export async function createPosTransaction(merchantId, payload) {
         .from(products)
         .where(and(eq(products.merchantId, merchantId), inArray(products.id, productIds)));
       for (const p of dbProducts) productMap.set(p.id, p);
+    }
+    if (payload.staffUserId) {
+      // A till may send the catalog price along with the product; only another price is an override.
+      const hasDiscountOrOverride = payload.lines.some((l) => {
+        if ((l.discount ?? 0) > 0) return true;
+        const product = l.productId ? productMap.get(l.productId) : null;
+        return Boolean(product && l.unitPrice !== undefined && dkkToOre(l.unitPrice) !== product.salePriceOre);
+      });
+      if (hasDiscountOrOverride) {
+        await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "discount");
+      }
     }
     // Auto-added products that were deleted or switched off since the link was made are skipped.
     const lines = saleLines.filter((l) => {
@@ -302,6 +325,10 @@ export async function createPosTransaction(merchantId, payload) {
       const dbProduct = line.productId ? productMap.get(line.productId) : null;
       if (line.productId && !dbProduct) {
         throw new ApiError(404, `Product ${line.productId} not found for this merchant.`);
+      }
+      // A till that was offline may still sell a product paused in the meantime; the portal may not.
+      if (!fromTill && dbProduct && (dbProduct.deletedAt || !dbProduct.isActive)) {
+        throw new ApiError(409, `"${dbProduct.name}" is paused and cannot be sold. Activate it under Products first.`);
       }
 
       if (dbProduct && (line.vatRate !== undefined || line.isTaxInclusive !== undefined)) {
@@ -392,6 +419,9 @@ export async function createPosTransaction(merchantId, payload) {
       if (!method) {
         throw new ApiError(400, "Valid paymentMethodId or paymentMethodCode is required.");
       }
+      if (!method.isActive) {
+        throw new ApiError(409, `The payment method "${method.description || method.code}" is switched off.`);
+      }
 
       const currency = (p.currency || env.DEFAULT_CURRENCY).trim().toUpperCase();
       if (currency !== env.DEFAULT_CURRENCY) {
@@ -453,6 +483,13 @@ export async function createPosTransaction(merchantId, payload) {
     }
 
     if (totalTenderedOre > amountDueOre) {
+      // Change is paid from the drawer, so it can only come out of cash that was handed over.
+      const cashTenderedOre = computedPayments
+        .filter((p) => methodById.get(p.paymentMethodId)?.isDigital === false)
+        .reduce((sum, p) => sum + p.amountOre, 0);
+      if (totalTenderedOre - amountDueOre > cashTenderedOre) {
+        throw new ApiError(400, `Only cash can be overpaid. Charge exactly ${oreToDkk(amountDueOre - cashTenderedOre)} DKK with the other payment method.`);
+      }
       const cashMethod = methodByCode.get("CASH") || merchantMethods.find((m) => !m.isDigital);
       if (!cashMethod) {
         throw new ApiError(400, "Cannot return cash change without an active non-digital cash payment method.");
@@ -564,6 +601,22 @@ export async function createPosTransaction(merchantId, payload) {
 
 export async function refundPosTransaction(merchantId, transactionId, payload = {}) {
   return db.transaction(async (tx) => {
+    if (payload.clientTransactionId) {
+      // Same lock as sales, so two copies of one refund request are handled one after the other.
+      await lockMerchantReceipts(tx, merchantId);
+      const [done] = await tx
+        .select()
+        .from(posTransactions)
+        .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.clientTransactionId, payload.clientTransactionId)))
+        .limit(1);
+      if (done) {
+        if (done.originalTransactionId !== transactionId) {
+          throw new ApiError(409, "This idempotency key was already used for another receipt. Use a new key for each refund.");
+        }
+        return { ...(await loadTransactionDetail(tx, done)), idempotentReplay: true };
+      }
+    }
+
     await assertMerchantRefsOwned(tx, merchantId, {
       branchId: payload.branchId,
       deviceId: payload.deviceId,
@@ -649,6 +702,15 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
 
     const receiptNumber = await nextReceiptNumber(tx, merchantId);
 
+    // The refund belongs to whoever makes it. Without a staff member it is the merchant's own, never
+    // the cashier who made the sale; and a closed shift's cash count must not change afterwards.
+    const refundStaffUserId = payload.staffUserId ?? null;
+    let refundShiftId = payload.shiftId ?? null;
+    if (!refundShiftId && orig.shiftId) {
+      const [saleShift] = await tx.select({ endTime: shifts.endTime }).from(shifts).where(eq(shifts.id, orig.shiftId)).limit(1);
+      if (saleShift && !saleShift.endTime) refundShiftId = orig.shiftId;
+    }
+
     const refundId = crypto.randomUUID();
     const refundDatetime = new Date();
     const refundSaftColumns = await signPosTransaction(tx, merchantId, {
@@ -656,7 +718,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
       receiptNumber,
       isTraining: orig.isTraining,
       transactionDatetime: refundDatetime,
-      staffUserId: payload.staffUserId ?? orig.staffUserId,
+      staffUserId: refundStaffUserId,
       deviceId: payload.deviceId ?? orig.deviceId,
       grossAmountOre: plan.grossOre,
       netAmountOre: plan.netOre,
@@ -672,9 +734,10 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         merchantId,
         branchId: payload.branchId ?? orig.branchId,
         deviceId: payload.deviceId ?? orig.deviceId,
-        staffUserId: payload.staffUserId ?? orig.staffUserId,
-        shiftId: payload.shiftId ?? orig.shiftId,
-        staffSessionId: payload.staffSessionId ?? orig.staffSessionId,
+        staffUserId: refundStaffUserId,
+        shiftId: refundShiftId,
+        staffSessionId: payload.staffSessionId ?? null,
+        clientTransactionId: payload.clientTransactionId ?? null,
         receiptNumber,
         netAmountOre: plan.netOre,
         totalVatAmountOre: plan.vatOre,
@@ -735,16 +798,32 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
     const cardRefunds = [];
     const saleIntents = await loadSaleIntents(tx, orig.id);
     if (saleIntents.length) {
+      const settled = [];
       for (const p of plan.payments) {
-        if (p.isChange || p.amountOre >= 0) continue;
-        const candidates = saleIntents
-          .filter((i) => i.paymentMethodId === p.paymentMethodId && (!isFullMirror || i.providerReference === p.externalReference))
-          .sort((a, b) => b.amountOre - b.refundedOre - (a.amountOre - a.refundedOre));
-        if (!candidates.length) continue;
-        const refundIntent = await refundToCard(tx, merchantId, { original: candidates[0], amountOre: -p.amountOre, transactionId: refundTx.id });
-        p.externalReference = refundIntent.providerReference;
-        cardRefunds.push({ provider: refundIntent.provider, reference: refundIntent.providerReference, amount: oreToDkk(refundIntent.amountOre) });
+        const candidates =
+          p.isChange || p.amountOre >= 0
+            ? []
+            : saleIntents
+                .filter((i) => i.paymentMethodId === p.paymentMethodId && (!isFullMirror || i.providerReference === p.externalReference))
+                .sort((a, b) => b.amountOre - b.refundedOre - (a.amountOre - a.refundedOre));
+        if (!candidates.length) {
+          settled.push(p);
+          continue;
+        }
+        // Two cards on one receipt: each card gets back at most what it paid.
+        let leftOre = -p.amountOre;
+        for (const [i, original] of candidates.entries()) {
+          const last = i === candidates.length - 1;
+          const takeOre = last ? leftOre : Math.min(leftOre, original.amountOre - original.refundedOre);
+          if (takeOre <= 0) continue;
+          const refundIntent = await refundToCard(tx, merchantId, { original, amountOre: takeOre, transactionId: refundTx.id });
+          settled.push({ ...p, amountOre: -takeOre, externalReference: refundIntent.providerReference });
+          cardRefunds.push({ provider: refundIntent.provider, reference: refundIntent.providerReference, amount: oreToDkk(refundIntent.amountOre) });
+          leftOre -= takeOre;
+          if (leftOre <= 0) break;
+        }
       }
+      plan.payments = settled;
     }
 
     const refundPayments = await tx
@@ -871,19 +950,18 @@ async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments
     .select()
     .from(paymentMethods)
     .where(and(eq(paymentMethods.merchantId, merchantId), eq(paymentMethods.isActive, true)));
-  let method;
+  let shares; // [{ method, amountOre }], amounts positive
   if (payload.refundPaymentMethodCode) {
-    method = methods.find((m) => m.code === payload.refundPaymentMethodCode.trim().toUpperCase());
+    const method = methods.find((m) => m.code === payload.refundPaymentMethodCode.trim().toUpperCase());
     if (!method) throw new ApiError(400, `Payment method '${payload.refundPaymentMethodCode}' is not active for this merchant.`);
+    shares = [{ method, amountOre: -grossOre }];
   } else {
-    const primary = origPayments
-      .filter((p) => !p.isChange && p.amountOre > 0)
-      .sort((a, b) => b.amountOre - a.amountOre)[0];
-    method = methods.find((m) => m.id === primary?.paymentMethodId) || methods.find((m) => m.code === "CASH") || methods[0];
-    if (!method) throw new ApiError(400, "No active payment method is available to pay the refund.");
+    shares = await splitRefundByPayment(tx, { origPayments, priorRefunds, methods, amountOre: -grossOre });
   }
 
-  const roundingOre = method.isDigital === false ? roundToCashOre(grossOre) - grossOre : 0;
+  // Cash rounding applies only when all of it is paid back in cash.
+  const roundingOre = shares.every((s) => s.method.isDigital === false) ? roundToCashOre(grossOre) - grossOre : 0;
+  if (roundingOre) shares[0].amountOre -= roundingOre;
   const fullyRefunded = origLines.every((l) => {
     const req = requests.find((r) => r.line.id === l.id);
     return remainingMilli(l) - (req?.qtyMilli || 0) === 0;
@@ -895,17 +973,57 @@ async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments
     grossOre,
     roundingOre,
     lines,
-    payments: [
-      {
-        paymentMethodId: method.id,
-        amountOre: grossOre + roundingOre,
-        currency: env.DEFAULT_CURRENCY,
-        externalReference: null,
-        isChange: false,
-      },
-    ],
+    payments: shares.map((s) => ({
+      paymentMethodId: s.method.id,
+      amountOre: -s.amountOre,
+      currency: env.DEFAULT_CURRENCY,
+      externalReference: null,
+      isChange: false,
+    })),
     fullyRefunded,
   };
+}
+
+/**
+ * Splits a refund over the methods the customer paid with: the method that paid most first, and never
+ * more to a method than it paid (less what went back to it before). A receipt paid with 50 DKK by card
+ * and 30 DKK in cash can so be refunded with 50 to the card and the rest in cash.
+ */
+async function splitRefundByPayment(tx, { origPayments, priorRefunds, methods, amountOre }) {
+  const paid = new Map(); // method id -> øre still refundable to it
+  const add = (id, ore) => paid.set(id, (paid.get(id) || 0) + ore);
+  for (const p of origPayments) add(p.paymentMethodId, p.amountOre); // change is negative cash
+  if (priorRefunds.length) {
+    const earlier = await tx
+      .select({ paymentMethodId: transactionPayments.paymentMethodId, amountOre: transactionPayments.amountOre })
+      .from(transactionPayments)
+      .where(inArray(transactionPayments.transactionId, priorRefunds.map((r) => r.id)));
+    for (const p of earlier) add(p.paymentMethodId, p.amountOre);
+  }
+  const ranked = [...paid.entries()]
+    .map(([id, leftOre]) => ({ method: methods.find((m) => m.id === id), leftOre }))
+    .filter((r) => r.method && r.leftOre > 0)
+    .sort((a, b) => b.leftOre - a.leftOre);
+
+  const shares = [];
+  let restOre = amountOre;
+  for (const r of ranked) {
+    if (restOre <= 0) break;
+    const takeOre = Math.min(restOre, r.leftOre);
+    shares.push({ method: r.method, amountOre: takeOre });
+    restOre -= takeOre;
+  }
+  if (restOre > 0 || !shares.length) {
+    // Cash rounding, or a method that has been switched off since the sale: the rest is paid in cash.
+    const cash = methods.find((m) => m.code === "CASH") || methods.find((m) => !m.isDigital);
+    const existing = shares.find((s) => s.method.isDigital === false);
+    if (existing) existing.amountOre += restOre;
+    else if (cash) shares.push({ method: cash, amountOre: restOre });
+    else if (shares.length) shares[0].amountOre += restOre;
+    else if (methods[0]) shares.push({ method: methods[0], amountOre: restOre });
+    else throw new ApiError(400, "No active payment method is available to pay the refund.");
+  }
+  return shares;
 }
 
 export async function listPosTransactions(merchantId, filters) {

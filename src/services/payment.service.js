@@ -1,10 +1,11 @@
 import { db } from "../config/db.js";
-import { paymentIntents } from "../db/schema.js";
-import { and, desc, eq } from "drizzle-orm";
+import { paymentIntents, posRegisters } from "../db/schema.js";
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
 import { dkkToOre, oreToDkk } from "../utils/pricing.js";
 import { assertMerchantRefsOwned } from "../utils/ownership.js";
+import { errorFields, log } from "../utils/logger.js";
 import { getPaymentProvider } from "./payments/index.js";
 
 export const CARD_METHOD_CODE = "CARD";
@@ -114,8 +115,15 @@ export async function refreshPaymentIntent(merchantId, id, { deviceId = null } =
   const provider = getPaymentProvider(row.provider);
   let update;
   if (new Date(row.expiresAt).getTime() <= Date.now()) {
-    await provider.cancelPayment(row).catch(() => null);
-    update = { status: "expired", failureReason: "No card was presented in time." };
+    // If the terminal cannot stop the payment it may still go through: then ask what happened to it,
+    // and leave it open rather than call a payment expired that took the customer's money.
+    const stopped = await provider.cancelPayment(row).catch(() => null);
+    const result = stopped ?? (await provider.getPaymentStatus(row).catch(() => null));
+    if (!result || (!stopped && result.status === "pending")) return serializeIntent(row);
+    update =
+      result.status === "approved"
+        ? { status: "approved", cardBrand: result.cardBrand ?? null, maskedPan: result.maskedPan ?? null, authCode: result.authCode ?? null, failureReason: null }
+        : { status: "expired", failureReason: "No card was presented in time." };
   } else {
     const result = await provider.getPaymentStatus(row);
     if (result.status === "pending") return serializeIntent(row);
@@ -151,9 +159,53 @@ export async function cancelPaymentIntent(merchantId, id, { deviceId = null } = 
   const [updated] = await db
     .update(paymentIntents)
     .set({ status, failureReason: status === "canceled" ? "Canceled at the register." : row.failureReason, completedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(paymentIntents.id, row.id), eq(paymentIntents.status, row.status)))
+    .where(and(eq(paymentIntents.id, row.id), eq(paymentIntents.status, row.status), isNull(paymentIntents.transactionId)))
     .returning();
   return serializeIntent(updated || (await loadIntent(merchantId, id)));
+}
+
+const ORPHAN_AFTER_MINUTES = 30;
+const ORPHAN_AFTER_DAYS = 7;
+
+/**
+ * Background job: gives the money back for approved card payments that never became a sale (the till
+ * crashed or lost its connection), and settles pending ones nobody asks about any more.
+ *
+ * A till that was offline may still hold the sale in its queue, so an approval is only released once its
+ * register has been in contact again with an empty queue, or after ORPHAN_AFTER_DAYS days.
+ */
+export async function releaseOrphanedCardPayments({ limit = 200 } = {}) {
+  const rows = await db
+    .select({ id: paymentIntents.id, merchantId: paymentIntents.merchantId, status: paymentIntents.status })
+    .from(paymentIntents)
+    .leftJoin(posRegisters, eq(posRegisters.id, paymentIntents.registerId))
+    .where(
+      and(
+        eq(paymentIntents.kind, "sale"),
+        isNull(paymentIntents.transactionId),
+        inArray(paymentIntents.status, ["approved", "pending"]),
+        lt(paymentIntents.updatedAt, new Date(Date.now() - ORPHAN_AFTER_MINUTES * 60_000)),
+        or(
+          isNull(paymentIntents.registerId),
+          and(sql`${posRegisters.lastHeartbeatAt} > ${paymentIntents.updatedAt} + INTERVAL '10 minutes'`, eq(posRegisters.pendingQueueCount, 0)),
+          lt(paymentIntents.updatedAt, new Date(Date.now() - ORPHAN_AFTER_DAYS * 86_400_000))
+        )
+      )
+    )
+    .orderBy(asc(paymentIntents.updatedAt))
+    .limit(limit);
+  let released = 0;
+  let failed = 0;
+  for (const row of rows) {
+    try {
+      const intent = row.status === "pending" ? await refreshPaymentIntent(row.merchantId, row.id) : await cancelPaymentIntent(row.merchantId, row.id);
+      if (intent.status === "canceled" || intent.status === "expired") released++;
+    } catch (error) {
+      failed++;
+      log("warn", "Could not release an unused card payment", { intentId: row.id, ...errorFields(error) });
+    }
+  }
+  return { checked: rows.length, released, failed };
 }
 
 export async function listPaymentIntents(merchantId, { limit = 50 } = {}) {

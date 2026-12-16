@@ -6,6 +6,7 @@ import { db } from "./db.js";
 import * as schema from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { sendOtpEmail } from "./mailer.js";
+import { requireTwoFactorOnEverySignIn } from "./twoFactorSignIn.js";
 
 const socialProviders = {};
 
@@ -99,12 +100,15 @@ export const auth = betterAuth({
     }),
     // TOTP authenticator apps with one-time backup codes. Sign-in then needs a second step
     // (POST /api/auth/two-factor/verify-totp or /verify-backup-code) before a session is issued.
-    twoFactor({
-      issuer: "StarPay",
-      // Google sign-in accounts have no password; their live session is the proof instead.
-      allowPasswordless: true,
-      backupCodeOptions: { amount: 10, length: 10 },
-    }),
+    requireTwoFactorOnEverySignIn(
+      twoFactor({
+        issuer: "StarPay",
+        // Google sign-in accounts have no password; their live session is the proof instead.
+        allowPasswordless: true,
+        backupCodeOptions: { amount: 10, length: 10 },
+      }),
+      `${env.CLIENT_URL}/login?twoFactor=1`
+    ),
   ],
   user: {
     // Company identity fields are server-controlled (input: false): Better Auth's own endpoints

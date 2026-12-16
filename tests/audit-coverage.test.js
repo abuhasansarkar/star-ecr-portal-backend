@@ -40,6 +40,7 @@ const AUDITED = {
   "DELETE /auth/crypto-whitelist/:id": "crypto_whitelist",
   "POST /auth/admin/merchants/:id/verify-cvr": "cvr_ownership",
   "POST /auth/cvr-verification/verify": "cvr_ownership",
+  "POST /auth/admin/merchants/:id/release-cvr": "cvr_ownership",
   "POST /billing/plan": "subscription",
   "POST /billing/cancel": "subscription",
   "POST /billing/resume": "subscription",
@@ -94,6 +95,7 @@ const AUDITED = {
 /** Audited, but not called here: the reason, and where it is tested. */
 const NOT_RUN_HERE = {
   "POST /auth/cvr-verification/verify": "needs the code from the email (phase2.test.js)",
+  "POST /auth/admin/merchants/:id/release-cvr": "needs an unverified merchant that is not the caller (review6.test.js)",
   "POST /billing/admin/invoices/:id/mark-paid": "needs an issued, overdue invoice (production.test.js)",
 };
 
