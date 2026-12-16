@@ -43,14 +43,14 @@ npm run dev                   # http://localhost:5000, restarts on change
 server.js                start-up: config check, schema check, HTTP server, jobs, graceful shutdown
 src/app.js               middleware order: request id/log → helmet → CORS → rate limits → Better Auth → JSON → /api/v1
 src/config/              env (fail-safe defaults), db, auth (Better Auth), mailer, productionCheck
-src/routes/              one router per resource (130 endpoints under /api/v1)
+src/routes/              one router per resource (150 endpoints under /api/v1)
 src/controllers/         HTTP in/out only
 src/services/            business rules (transactions, reports, billing, inventory, ...)
 src/services/payments/   card terminal providers (simulator today)
 src/services/billing/    subscription billing providers (manual bank transfer, simulator)
 src/jobs/scheduler.js    background jobs (renewals, overdue, offline registers, alert emails)
 src/middlewares/         auth, device tokens, validation, request log, errors
-drizzle/                 SQL migrations (0000–0014)
+drizzle/                 SQL migrations (0000–0021)
 tests/                   integration suites (each starts the app on its own port)
 scripts/                 backup, job runner, SAF-T validation
 compliance/saft/         put the official SAF-T Cash Register XSD here
