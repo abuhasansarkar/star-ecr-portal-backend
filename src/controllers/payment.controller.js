@@ -11,7 +11,7 @@ const deviceScope = (req) => ({ deviceId: req.device?.registerId ?? null });
 
 export async function handlePaymentConfig(req, res, next) {
   try {
-    return res.status(200).json(new ApiResponse(200, getPaymentConfig(), "Card payment settings"));
+    return res.status(200).json(new ApiResponse(200, getPaymentConfig(req.user.id), "Card payment settings"));
   } catch (error) {
     next(error);
   }

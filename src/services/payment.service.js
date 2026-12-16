@@ -1,3 +1,4 @@
+import { isPilotMerchant } from "./pilotPolicy.js";
 import { db } from "../config/db.js";
 import { paymentIntents, posRegisters } from "../db/schema.js";
 import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
@@ -35,9 +36,9 @@ export function serializeIntent(row) {
 }
 
 /** What the POS/portal needs to know to offer card payments. */
-export function getPaymentConfig() {
+export function getPaymentConfig(merchantId) {
   const provider = getPaymentProvider();
-  const liveAllowed = !provider.simulated || env.NODE_ENV !== "production" || env.PAYMENT_SIMULATOR_ALLOW_LIVE;
+  const liveAllowed = !provider.simulated || (!isPilotMerchant(merchantId) && (env.NODE_ENV !== "production" || env.PAYMENT_SIMULATOR_ALLOW_LIVE));
   return {
     provider: provider.name,
     label: provider.label,
@@ -60,7 +61,7 @@ export function getPaymentConfig() {
 
 export async function createPaymentIntent(merchantId, { amount, isTraining = false, deviceId = null }, actorUserId) {
   const provider = getPaymentProvider();
-  if (provider.simulated && !isTraining && env.NODE_ENV === "production" && !env.PAYMENT_SIMULATOR_ALLOW_LIVE) {
+  if (provider.simulated && !isTraining && (isPilotMerchant(merchantId) || (env.NODE_ENV === "production" && !env.PAYMENT_SIMULATOR_ALLOW_LIVE))) {
     throw new ApiError(
       409,
       "Card payments are in simulation mode on this server, so they can only be used for training sales. Connect a payment provider to take real card payments."
@@ -208,12 +209,21 @@ export async function releaseOrphanedCardPayments({ limit = 200 } = {}) {
   return { checked: rows.length, released, failed };
 }
 
-export async function listPaymentIntents(merchantId, { limit = 50 } = {}) {
+export async function listPaymentIntents(merchantId, { limit = 50, review, offset } = {}) {
   const rows = await db
     .select()
     .from(paymentIntents)
-    .where(eq(paymentIntents.merchantId, merchantId))
-    .orderBy(desc(paymentIntents.createdAt))
+    .where(and(
+      eq(paymentIntents.merchantId, merchantId),
+      review === "unlinked" ? and(
+        eq(paymentIntents.kind, "sale"),
+        eq(paymentIntents.isTraining, false),
+        eq(paymentIntents.status, "approved"),
+        isNull(paymentIntents.transactionId)
+      ) : undefined
+    ))
+    .orderBy(desc(paymentIntents.createdAt), desc(paymentIntents.id))
+    .offset(Number.isSafeInteger(Number(offset)) && Number(offset) >= 0 ? Number(offset) : 0)
     .limit(Math.min(Math.max(Number(limit) || 50, 1), 200));
   return rows.map(serializeIntent);
 }

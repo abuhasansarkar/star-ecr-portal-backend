@@ -138,6 +138,35 @@ async function run() {
     const z = await pos("POST", "/api/v1/reports/z", { deviceId: null });
     assert(z.status === 201 && z.json?.data?.scopeKey === registerId && z.json?.data?.zNumber === 1, "device closes the day for its own register only");
 
+    // A merchant opts into the online-only checkout contract after its legacy day is closed.
+    const oldPilot = process.env.ECR_PILOT_MERCHANT_IDS;
+    process.env.ECR_PILOT_MERCHANT_IDS = me.json.data.merchant.id;
+    try {
+      const checkout = {
+        staffSessionId: cashierSession,
+        lines: [{ productId: product.json.data.id, quantity: 1 }],
+        payments: [{ paymentMethodCode: "CASH", amount: 25 }],
+      };
+      const submit = body => pos("POST", "/api/v1/transactions", body);
+      assert((await submit(checkout)).status === 400, "pilot till needs a stable checkout ID");
+      const request = { ...checkout, clientTransactionId: `pilot-${stamp}` };
+      assert((await submit({ ...request, payments: [{ paymentMethodCode: "CARD", amount: 25 }] })).status === 409,
+        "manual card entry is not a pilot payment");
+      const pair = await Promise.all([submit(request), submit(request)]);
+      assert(pair.map(r => r.status).sort().join(",") === "200,201" &&
+        pair[0].json.data.id === pair[1].json.data.id && pair[0].json.data.branchId === branchId,
+        "parallel pilot checkouts return one branch receipt", JSON.stringify(pair.map(r => r.json?.message)));
+      assert((await submit({ ...request, payments: [{ paymentMethodCode: "CASH", amount: 50 }] })).status === 409,
+        "a changed cash tender cannot reuse the same checkout ID");
+      for (const path of ["transactions", "z-reports"]) {
+        assert((await pos("POST", "/api/v1/skat/" + path, {})).status === 409,
+          "pilot blocks independent " + path);
+      }
+    } finally {
+      if (oldPilot === undefined) delete process.env.ECR_PILOT_MERCHANT_IDS;
+      else process.env.ECR_PILOT_MERCHANT_IDS = oldPilot;
+    }
+
     // ---------- Scope limits ----------
     const blocked = [
       ["POST", "/api/v1/products", { name: "x" }],

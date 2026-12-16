@@ -155,6 +155,13 @@
       "when": 1797399987269,
       "tag": "0021_skat_fiscal_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797400087269,
+      "tag": "0022_checkout_fingerprint",
+      "breakpoints": true
     }
   ]
 }

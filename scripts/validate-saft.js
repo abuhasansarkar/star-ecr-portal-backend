@@ -27,7 +27,7 @@ function findXsd() {
 }
 
 function findFiles() {
-  const args = process.argv.slice(2);
+  const args = process.argv.slice(2).filter(arg => arg !== "--strict");
   if (args.length) return args.map((a) => path.resolve(a));
   const dir = path.resolve(env.SAFT_STORAGE_DIR || path.join(root, "storage", "saft-exports"));
   if (!fs.existsSync(dir)) return [];
@@ -36,6 +36,10 @@ function findFiles() {
 
 const xsd = findXsd();
 const files = findFiles();
+if (process.argv.includes("--strict") && (!xsd || !fs.existsSync(xsd) || !files.length)) {
+  console.error("Strict SAF-T validation requires the official schema and at least one XML export.");
+  process.exit(1);
+}
 if (files.length === 0) {
   console.log("No SAF-T XML files to validate.");
   process.exit(0);
@@ -52,7 +56,7 @@ if (probe.error) {
     );
     process.stdout.write(ps.stdout || "");
     if (ps.status !== 0) {
-      console.error(ps.stderr || "SAF-T validation failed.");
+      console.error("SAF-T validation failed.", ps.stderr || "");
       process.exit(1);
     }
     console.log("All SAF-T files valid.");

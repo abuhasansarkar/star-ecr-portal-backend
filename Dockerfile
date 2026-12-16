@@ -9,6 +9,7 @@ RUN npm ci --omit=dev
 
 # Production Runner stage
 FROM base AS runner
+RUN apk add --no-cache libxml2-utils
 ENV NODE_ENV=production
 
 WORKDIR /app

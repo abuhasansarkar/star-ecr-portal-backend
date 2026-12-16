@@ -594,6 +594,7 @@ export const posTransactions = pgTable(
     roundingOre: integer("rounding_ore").default(0).notNull(),
     // Client-generated idempotency key so POS retries never record the same sale twice.
     clientTransactionId: varchar("client_transaction_id", { length: 64 }),
+    checkoutFingerprint: varchar("checkout_fingerprint", { length: 64 }),
     status: varchar("status", { length: 20 }).default("completed").notNull(), // completed | partially_refunded | refunded | voided
     originalTransactionId: uuid("original_transaction_id"),
     customerReference: varchar("customer_reference", { length: 64 }),

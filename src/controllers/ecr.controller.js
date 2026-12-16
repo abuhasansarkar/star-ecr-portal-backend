@@ -1,3 +1,4 @@
+import { isPilotMerchant, requirePilotCheckout } from "../services/pilotPolicy.js";
 import {
   listBranches,
   createBranch,
@@ -250,7 +251,12 @@ function withIdempotencyKey(req) {
   if (headerKey && body.clientTransactionId && headerKey !== body.clientTransactionId) {
     throw new ApiError(400, "Idempotency-Key header and clientTransactionId must match when both are sent.");
   }
-  return { ...body, clientTransactionId: body.clientTransactionId || headerKey || undefined };
+  const key = body.clientTransactionId || headerKey;
+  if (req.device && isPilotMerchant(req.user.id)) {
+    requirePilotCheckout(req.device, body, key);
+    return { ...body, branchId: req.device.branchId, clientTransactionId: key };
+  }
+  return { ...body, clientTransactionId: key };
 }
 
 export async function handleCreateTransaction(req, res, next) {

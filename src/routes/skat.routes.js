@@ -1,3 +1,4 @@
+import { rejectParallelFiscalWrite } from "../services/pilotPolicy.js";
 import { Router } from "express";
 import {
   handleGetSkatState,
@@ -35,12 +36,13 @@ router.post("/certificates", requireDevice, validate(skatCertificateSchema), han
 router.post(
   "/transactions",
   requireDevice,
+  rejectParallelFiscalWrite,
   validate(skatTransactionSchema),
   requireVerifiedCvrUnlessTraining,
   handleIngestSkatTransaction
 );
 router.post("/journal-events", requireDevice, validate(skatEventSchema), handleIngestSkatEvent);
-router.post("/z-reports", requireDevice, validate(skatZReportSchema), handleIngestSkatZReport);
+router.post("/z-reports", requireDevice, rejectParallelFiscalWrite, validate(skatZReportSchema), handleIngestSkatZReport);
 
 // Portal: read and check.
 router.use(rejectDevices);

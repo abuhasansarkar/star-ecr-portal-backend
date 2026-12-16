@@ -10,6 +10,11 @@ import { isMailerConfigured } from "./mailer.js";
  */
 export function collectConfigIssues(e = env, { mailerConfigured = isMailerConfigured(), saftDir = resolve(process.cwd(), "compliance", "saft") } = {}) {
   const issues = [];
+  if (e.NODE_ENV === "production") {
+    for (const key of ["ENABLE_MOCK_CVR", "PAYMENT_SIMULATOR_ALLOW_LIVE", "SAFT_ALLOW_DEV_SIGNING_KEY"]) {
+      if (e[key]) issues.push({ level: "error", key, message: "Disable this development option in production." });
+    }
+  }
   const add = (level, key, message) => issues.push({ level, key, message });
 
   if (!mailerConfigured) {
@@ -94,8 +99,8 @@ export function checkProductionConfig() {
     (i.level === "error" ? console.error : console.warn)(`[config] ${i.level.toUpperCase()} ${i.key}: ${i.message}`);
   }
   const errors = issues.filter((i) => i.level === "error");
-  if (errors.length && env.REQUIRE_COMPLETE_CONFIG) {
-    throw new Error(`Production configuration incomplete (${errors.map((i) => i.key).join(", ")}). Fix the settings above or unset REQUIRE_COMPLETE_CONFIG.`);
+  if (errors.length && (env.REQUIRE_COMPLETE_CONFIG || env.ENABLE_MOCK_CVR || env.PAYMENT_SIMULATOR_ALLOW_LIVE || env.SAFT_ALLOW_DEV_SIGNING_KEY)) {
+    throw new Error(`Production configuration incomplete (${errors.map((i) => i.key).join(", ")}). Fix the settings above.`);
   }
   if (errors.length) {
     console.warn("[config] Starting anyway. Set REQUIRE_COMPLETE_CONFIG=true to refuse to start with an incomplete configuration.");

@@ -10,6 +10,9 @@
  * still reproduce the signed string.
  */
 import fs from "fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { endOfLocalDay, startOfLocalDay } from "../utils/localDate.js";
 import { existsSync } from "fs";
 import path from "path";
@@ -48,6 +51,7 @@ import {
   danishDateTime,
   saftAbsAmount,
   saftAmountType,
+  verifySaftSignature,
 } from "../utils/saftSignature.js";
 
 export const SAFT_NAMESPACE = "urn:StandardAuditFile-Taxation-CashRegister:DK";
@@ -593,12 +597,20 @@ export function buildSaftXml(data, generatedAt) {
   let eventCount = 0;
   const unnamedStaff = new Set();
   let cvrMismatch = 0;
+  const verificationKeys = new Map();
 
   for (const t of txs) {
     const signedCvr = assertSignatureInputsIntact(t);
     if (signedCvr !== cvr) cvrMismatch++;
     const certificate = data.certificateByVersion.get(t.saftKeyVersion);
-    if (certificate?.isDevelopmentKey) devSigned = true;
+    if (!certificate?.certificatePem) throw new ApiError(500, "Missing SAF-T verification certificate.");
+    if (!verificationKeys.has(t.saftKeyVersion)) {
+      verificationKeys.set(t.saftKeyVersion, crypto.createPublicKey(certificate.certificatePem));
+    }
+    if (!verifySaftSignature(t.saftSignedData, t.saftSignature, verificationKeys.get(t.saftKeyVersion))) {
+      throw new ApiError(500, `Invalid SAF-T signature for transaction ${t.id}.`);
+    }
+    if (certificate.isDevelopmentKey) devSigned = true;
     registerFor(t.saftRegisterId, t.deviceId).transactions.push(t);
     employeeFor(t.saftEmpId === OWNER_EMP_ID ? null : t.saftEmpId);
     if (t.isTraining) {
@@ -1126,8 +1138,32 @@ export async function generateSaftExport(merchantId, { branchId = null, deviceId
 
   const fileHash = crypto.createHash("sha256").update(xml, "utf8").digest("hex");
   await fs.mkdir(SAFT_EXPORT_DIR, { recursive: true });
-  const filename = await exportFilename(data.merchant?.cvr || SAFT_NO_CVR, generatedAt);
-  await fs.writeFile(path.join(SAFT_EXPORT_DIR, filename), xml, "utf8");
+  let filename;
+  for (;;) {
+    filename = await exportFilename(data.merchant?.cvr || SAFT_NO_CVR, generatedAt);
+    try {
+      await fs.writeFile(path.join(SAFT_EXPORT_DIR, filename), xml, { encoding: "utf8", flag: "wx" });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+  let schemaStatus = "passed";
+  try {
+    const validator = fileURLToPath(new URL("../../scripts/validate-saft.js", import.meta.url));
+    await promisify(execFile)(process.execPath, [validator, "--strict", path.join(SAFT_EXPORT_DIR, filename)],
+      { timeout: 30000, windowsHide: true });
+  } catch (error) {
+    schemaStatus = error.code === 1 && /INVALID|validation failed/i.test(error.stderr || "") ? "failed" : "unverified";
+    summary.warnings.push("SAF-T schema validation did not complete successfully. Review the XML and validator configuration.");
+    console.error("[saft] Schema check unsuccessful", { code: error.code, signal: error.signal });
+  }
+  summary.validation = {
+    schemaStatus,
+    signatureStatus: data.txs.length ? "passed" : "unverified",
+    reconciliationStatus: "unverified",
+    validatedAt: new Date().toISOString(),
+  };
 
   const [created] = await db
     .insert(saftExports)

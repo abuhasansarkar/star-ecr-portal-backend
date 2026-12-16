@@ -1,3 +1,4 @@
+import { checkoutFingerprint, isPilotMerchant, requirePilotTender, verifyReplay } from "./pilotPolicy.js";
 import crypto from "crypto";
 import { db } from "../config/db.js";
 import {
@@ -247,6 +248,7 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
         )
         .limit(1);
       if (existingTx) {
+        verifyReplay(existingTx, payload);
         await assertSameSale(tx, existingTx, payload);
         return { ...(await loadTransactionDetail(tx, existingTx)), idempotentReplay: true };
       }
@@ -432,6 +434,7 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
       }
 
       const amountOre = dkkToOre(p.amount);
+      if (!payload.isTraining && isPilotMerchant(merchantId)) requirePilotTender(method, p);
       let externalReference = p.externalReference || null;
       if (p.paymentIntentId) {
         if (!method.isDigital) throw new ApiError(400, "A card payment must be recorded with a digital payment method (e.g. CARD).");
@@ -444,6 +447,9 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
           isTraining: payload.isTraining ?? false,
           deviceId: payload.deviceId ?? null,
         });
+        if (!payload.isTraining && isPilotMerchant(merchantId) && intent.provider === "simulated") {
+          throw new ApiError(409, "Simulated payments cannot settle a live pilot sale.");
+        }
         externalReference = intent.providerReference;
         claimedIntents.push({ intentId: intent.id, methodId: method.id, intent });
       }
@@ -539,6 +545,7 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
         grossAmountOre: totalGrossOre,
         roundingOre,
         clientTransactionId: payload.clientTransactionId ?? null,
+        checkoutFingerprint: payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null,
         status: "completed",
         customerReference: payload.customerReference ?? null,
         customerId: payload.customerId ?? null,
@@ -610,6 +617,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         .where(and(eq(posTransactions.merchantId, merchantId), eq(posTransactions.clientTransactionId, payload.clientTransactionId)))
         .limit(1);
       if (done) {
+        verifyReplay(done, payload);
         if (done.originalTransactionId !== transactionId) {
           throw new ApiError(409, "This idempotency key was already used for another receipt. Use a new key for each refund.");
         }
@@ -738,6 +746,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         shiftId: refundShiftId,
         staffSessionId: payload.staffSessionId ?? null,
         clientTransactionId: payload.clientTransactionId ?? null,
+        checkoutFingerprint: payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null,
         receiptNumber,
         netAmountOre: plan.netOre,
         totalVatAmountOre: plan.vatOre,

@@ -13,6 +13,7 @@ import {
   danishDateTime,
   saftAbsAmount,
   saftAmountType,
+  checkSigningWindow,
   signSaftData,
   verifySaftSignature,
 } from "../src/utils/saftSignature.js";
@@ -217,6 +218,20 @@ function tamperedExportData() {
     zInPeriod: [], journalEvents: [], reportBreakdowns: new Map(), certificateByVersion: new Map([[keyVersion, { keyVersion, certificatePem, isDevelopmentKey: true }]]),
     start: new Date("2026-11-30T00:00:00Z"), end: new Date("2026-12-01T00:00:00Z"),
   };
+}
+
+const altered = tamperedExportData();
+altered.txs = [{ ...sale, saftSignature: refund.saftSignature }];
+let rejectedSignature = false;
+try { buildSaftXml(altered, new Date()); }
+catch (error) { rejectedSignature = error.message.includes("Invalid SAF-T signature"); }
+assert(rejectedSignature, "a substituted signature fails export");
+const windowKey = { validFrom: 10, validTo: 20 };
+assert(checkSigningWindow(windowKey, 15) === windowKey, "certificate within validity period");
+for (const now of [9, 21]) {
+  let blocked = false;
+  try { checkSigningWindow(windowKey, now); } catch (error) { blocked = error.statusCode === 503; }
+  assert(blocked, "signing blocked outside certificate window");
 }
 
 if (process.argv[2]) {

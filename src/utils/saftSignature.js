@@ -131,10 +131,9 @@ function loadConfiguredKey() {
   if (!certificate.checkPrivateKey(privateKey)) {
     throw new Error("SAFT_SIGNING_CERT_PATH does not belong to the private key in SAFT_SIGNING_KEY_PATH.");
   }
-  if (new Date(certificate.validTo) < new Date()) {
-    console.error(`[saft] The SAF-T signing certificate expired on ${certificate.validTo}. Signatures made now will not validate.`);
-  }
   return {
+    validFrom: Date.parse(certificate.validFrom),
+    validTo: Date.parse(certificate.validTo),
     privateKey,
     publicKey: certificate.publicKey,
     certificatePem: certificate.toString().trim(),
@@ -150,7 +149,7 @@ export function isSaftSigningConfigured(e = env) {
 
 /** The active signing key. Throws (503) in production when no OCES3 certificate is configured. */
 export function getSaftSigningKey() {
-  if (cachedKey) return cachedKey;
+  if (cachedKey) return checkSigningWindow(cachedKey);
   if (isSaftSigningConfigured()) {
     cachedKey = loadConfiguredKey();
   } else if (env.NODE_ENV !== "production" || env.SAFT_ALLOW_DEV_SIGNING_KEY) {
@@ -161,7 +160,14 @@ export function getSaftSigningKey() {
       "SAF-T signing certificate is not configured (SAFT_SIGNING_KEY_PATH / SAFT_SIGNING_CERT_PATH). Sales cannot be signed."
     );
   }
-  return cachedKey;
+  return checkSigningWindow(cachedKey);
+}
+
+export function checkSigningWindow(key, now = Date.now()) {
+  if (!key.isDevelopmentKey && !(key.validFrom <= now && now <= key.validTo)) {
+    throw new ApiError(503, "The SAF-T signing certificate is outside its validity period.");
+  }
+  return key;
 }
 
 async function ensureCertificateRow(tx, key) {
