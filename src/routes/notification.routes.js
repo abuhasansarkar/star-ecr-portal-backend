@@ -1,3 +1,4 @@
+import { notificationPushRoutes } from "../services/pushRoutes.js";
 import { Router } from "express";
 import { handleListNotifications, handleReadAllNotifications, handleReadNotification } from "../controllers/saas.controller.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
@@ -8,6 +9,7 @@ import { listNotificationsSchema, notificationIdSchema } from "../validations/sa
 const router = Router();
 router.use(requireAuth, rejectDevices, requireCompletedMerchant);
 
+notificationPushRoutes(router);
 router.get("/", validate(listNotificationsSchema), handleListNotifications);
 router.post("/read-all", handleReadAllNotifications);
 router.post("/:id/read", validate(notificationIdSchema), handleReadNotification);

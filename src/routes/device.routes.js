@@ -1,3 +1,4 @@
+import { deviceSyncRoutes, portalDeviceRoutes } from "../services/pushRoutes.js";
 import { Router } from "express";
 import {
   handleCancelPairingCode,
@@ -22,8 +23,10 @@ router.post("/pair", validate(pairDeviceSchema), handlePairDevice);
 // Device: who am I?
 router.get("/me", (req, res, next) => (req.device ? next() : next(new ApiError(401, "Device token required."))), handleDeviceMe);
 
+deviceSyncRoutes(router);
 // Portal (merchant session only)
 router.use(requireAuth, rejectDevices, requireCompletedMerchant);
+portalDeviceRoutes(router);
 router.get("/", handleListDevices);
 router.get("/pairing-codes", handleListPairingCodes);
 router.post("/pairing-codes", validate(createPairingCodeSchema), handleCreatePairingCode);

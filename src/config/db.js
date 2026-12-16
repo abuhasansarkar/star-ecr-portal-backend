@@ -59,6 +59,7 @@ export async function initializeDatabase() {
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'notifications' AND column_name = 'emailed_at')
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'merchant_settings' AND column_name = 'require_team_2fa')
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pos_transactions' AND column_name = 'checkout_fingerprint')
+          AND to_regclass('public.push_deliveries') IS NOT NULL
           AND position('partially_refunded' in pg_get_functiondef(to_regproc('starpay_pos_transactions_guard'))) > 0 AS has_latest_migration;
     `);
     const { has_whitelist: hasWhitelist, has_latest_migration: hasLatestMigration } = rows[0];

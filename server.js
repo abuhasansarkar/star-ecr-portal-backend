@@ -1,3 +1,4 @@
+import { startPush } from "./src/services/pushLive.js";
 import { env } from "./src/config/env.js";
 import app from "./src/app.js";
 import { initializeDatabase, pool } from "./src/config/db.js";
@@ -50,6 +51,7 @@ async function startServer() {
 
     // 4. Background jobs (renewals, overdue invoices, offline registers, alert emails)
     const stopScheduler = startScheduler();
+    const stopPush = startPush(server);
 
     // 5. Graceful shutdown
     let shuttingDown = false;
@@ -64,6 +66,7 @@ async function startServer() {
       }, 15000);
       forceTimer.unref();
 
+      await stopPush().catch(() => undefined);
       server.closeIdleConnections?.();
       server.close(async () => {
         console.log("HTTP server closed.");
