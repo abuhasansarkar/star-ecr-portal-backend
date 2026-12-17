@@ -94,7 +94,7 @@ async function runItem(item) {
   for (const h of r.header || []) headers[h.key] = sub(h.value);
   if (r.auth?.type === "bearer") headers.Authorization = `Bearer ${sub(r.auth.bearer.find((b) => b.key === "token").value)}`;
   if (cookies.size) headers.Cookie = [...cookies].map(([k, v]) => `${k}=${v}`).join("; ");
-  const staffCall = /\/api\/v1\/(auth\/admin\/|billing\/admin\/|auth\/crypto-whitelist(?!\/check))/.test(url);
+  const staffCall = /\/api\/v1\/(admin\/|auth\/admin\/|billing\/admin\/|auth\/crypto-whitelist(?!\/check))/.test(url);
   if(staffCall) headers.Cookie=platformCookie;
   const body = r.body?.mode === "raw" ? sub(r.body.raw) : undefined;
 
@@ -150,6 +150,8 @@ async function run() {
     vars.email = email;
     vars.password = password;
     vars.origin = "http://localhost:3000";
+    vars.platformEmail = staffEmail;
+    vars.platformPassword = password;
 
     for (const folder of collection.item) {
       console.log(`\n--- ${folder.name} ---`);

@@ -135,10 +135,15 @@ async function run() {
     assert(receipt.status === 200 && receipt.text.includes("KOPI"), "device can print a receipt copy");
     const x = await pos("GET", "/api/v1/reports/x?deviceId=web");
     assert(x.status === 200 && x.json?.data?.deviceId === registerId && x.json?.data?.saleCount === 1, "X-report from a device always covers its own register");
-    const z = await pos("POST", "/api/v1/reports/z", { deviceId: null });
+    const zNoSession = await pos("POST", "/api/v1/reports/z", { deviceId: null });
+    assert(zNoSession.status === 403 && zNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "a Z-report on the till needs a signed-in cashier", JSON.stringify(zNoSession.json));
+    const z = await pos("POST", "/api/v1/reports/z", { deviceId: null, staffSessionId: managerSession });
     assert(z.status === 201 && z.json?.data?.scopeKey === registerId && z.json?.data?.zNumber === 1, "device closes the day for its own register only");
 
     // A merchant opts into the online-only checkout contract after its legacy day is closed.
+    // Cash goes into the till's own drawer, so the till opens a shift first.
+    const pilotShift = await pos("POST", "/api/v1/shifts/open", { openingFloat: 0, staffSessionId: cashierSession });
+    assert(pilotShift.status === 201 && pilotShift.json?.data?.deviceId === registerId, "the till opens a shift for its cash sales", JSON.stringify([pilotShift.status, pilotShift.json?.message]));
     const oldPilot = process.env.ECR_PILOT_MERCHANT_IDS;
     process.env.ECR_PILOT_MERCHANT_IDS = me.json.data.merchant.id;
     try {
@@ -185,7 +190,11 @@ async function run() {
     const otherShift = await portal("POST", "/api/v1/shifts/open", { branchId, openingFloat: 100 });
     const closeOther = await pos("POST", `/api/v1/shifts/${otherShift.json?.data?.id}/close`, { closingCashCounted: 100, staffSessionId: managerSession });
     assert(otherShift.status === 201 && closeOther.status === 403, "device cannot close a shift of another register", JSON.stringify([otherShift.status, otherShift.json?.message, closeOther.status]));
-    const ownShift = await pos("POST", "/api/v1/shifts/open", { branchId, openingFloat: 200 });
+    const closePilot = await pos("POST", `/api/v1/shifts/${pilotShift.json?.data?.id}/close`, { closingCashCounted: 25, staffSessionId: managerSession });
+    assert(closePilot.status === 200, "the till closes the pilot shift", JSON.stringify(closePilot.json?.message));
+    const openNoSession = await pos("POST", "/api/v1/shifts/open", { branchId, openingFloat: 200 });
+    assert(openNoSession.status === 403 && openNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "opening a shift on the till needs a signed-in cashier", JSON.stringify(openNoSession.json));
+    const ownShift = await pos("POST", "/api/v1/shifts/open", { branchId, openingFloat: 200, staffSessionId: cashierSession });
     assert(ownShift.status === 201 && ownShift.json?.data?.deviceId === registerId, "device opens shifts on its own register", JSON.stringify([ownShift.status, ownShift.json?.message]));
     const closeNoSession = await pos("POST", `/api/v1/shifts/${ownShift.json?.data?.id}/close`, { closingCashCounted: 200 });
     assert(closeNoSession.status === 403 && closeNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "closing a shift on the till needs a signed-in cashier", JSON.stringify(closeNoSession.json));

@@ -107,7 +107,11 @@ async function run() {
     assert(cashier && manager, "setup: cashier and manager signed in on the till");
 
     // ================= Cash in / cash out =================
-    const shift = await pos("POST", "/api/v1/shifts/open", { openingFloat: 500 });
+    const noCashierShift = await pos("POST", "/api/v1/shifts/open", { openingFloat: 500 });
+    assert(noCashierShift.status === 403 && noCashierShift.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "a till opens a shift only with a signed-in cashier", String(noCashierShift.status));
+    const noShiftCash = await pos("POST", "/api/v1/transactions", { staffSessionId: cashier, lines: [{ productId, quantity: 1 }], payments: [{ paymentMethodCode: "CASH", amount: 40 }] });
+    assert(noShiftCash.status === 409 && noShiftCash.json?.errors?.[0]?.code === "SHIFT_REQUIRED_FOR_CASH", "a till takes cash only with an open shift", JSON.stringify([noShiftCash.status, noShiftCash.json?.message]));
+    const shift = await pos("POST", "/api/v1/shifts/open", { openingFloat: 500, staffSessionId: cashier });
     const shiftId = shift.json?.data?.id;
     assert(shift.status === 201, "till opens a shift with a 500 kr float");
     const sale = await pos("POST", "/api/v1/transactions", {
@@ -165,20 +169,34 @@ async function run() {
     const lateReplay = await pos("POST", moves, { type: "cash_out", amount: 150, reason: "Bankindsættelse", clientMovementId: `out-${stamp}`, staffSessionId: manager });
     assert(lateReplay.status === 200 && lateReplay.json?.data?.idempotentReplay === true, "a late resend after closing still gets the original answer");
 
-    const z1 = await pos("POST", "/api/v1/reports/z", {});
+    const zNoCashier = await pos("POST", "/api/v1/reports/z", {});
+    assert(zNoCashier.status === 403, "a till makes a Z-report only with a signed-in cashier", String(zNoCashier.status));
+    const z1 = await pos("POST", "/api/v1/reports/z", { staffSessionId: manager });
     assert(z1.status === 201 && z1.json?.data?.cashIn === 200 && z1.json?.data?.cashOut === 150 && z1.json?.data?.cashMovementCount === 2, "Z-report includes cash in/out", JSON.stringify(z1.json?.data && [z1.json.data.cashIn, z1.json.data.cashOut]));
     const html = await portal("GET", `/api/v1/reports/z/${z1.json?.data?.id}?format=html`);
     assert(html.status === 200 && html.text.includes("Kontant ind") && html.text.includes("200,00"), "printed Z-report shows cash in/out");
 
     // Next period: only the new movement.
-    const shift2 = (await pos("POST", "/api/v1/shifts/open", { openingFloat: 0 })).json?.data?.id;
+    const shift2 = (await pos("POST", "/api/v1/shifts/open", { openingFloat: 0, staffSessionId: manager })).json?.data?.id;
     await pos("POST", `/api/v1/shifts/${shift2}/cash-movements`, { type: "cash_in", amount: 50, reason: "Byttepenge", staffSessionId: manager });
     // A movement on another register must not land on this register's Z-report.
-    const shiftOther = (await pos2("POST", "/api/v1/shifts/open", { openingFloat: 0 })).json?.data?.id;
     const manager2 = (await pos2("POST", "/api/v1/staff/sessions/login", { username: `mg${stamp}`, password: "8642" })).json?.data?.session?.id;
+    const shiftOther = (await pos2("POST", "/api/v1/shifts/open", { openingFloat: 0, staffSessionId: manager2 })).json?.data?.id;
+    // A till books only on its own register's drawer.
+    const foreign = await pos("POST", "/api/v1/transactions", { staffSessionId: manager, shiftId: shiftOther, lines: [{ productId, quantity: 1 }], payments: [{ paymentMethodCode: "CASH", amount: 40 }] });
+    assert(foreign.status === 409, "a till cannot book a sale on another register's shift", JSON.stringify([foreign.status, foreign.json?.message]));
+    const pinned = await pos("POST", "/api/v1/transactions", { staffSessionId: manager, lines: [{ productId, quantity: 2 }], payments: [{ paymentMethodCode: "CASH", amount: 80 }] });
+    assert(pinned.status === 201 && pinned.json?.data?.shiftId === shift2, "a till sale without shiftId lands on the register's open shift", JSON.stringify([pinned.status, pinned.json?.data?.shiftId]));
+    const tiny = await pos("POST", "/api/v1/transactions", { staffSessionId: manager, lines: [{ productId, quantity: 0.0001 }], payments: [{ paymentMethodCode: "CASH", amount: 1 }] });
+    assert(tiny.status === 400, "a quantity with more than 3 decimals (which would round to 0) is refused", String(tiny.status));
+    const pinnedLine = pinned.json?.data?.lines?.[0]?.id;
+    const toCard = await pos("POST", `/api/v1/transactions/${pinned.json?.data?.id}/refund`, { staffSessionId: manager, lines: [{ lineId: pinnedLine, quantity: 1 }], refundPaymentMethodCode: "CARD" });
+    assert(toCard.status === 400, "a cash sale cannot be refunded to a card", JSON.stringify([toCard.status, toCard.json?.message]));
+    const cashBack = await pos("POST", `/api/v1/transactions/${pinned.json?.data?.id}/refund`, { staffSessionId: manager, lines: [{ lineId: pinnedLine, quantity: 1 }] });
+    assert(cashBack.status === 201 && cashBack.json?.data?.shiftId === shift2, "a till refund is paid from its own open drawer", JSON.stringify([cashBack.status, cashBack.json?.data?.shiftId]));
     const onTill2 = await pos2("POST", `/api/v1/shifts/${shiftOther}/cash-movements`, { type: "cash_out", amount: 30, reason: "Indkøb", staffSessionId: manager2 });
     assert(onTill2.status === 201, "second till records its own cash out", JSON.stringify(onTill2.json?.message));
-    const z2 = await pos("POST", "/api/v1/reports/z", {});
+    const z2 = await pos("POST", "/api/v1/reports/z", { staffSessionId: manager });
     assert(z2.status === 201 && z2.json?.data?.cashIn === 50 && z2.json?.data?.cashOut === 0 && z2.json?.data?.cashMovementCount === 1, "next Z-report counts only movements since the previous one, on its own register", JSON.stringify(z2.json?.data && [z2.json.data.cashIn, z2.json.data.cashOut]));
 
     // Portal (owner) on a shift opened in the portal: no till, no cashier.

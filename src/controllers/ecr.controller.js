@@ -311,7 +311,7 @@ export async function handleCreateTransaction(req, res, next) {
 export async function handleRefundTransaction(req, res, next) {
   try {
     const { id } = req.validated?.params || req.params;
-    const { idempotentReplay, ...item } = await refundPosTransaction(req.user.id, id, withIdempotencyKey(req));
+    const { idempotentReplay, ...item } = await refundPosTransaction(req.user.id, id, withIdempotencyKey(req), { fromTill: Boolean(req.device) });
     if (idempotentReplay) {
       return res
         .status(200)

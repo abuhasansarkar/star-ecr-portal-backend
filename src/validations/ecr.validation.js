@@ -12,7 +12,12 @@ const moneyField = z.preprocess(
     .max(10000000, "Amount exceeds maximum allowed value")
 );
 
-const positiveQtyField = z.coerce.number().gt(0, "Quantity must be greater than 0").max(100000);
+// Quantities are stored in thousandths (quantity_milli): at least 0.001 and at most 3 decimals, never rounded to 0.
+const positiveQtyField = z.coerce
+  .number()
+  .gt(0, "Quantity must be greater than 0")
+  .max(100000)
+  .refine((v) => Math.abs(v * 1000 - Math.round(v * 1000)) < 1e-6, "Quantity can have at most 3 decimals (e.g. 0.125)");
 
 const taxRateField = z.preprocess(
   (val) => {
@@ -314,7 +319,7 @@ export const refundTransactionSchema = z.object({
         .array(
           z.object({
             lineId: z.string().uuid("Invalid lineId"),
-            quantity: z.coerce.number().positive("Quantity must be greater than zero").max(100000),
+            quantity: positiveQtyField,
           })
         )
         .max(200)

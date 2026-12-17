@@ -83,6 +83,9 @@ async function run() {
     await owner.api("POST", "staff", { username: `wf${stamp}`, password: "1357", roleId: roles.data?.find((r) => r.name === "manager")?.id });
     const login = await till("POST", "staff/sessions/login", { username: `wf${stamp}`, password: "1357" });
     const staffSessionId = login.data?.session?.id;
+    // Cash goes into a drawer: the till opens its shift first.
+    const shift = await till("POST", "shifts/open", { openingFloat: 0, staffSessionId });
+    check(shift.status === 201, "the till opens its shift", shift);
     const sell = (amount) =>
       till("POST", "transactions", {
         staffSessionId,

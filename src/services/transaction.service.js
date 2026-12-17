@@ -18,7 +18,7 @@ import {
   syncOutboundQueue,
   productLinks,
 } from "../db/schema.js";
-import { eq, and, gte, lte, desc, asc, inArray, sql } from "drizzle-orm";
+import { eq, and, gte, lte, desc, asc, inArray, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { env } from "../config/env.js";
 import {
@@ -144,6 +144,25 @@ async function assertShiftOpen(tx, merchantId, shiftId) {
   }
 }
 
+/**
+ * A till books on its own register's open shift, so its cash lands in its own drawer: another
+ * register's shift is refused, and without a shiftId the open one is used. Null when none is open.
+ */
+async function tillShift(tx, merchantId, deviceId, shiftId) {
+  const [open] = await tx
+    .select({ id: shifts.id })
+    .from(shifts)
+    .where(and(eq(shifts.merchantId, merchantId), eq(shifts.deviceId, deviceId), isNull(shifts.endTime)))
+    .limit(1);
+  if (shiftId && shiftId !== open?.id) {
+    throw new ApiError(409, "This is not the open shift of this register. Send this register's own shift, or leave shiftId out.");
+  }
+  return open?.id ?? null;
+}
+
+const noDrawer = () =>
+  new ApiError(409, "Open a shift on this register before taking in or paying out cash.", [{ code: "SHIFT_REQUIRED_FOR_CASH" }]);
+
 async function validateActiveStaffSession(tx, merchantId, staffSessionId, staffUserId, deviceId) {
   if (!staffSessionId) return;
 
@@ -231,6 +250,8 @@ async function assertSameSale(tx, existingTx, payload) {
 
 export async function createPosTransaction(merchantId, payload, { fromTill = false } = {}) {
   await ensureDefaultPaymentMethods(merchantId);
+  // Taken from the request as sent, before the server fills in the till's shift, so a resend matches.
+  const fingerprint = payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null;
 
   return db.transaction(async (tx) => {
     // Serialize per merchant first so the idempotency check and receipt numbering are race-free.
@@ -277,6 +298,7 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
       payload.deviceId
     );
     await assertShiftOpen(tx, merchantId, payload.shiftId);
+    if (fromTill && payload.deviceId) payload.shiftId = await tillShift(tx, merchantId, payload.deviceId, payload.shiftId);
     await assertCustomerForSale(tx, merchantId, payload.customerId);
 
     if (payload.staffUserId) {
@@ -520,6 +542,10 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
     }
 
     const isTraining = payload.isTraining ?? false;
+    // Cash taken on a till must be counted in a drawer (training receipts move no money).
+    if (fromTill && payload.deviceId && !payload.shiftId && !isTraining && computedPayments.some((p) => methodById.get(p.paymentMethodId)?.isDigital === false)) {
+      throw noDrawer();
+    }
     const receiptNumber = await nextReceiptNumber(tx, merchantId);
 
     // SAF-T: sign at completion, with the exact id, time and amounts stored on the row.
@@ -555,7 +581,7 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
         grossAmountOre: totalGrossOre,
         roundingOre,
         clientTransactionId: payload.clientTransactionId ?? null,
-        checkoutFingerprint: payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null,
+        checkoutFingerprint: fingerprint,
         status: "completed",
         customerReference: payload.customerReference ?? null,
         customerId: payload.customerId ?? null,
@@ -616,7 +642,9 @@ export async function createPosTransaction(merchantId, payload, { fromTill = fal
   });
 }
 
-export async function refundPosTransaction(merchantId, transactionId, payload = {}) {
+export async function refundPosTransaction(merchantId, transactionId, payload = {}, { fromTill = false } = {}) {
+  // Taken from the request as sent, before the server fills in the till's shift, so a resend matches.
+  const fingerprint = payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null;
   return db.transaction(async (tx) => {
     if (payload.clientTransactionId) {
       // Same lock as sales, so two copies of one refund request are handled one after the other.
@@ -652,6 +680,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
     );
 
     await assertShiftOpen(tx, merchantId, payload.shiftId);
+    if (fromTill && payload.deviceId) payload.shiftId = await tillShift(tx, merchantId, payload.deviceId, payload.shiftId);
 
     if (payload.staffUserId) {
       await assertStaffRolePermission(tx, merchantId, payload.staffUserId, "refund");
@@ -724,9 +753,17 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
     // the cashier who made the sale; and a closed shift's cash count must not change afterwards.
     const refundStaffUserId = payload.staffUserId ?? null;
     let refundShiftId = payload.shiftId ?? null;
-    if (!refundShiftId && orig.shiftId) {
+    // A till always uses its own drawer (set above); only the portal falls back to the sale's open shift.
+    if (!refundShiftId && orig.shiftId && !fromTill) {
       const [saleShift] = await tx.select({ endTime: shifts.endTime }).from(shifts).where(eq(shifts.id, orig.shiftId)).limit(1);
       if (saleShift && !saleShift.endTime) refundShiftId = orig.shiftId;
+    }
+    if (fromTill && payload.deviceId && !refundShiftId && !orig.isTraining) {
+      const ids = [...new Set(plan.payments.filter((p) => p.amountOre !== 0).map((p) => p.paymentMethodId))];
+      const cash = ids.length
+        ? await tx.select({ id: paymentMethods.id }).from(paymentMethods).where(and(inArray(paymentMethods.id, ids), eq(paymentMethods.isDigital, false))).limit(1)
+        : [];
+      if (cash.length) throw noDrawer();
     }
 
     const refundId = crypto.randomUUID();
@@ -756,7 +793,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
         shiftId: refundShiftId,
         staffSessionId: payload.staffSessionId ?? null,
         clientTransactionId: payload.clientTransactionId ?? null,
-        checkoutFingerprint: payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null,
+        checkoutFingerprint: fingerprint,
         receiptNumber,
         netAmountOre: plan.netOre,
         totalVatAmountOre: plan.vatOre,
@@ -973,6 +1010,15 @@ async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments
   if (payload.refundPaymentMethodCode) {
     const method = methods.find((m) => m.code === payload.refundPaymentMethodCode.trim().toUpperCase());
     if (!method) throw new ApiError(400, `Payment method '${payload.refundPaymentMethodCode}' is not active for this merchant.`);
+    // Cash can always be paid back from the drawer. Money can only go back to a card (or another
+    // digital method) the customer paid with, and never more than was paid with it.
+    if (method.isDigital) {
+      const leftOre = (await refundableByMethod(tx, origPayments, priorRefunds)).get(method.id) || 0;
+      if (leftOre <= 0) {
+        throw new ApiError(400, `This sale was not paid with ${method.code}, so the refund cannot go to it. Refund in cash or to the method the customer paid with.`);
+      }
+      if (-grossOre > leftOre) throw new ApiError(400, `At most ${oreToDkk(leftOre)} DKK can go back to ${method.code}. Refund the rest in cash.`);
+    }
     shares = [{ method, amountOre: -grossOre }];
   } else {
     shares = await splitRefundByPayment(tx, { origPayments, priorRefunds, methods, amountOre: -grossOre });
@@ -1008,8 +1054,9 @@ async function planPartialRefund(tx, merchantId, { orig, origLines, origPayments
  * more to a method than it paid (less what went back to it before). A receipt paid with 50 DKK by card
  * and 30 DKK in cash can so be refunded with 50 to the card and the rest in cash.
  */
-async function splitRefundByPayment(tx, { origPayments, priorRefunds, methods, amountOre }) {
-  const paid = new Map(); // method id -> øre still refundable to it
+/** Øre still refundable per payment method: what the customer paid with it, less what went back to it before. */
+async function refundableByMethod(tx, origPayments, priorRefunds) {
+  const paid = new Map();
   const add = (id, ore) => paid.set(id, (paid.get(id) || 0) + ore);
   for (const p of origPayments) add(p.paymentMethodId, p.amountOre); // change is negative cash
   if (priorRefunds.length) {
@@ -1019,6 +1066,11 @@ async function splitRefundByPayment(tx, { origPayments, priorRefunds, methods, a
       .where(inArray(transactionPayments.transactionId, priorRefunds.map((r) => r.id)));
     for (const p of earlier) add(p.paymentMethodId, p.amountOre);
   }
+  return paid;
+}
+
+async function splitRefundByPayment(tx, { origPayments, priorRefunds, methods, amountOre }) {
+  const paid = await refundableByMethod(tx, origPayments, priorRefunds); // method id -> øre still refundable to it
   const ranked = [...paid.entries()]
     .map(([id, leftOre]) => ({ method: methods.find((m) => m.id === id), leftOre }))
     .filter((r) => r.method && r.leftOre > 0)

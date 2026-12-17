@@ -285,6 +285,9 @@ async function run() {
     const tillSaleBody = (extra) => ({ lines: [{ productName: "Kaffe", quantity: 1, unitPrice: 25, vatRate: 25, isTaxInclusive: true }], payments: [{ paymentMethodCode: "CASH", amount: 25 }], ...extra });
     const saleNoSession = await till("POST", "/api/v1/transactions", tillSaleBody({ staffUserId: bossStaff.json?.data?.id }));
     assert(saleNoSession.status === 403 && saleNoSession.json?.errors?.[0]?.code === "STAFF_SESSION_REQUIRED", "R1: a till sale without a cashier session is refused", j(saleNoSession));
+    // Cash needs an open shift on the till's register (F-02).
+    const tillShift = await till("POST", "/api/v1/shifts/open", { openingFloat: 0, staffSessionId: cashierSession });
+    assert(tillShift.status === 201, "the till opens its shift with the signed-in cashier", j(tillShift));
     const saleOk = await till("POST", "/api/v1/transactions", tillSaleBody({ staffSessionId: cashierSession, staffUserId: bossStaff.json?.data?.id }));
     assert(saleOk.status === 201 && saleOk.json?.data?.staffUserId === cashierStaff.json?.data?.id, "R1: a till sale is recorded on the signed-in cashier, whatever staffUserId says", j(saleOk));
     const refundNoSession = await till("POST", `/api/v1/transactions/${saleOk.json?.data?.id}/refund`, {});

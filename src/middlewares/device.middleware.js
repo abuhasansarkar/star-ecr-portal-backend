@@ -59,6 +59,9 @@ const DEVICE_ALLOWLIST = [
  * (staffSessionId), and the staff member is taken from that session, never from the request.
  */
 const STAFF_SESSION_REQUIRED = [
+  // Opening a drawer and closing the day are done by a signed-in cashier, like every cash operation.
+  ["POST", /^\/shifts\/open$/],
+  ["POST", /^\/reports\/z$/],
   ["POST", /^\/transactions$/],
   ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
   ["POST", new RegExp(`^/shifts/${UUID}/close$`)],
