@@ -153,7 +153,11 @@ async function run() {
 
     for (const folder of collection.item) {
       console.log(`\n--- ${folder.name} ---`);
-      for (const item of folder.item) await runItem(item);
+      // Subfolders (folder 11 has one) run in place, in order.
+      const runAll = async (items) => {
+        for (const item of items) await (item.item ? runAll(item.item) : runItem(item));
+      };
+      await runAll(folder.item);
     }
   } catch (error) {
     console.error("Suite crashed:", error);

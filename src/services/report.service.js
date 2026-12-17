@@ -118,6 +118,21 @@ async function computeTotals(executor, merchantId, scope, previous) {
         AND t.receipt_number > ${fromTraining} AND t.receipt_number <= ${marks.training_max}`)
   );
 
+  // Cash in / cash out since the previous Z of this scope (older Z-reports have no watermark: 0).
+  const movementScope = scope.deviceId ? sql`m.device_id = ${scope.deviceId}` : sql`m.device_id IS NULL`;
+  const fromMovement = previous?.cashMovementWatermark ?? 0;
+  const [movements] = rowsOf(
+    await executor.execute(sql`
+      WITH mark AS (SELECT COALESCE(MAX(movement_number), 0)::int AS max FROM cash_movements WHERE merchant_id = ${merchantId})
+      SELECT mark.max AS watermark,
+        COUNT(m.id)::int AS count,
+        COALESCE(SUM(m.amount_ore) FILTER (WHERE m.type = 'cash_in'), 0)::bigint AS in_ore,
+        COALESCE(SUM(m.amount_ore) FILTER (WHERE m.type = 'cash_out'), 0)::bigint AS out_ore
+      FROM mark LEFT JOIN cash_movements m ON m.merchant_id = ${merchantId} AND ${movementScope}
+        AND m.movement_number > ${fromMovement} AND m.movement_number <= mark.max
+      GROUP BY mark.max`)
+  );
+
   const n = (v) => Number(v || 0);
   const grossSalesOre = n(totals.gross_sales_ore);
   const refundsOre = n(totals.refunds_ore);
@@ -150,6 +165,10 @@ async function computeTotals(executor, merchantId, scope, previous) {
     grandTotalSalesOre: n(previous?.grandTotalSalesOre) + grossSalesOre,
     grandTotalRefundsOre: n(previous?.grandTotalRefundsOre) + refundsOre,
     grandTotalOre: n(previous?.grandTotalOre) + grossOre,
+    cashMovementWatermark: n(movements.watermark),
+    cashMovementCount: n(movements.count),
+    cashInOre: n(movements.in_ore),
+    cashOutOre: n(movements.out_ore),
   };
 }
 
@@ -164,6 +183,10 @@ function computeZHash(record) {
     record.grossSalesOre, record.refundsOre, record.netOre, record.vatOre, record.grossOre, record.roundingOre,
     record.trainingCount, record.trainingGrossOre, record.vatBreakdown, record.paymentBreakdown,
     record.grandTotalSalesOre, record.grandTotalRefundsOre, record.grandTotalOre,
+    // Reports made before cash in/out existed (migration 0027) keep the hash they were made with.
+    ...(record.cashMovementWatermark == null
+      ? []
+      : [record.cashMovementWatermark, record.cashMovementCount, record.cashInOre, record.cashOutOre]),
   ]);
   return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
 }
@@ -210,6 +233,10 @@ export function serializeReport(row, { type = "Z", scopeLabel } = {}) {
     grandTotalSales: ore(row.grandTotalSalesOre),
     grandTotalRefunds: ore(row.grandTotalRefundsOre),
     grandTotal: ore(row.grandTotalOre),
+    // Cash put into / taken out of the drawer (not sales). Null on reports made before this existed.
+    cashMovementCount: row.cashMovementWatermark == null ? null : row.cashMovementCount,
+    cashIn: row.cashMovementWatermark == null ? null : ore(row.cashInOre),
+    cashOut: row.cashMovementWatermark == null ? null : ore(row.cashOutOre),
     hash: row.hash ?? null,
     prevHash: row.prevHash ?? null,
     createdAt: row.createdAt ?? null,
@@ -316,6 +343,8 @@ export async function createZReport(merchantId, deviceId, actorUserId) {
         transactionCount: inserted.transactionCount,
         grossOre: inserted.grossOre,
         vatOre: inserted.vatOre,
+        cashInOre: inserted.cashInOre,
+        cashOutOre: inserted.cashOutOre,
         grandTotalOre: inserted.grandTotalOre,
         hash: inserted.hash,
       },

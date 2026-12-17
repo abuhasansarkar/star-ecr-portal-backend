@@ -227,6 +227,29 @@ export const closeShiftSchema = z.object({
   }),
 });
 
+// Cash in / cash out (float top-up, bank drop, small purchase paid from the drawer)
+export const createCashMovementSchema = z.object({
+  params: uuidParam,
+  body: z.object({
+    type: z.enum(["cash_in", "cash_out"], { error: "type must be cash_in or cash_out" }),
+    amount: moneyField.refine((v) => v > 0, "Amount must be more than 0"),
+    reason: z.string().trim().min(1, "Give a reason").max(200),
+    // Created by the till with the movement, so a resend after a lost answer is not booked twice.
+    clientMovementId: z.string().trim().min(8).max(64).optional(),
+    // When it happened on the till, if it is sent later (offline).
+    occurredAt: z
+      .string()
+      .datetime({ offset: true })
+      .refine((v) => new Date(v).getTime() <= Date.now() + 24 * 3_600_000, "occurredAt cannot be in the future")
+      .optional(),
+    /** From a till: the signed-in cashier's session (the server takes the staff member from it). */
+    staffSessionId: z.string().uuid().nullable().optional(),
+    staffUserId: z.string().uuid().nullable().optional(),
+  }),
+});
+
+export const shiftIdSchema = z.object({ params: uuidParam });
+
 // Transactions & Refunds
 export const createTransactionSchema = z.object({
   body: z.object({

@@ -7,6 +7,27 @@ import {
   pairDevice,
   revokeDevice,
 } from "../services/device.service.js";
+import { listDeviceLogs, storeDeviceLogs } from "../services/deviceLog.service.js";
+
+/** Till: sends a batch of diagnostic log lines. */
+export async function handleStoreDeviceLogs(req, res, next) {
+  try {
+    const result = await storeDeviceLogs(req.user.id, req.device, req.body.entries);
+    return res.status(201).json(new ApiResponse(201, result, "Logs received"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Portal: a till's logs, newest first. */
+export async function handleListDeviceLogs(req, res, next) {
+  try {
+    const { params, query } = req.validated;
+    return res.status(200).json(new ApiResponse(200, await listDeviceLogs(req.user.id, params.id, query), "Device logs retrieved"));
+  } catch (error) {
+    next(error);
+  }
+}
 
 export async function handleCreatePairingCode(req, res, next) {
   try {

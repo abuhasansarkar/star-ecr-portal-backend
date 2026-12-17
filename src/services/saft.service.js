@@ -82,6 +82,8 @@ const JOURNAL_EVENTS = {
   STAFF_LOGOUT: { id: "E-LOGOUT", code: "13004", desc: "Medarbejder logget ud" },
   SHIFT_OPEN: { id: "E-SHIFTOPEN", code: "13999", desc: "Vagt åbnet (byttepenge talt op)" },
   SHIFT_CLOSE: { id: "E-SHIFTCLOSE", code: "13999", desc: "Vagt lukket (kasse optalt)" },
+  CASH_IN: { id: "E-CASHIN", code: "13999", desc: "Kontant indbetaling i kassen" },
+  CASH_OUT: { id: "E-CASHOUT", code: "13999", desc: "Kontant udbetaling fra kassen" },
   SALE: { id: "E-SALESRECEIPT", code: "13012", desc: "Salgskvittering udskrevet" },
   REFUND: { id: "E-RETURNRECEIPT", code: "13013", desc: "Returkvittering udskrevet" },
   TRAINING_SALE: { id: "E-TRAINING", code: "13017", desc: "Træningskvittering" },
@@ -125,6 +127,9 @@ function journalEventText(e, data) {
       return data.receiptNumber != null ? `Kopi af kvittering nr. ${data.receiptNumber}` : null;
     case "X_REPORT":
       return data.nextZNumber != null ? `X-rapport før Z-rapport nr. ${data.nextZNumber}` : "X-rapport";
+    case "CASH_IN":
+    case "CASH_OUT":
+      return data.amount != null ? `${data.amount} DKK: ${String(data.reason || "").slice(0, 150)}` : null;
     case "SAFT_EXPORT":
       return data.periodStart ? `Eksport ${data.periodStart} - ${data.periodEnd}` : null;
     default:

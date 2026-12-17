@@ -8,12 +8,14 @@ import {
   handleListDevices,
   handlePairDevice,
   handleRevokeDevice,
+  handleStoreDeviceLogs,
+  handleListDeviceLogs,
 } from "../controllers/device.controller.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
-import { rejectDevices } from "../middlewares/device.middleware.js";
+import { rejectDevices, requireDevice } from "../middlewares/device.middleware.js";
 import { validate } from "../middlewares/validate.middleware.js";
 import { ApiError } from "../utils/ApiError.js";
-import { createPairingCodeSchema, deviceIdParamSchema, pairDeviceSchema } from "../validations/device.validation.js";
+import { createPairingCodeSchema, deviceIdParamSchema, deviceLogListSchema, deviceLogsSchema, pairDeviceSchema } from "../validations/device.validation.js";
 
 const router = Router();
 
@@ -24,6 +26,8 @@ router.post("/pair", validate(pairDeviceSchema), handlePairDevice);
 router.get("/me", (req, res, next) => (req.device ? next() : next(new ApiError(401, "Device token required."))), handleDeviceMe);
 
 deviceSyncRoutes(router);
+// Device: diagnostic logs from the till (not fiscal records, those go to /skat/journal-events).
+router.post("/logs", requireAuth, requireDevice, validate(deviceLogsSchema), handleStoreDeviceLogs);
 // Portal (merchant session only)
 router.use(requireAuth, rejectDevices, requireCompletedMerchant);
 portalDeviceRoutes(router);
@@ -32,5 +36,6 @@ router.get("/pairing-codes", handleListPairingCodes);
 router.post("/pairing-codes", validate(createPairingCodeSchema), handleCreatePairingCode);
 router.delete("/pairing-codes/:id", validate(deviceIdParamSchema), handleCancelPairingCode);
 router.post("/:id/revoke", validate(deviceIdParamSchema), handleRevokeDevice);
+router.get("/:id/logs", validate(deviceLogListSchema), handleListDeviceLogs);
 
 export default router;

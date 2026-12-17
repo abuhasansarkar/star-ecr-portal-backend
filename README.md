@@ -35,6 +35,7 @@ npm run dev                   # http://localhost:5000, restarts on change
 | `npm run jobs:run` | Run one pass of the background jobs and print a summary |
 | `npm run db:backup` | `pg_dump` backup with verification and retention (`scripts/backup-db.sh`) |
 | `npm run test:skat` | Till signing: format checks (no database), then the HTTP suite |
+| `npm run test:till` | Cash in/out and till logs |
 | `npm run saft:validate` | Check generated SAF-T files against the XSD in `compliance/saft/` |
 
 ## Layout
@@ -50,7 +51,7 @@ src/services/payments/   card terminal providers (simulator today)
 src/services/billing/    subscription billing providers (manual bank transfer, simulator)
 src/jobs/scheduler.js    background jobs (renewals, overdue, offline registers, alert emails)
 src/middlewares/         auth, device tokens, validation, request log, errors
-drizzle/                 SQL migrations (0000–0021)
+drizzle/                 SQL migrations (0000–0027)
 tests/                   integration suites (each starts the app on its own port)
 scripts/                 backup, job runner, SAF-T validation
 compliance/saft/         put the official SAF-T Cash Register XSD here
@@ -72,8 +73,8 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 2. **POS devices** send `Authorization: Bearer <device token>` from pairing (`/api/v1/devices/pair`).
    - A device can reach only an allow-list of till endpoints (`src/middlewares/device.middleware.js`).
 3. **StarPay staff** (`user.role = 'admin'` plus an active row in `platform_members`, with two-factor) use `/api/v1/admin/*`, and by role `/auth/admin/*` and `/auth/crypto-whitelist*`. They cannot use the merchant API. Roles, first Super Admin and rollback: `docs/PLATFORM_ADMIN.md`.
-4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`; at most 60 attempts per 15 minutes per IP address, and 5 wrong PINs lock that account for 15 minutes; refusals carry a reason code in `errors[0].code`). POS role permissions are deny-by-default: `sale`, `refund`, `discount`, `shiftClose` and `customerBalance` are enforced by the API; `cashInOut`, `catalogEdit` and `systemSettings` by the till; `fullControl` grants all. Staff accounts can have an end date (`expiresAt`) and allowed login days/hours (`loginDays` bitmask, `loginFrom`/`loginTo`, Danish time).
-   - **A till must send `staffSessionId`** with sales, refunds, shift close and points (`POST /transactions`, `/transactions/:id/refund`, `/shifts/:id/close`, `/customers/:id/points`). The session must be open, started on that register and at most 12 hours old. The staff member is taken from the session, so any `staffUserId` the till sends is ignored. The account's end date and allowed hours are checked again on every call. Cashier PINs such as `0000`, `1234` or `4321` are refused. With `blockOtherBranchLogin` on, a cashier cannot log in on another branch's register (`STAFF_OTHER_BRANCH`). Logins from the portal's tester are marked `source: "portal"` in the journal. Refusal codes: `STAFF_SESSION_REQUIRED`, `STAFF_SESSION_NOT_FOUND`, `STAFF_SESSION_ENDED`, `STAFF_SESSION_OTHER_REGISTER`, `STAFF_SESSION_EXPIRED` (sign in again), `STAFF_INACTIVE`, `STAFF_EXPIRED`, `STAFF_OUTSIDE_HOURS`.
+4. **Cashiers** do not log in to the API themselves. A device starts a staff PIN session (`/staff/sessions/login`; at most 60 attempts per 15 minutes per IP address, and 5 wrong PINs lock that account for 15 minutes; refusals carry a reason code in `errors[0].code`). POS role permissions are deny-by-default: `sale`, `refund`, `discount`, `shiftClose`, `cashInOut` and `customerBalance` are enforced by the API; `catalogEdit` and `systemSettings` by the till; `fullControl` grants all. Staff accounts can have an end date (`expiresAt`) and allowed login days/hours (`loginDays` bitmask, `loginFrom`/`loginTo`, Danish time).
+   - **A till must send `staffSessionId`** with sales, refunds, shift close, cash in/out and points (`POST /transactions`, `/transactions/:id/refund`, `/shifts/:id/close`, `/shifts/:id/cash-movements`, `/customers/:id/points`). The session must be open, started on that register and at most 12 hours old. The staff member is taken from the session, so any `staffUserId` the till sends is ignored. The account's end date and allowed hours are checked again on every call. Cashier PINs such as `0000`, `1234` or `4321` are refused. With `blockOtherBranchLogin` on, a cashier cannot log in on another branch's register (`STAFF_OTHER_BRANCH`). Logins from the portal's tester are marked `source: "portal"` in the journal. Refusal codes: `STAFF_SESSION_REQUIRED`, `STAFF_SESSION_NOT_FOUND`, `STAFF_SESSION_ENDED`, `STAFF_SESSION_OTHER_REGISTER`, `STAFF_SESSION_EXPIRED` (sign in again), `STAFF_INACTIVE`, `STAFF_EXPIRED`, `STAFF_OUTSIDE_HOURS`.
 5. **VAT rates and revenue accounts are create-only.** After creation only `isDefault` and `isActive` can change; DELETE returns 405. Inactive ones stay on existing products but cannot be picked for new ones.
 
 ## Integrity rules
@@ -83,6 +84,8 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 - **Hash-chained journal.** Every event stores `chain_seq`, `prev_hash` and a SHA-256 `hash`. Check it with `GET /api/v1/compliance/journal/verify`. Z-reports have their own chain (`GET /api/v1/reports/z/verify`).
 - **Records signed on the till.** A paired register can sign its own receipts, journal events and Z-reports (`/api/v1/skat/*`, tables `skat_*`). The API verifies each signature and reports chain gaps. They are separate from `pos_transactions` and are not in the SAF-T export. See `docs/SKAT-TILL-SIGNING.md`.
 - **Idempotent sales.** A retry with the same `clientTransactionId` or `Idempotency-Key` returns the original sale.
+- **Cash in / cash out.** `POST /api/v1/shifts/:id/cash-movements` (`type` `cash_in` or `cash_out`, `amount`, `reason`, optional `clientMovementId` for safe resends and `occurredAt`) on an open shift; `GET` lists them with totals. Append-only (`cash_movements`), numbered without gaps, journaled as `CASH_IN` / `CASH_OUT`, and counted in the shift's expected cash (float + cash sales + cash in − cash out) and in X/Z-reports (`cashIn`, `cashOut`, `cashMovementCount`; Z-reports made before migration 0027 show `null` and keep their original hash). Cash movements are not sent to e-conomic: they are not sales.
+- **Till logs.** A till sends diagnostic lines with `POST /api/v1/devices/logs` (1–200 per request, deduplicated by `clientLogId`, at most 20,000 per till per 24 hours); the portal reads them with `GET /api/v1/devices/:id/logs`. Kept 30 days. Not fiscal: signed register events go to `/api/v1/skat/journal-events`.
 - **Catalog VAT is authoritative.** Lines that reference a product cannot override its VAT.
 - **Training receipts** have their own numbering and are left out of SAF-T and totals.
 - **Billing never blocks sales.** An expired trial or an overdue invoice only blocks adding registers, branches, staff or team members.
@@ -98,6 +101,7 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 - **Background jobs** run every `JOBS_INTERVAL_SECONDS` (default 300). A PostgreSQL advisory lock means only one instance works when several run. Each pass:
   - brings subscriptions up to date (trial end, monthly renewal and invoice, overdue, cancel at period end);
   - checks for offline registers and trials about to end;
+  - deletes till logs older than 30 days;
   - emails the owner about critical alerts, offline registers, trial reminders and new invoices.
 - **Start-up checks.**
   - The server refuses to start if the database schema is behind the code.

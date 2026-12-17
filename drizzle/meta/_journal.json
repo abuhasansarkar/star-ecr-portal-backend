@@ -190,6 +190,13 @@
       "when": 1797480000000,
       "tag": "0026_accounting_economic",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1797560000000,
+      "tag": "0027_cash_movements_device_logs",
+      "breakpoints": true
     }
   ]
 }

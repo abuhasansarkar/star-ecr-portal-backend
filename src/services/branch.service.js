@@ -14,6 +14,7 @@ import {
   posTransactions,
   transactionPayments,
   electronicJournalEvents,
+  cashMovements,
 } from "../db/schema.js";
 import { eq, ne, and, desc, asc, inArray, isNull, sql } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
@@ -313,8 +314,8 @@ const STAFF_MAX_FAILED_ATTEMPTS = 5;
 // Lockout duration is 15 minutes (see the INTERVAL literal in loginStaffSession).
 
 /**
- * POS role rights. The backend enforces sale, refund, discount, shiftClose and customerBalance;
- * cashInOut, catalogEdit and systemSettings are enforced by the till (no backend endpoint yet).
+ * POS role rights. The backend enforces sale, refund, discount, shiftClose, cashInOut and customerBalance;
+ * catalogEdit and systemSettings are enforced by the till (no backend endpoint for them).
  * fullControl grants every right.
  */
 export const POS_PERMISSION_KEYS = [
@@ -775,6 +776,34 @@ async function cashByShift(executor, merchantId, shiftIds) {
   return new Map(rows.map((r) => [r.shiftId, Number(r.cashNetOre)]));
 }
 
+/** Cash put in and taken out per shift (cash_movements), in øre, by shift id. */
+export async function cashMovementTotalsByShift(executor, merchantId, shiftIds) {
+  if (!shiftIds.length) return new Map();
+  const rows = await executor
+    .select({
+      shiftId: cashMovements.shiftId,
+      inOre: sql`COALESCE(SUM(${cashMovements.amountOre}) FILTER (WHERE ${cashMovements.type} = 'cash_in'), 0)::bigint`,
+      outOre: sql`COALESCE(SUM(${cashMovements.amountOre}) FILTER (WHERE ${cashMovements.type} = 'cash_out'), 0)::bigint`,
+      count: sql`COUNT(*)::int`,
+    })
+    .from(cashMovements)
+    .where(and(eq(cashMovements.merchantId, merchantId), inArray(cashMovements.shiftId, shiftIds)))
+    .groupBy(cashMovements.shiftId);
+  return new Map(rows.map((r) => [r.shiftId, { inOre: Number(r.inOre), outOre: Number(r.outOre), count: Number(r.count) }]));
+}
+
+const NO_MOVEMENTS = { inOre: 0, outOre: 0, count: 0 };
+
+/** Cash that should be in the drawer: opening float + cash taken (change and refunds included) + cash in − cash out. */
+export async function expectedCashOre(executor, merchantId, shift) {
+  const [cash, moves] = await Promise.all([
+    cashByShift(executor, merchantId, [shift.id]),
+    cashMovementTotalsByShift(executor, merchantId, [shift.id]),
+  ]);
+  const m = moves.get(shift.id) || NO_MOVEMENTS;
+  return shift.openingFloatOre + (cash.get(shift.id) || 0) + m.inOre - m.outOre;
+}
+
 export async function listShifts(merchantId) {
   const rows = await db
     .select()
@@ -784,7 +813,16 @@ export async function listShifts(merchantId) {
     .limit(50);
   // Open shifts show the cash that should be in the drawer now, to compare with the count.
   const cash = await cashByShift(db, merchantId, rows.filter((r) => !r.endTime).map((r) => r.id));
-  return rows.map((r) => ({ ...serializeShift(r), expectedCash: r.endTime ? null : oreToDkk(r.openingFloatOre + (cash.get(r.id) || 0)) }));
+  const moves = await cashMovementTotalsByShift(db, merchantId, rows.map((r) => r.id));
+  return rows.map((r) => {
+    const m = moves.get(r.id) || NO_MOVEMENTS;
+    return {
+      ...serializeShift(r),
+      cashIn: oreToDkk(m.inOre),
+      cashOut: oreToDkk(m.outOre),
+      expectedCash: r.endTime ? null : oreToDkk(r.openingFloatOre + (cash.get(r.id) || 0) + m.inOre - m.outOre),
+    };
+  });
 }
 
 export async function openShift(merchantId, payload) {
@@ -855,7 +893,8 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
     if (staffUserId) await assertStaffRolePermission(tx, merchantId, staffUserId, "shiftClose");
 
     const cash = await cashByShift(tx, merchantId, [shiftId]);
-    const expectedCashOre = existing.openingFloatOre + (cash.get(shiftId) || 0);
+    const moves = (await cashMovementTotalsByShift(tx, merchantId, [shiftId])).get(shiftId) || NO_MOVEMENTS;
+    const expectedCashOre = existing.openingFloatOre + (cash.get(shiftId) || 0) + moves.inOre - moves.outOre;
     const closingCashCountedOre = dkkToOre(closingCashCounted);
     const cashDifferenceOre = closingCashCountedOre - expectedCashOre;
 
@@ -894,11 +933,13 @@ export async function closeShift(merchantId, shiftId, { closingCashCounted, devi
         shiftId: closed.id,
         openedByStaffUserId: closed.staffUserId,
         expectedCash: oreToDkk(expectedCashOre),
+        cashIn: oreToDkk(moves.inOre),
+        cashOut: oreToDkk(moves.outOre),
         closingCashCounted,
         cashDifference: oreToDkk(cashDifferenceOre),
       },
     });
 
-    return serializeShift(closed);
+    return { ...serializeShift(closed), expectedCash: oreToDkk(expectedCashOre), cashIn: oreToDkk(moves.inOre), cashOut: oreToDkk(moves.outOre) };
   });
 }

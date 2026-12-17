@@ -796,6 +796,11 @@ export const zReports = pgTable(
     grandTotalSalesOre: bigint("grand_total_sales_ore", { mode: "number" }).notNull(),
     grandTotalRefundsOre: bigint("grand_total_refunds_ore", { mode: "number" }).notNull(),
     grandTotalOre: bigint("grand_total_ore", { mode: "number" }).notNull(),
+    // Cash in/out covered by the report (migration 0027). Null on older reports.
+    cashMovementWatermark: integer("cash_movement_watermark"),
+    cashMovementCount: integer("cash_movement_count"),
+    cashInOre: bigint("cash_in_ore", { mode: "number" }),
+    cashOutOre: bigint("cash_out_ore", { mode: "number" }),
     prevHash: varchar("prev_hash", { length: 64 }).notNull(),
     hash: varchar("hash", { length: 64 }).notNull(),
     generatedByUserId: text("generated_by_user_id").references(() => user.id, { onDelete: "set null" }),
@@ -1677,5 +1682,72 @@ export const skatFiscalAuditLogs = pgTable(
   (table) => [
     check("skat_fiscal_audit_logs_audit_category_check", sql`audit_category IN (${sqlList(SKAT_AUDIT_CATEGORIES)})`),
     index("idx_skat_audit_merchant_date").on(table.merchantId, table.recordedAt),
+  ]
+);
+
+/**
+ * Cash put into or taken out of a drawer outside a sale (migration 0027). Append-only (trigger),
+ * numbered without gaps per merchant under the receipt lock so Z-reports can cover them exactly.
+ */
+export const cashMovements = pgTable(
+  "cash_movements",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
+    movementNumber: integer("movement_number").notNull(),
+    shiftId: uuid("shift_id")
+      .notNull()
+      .references(() => shifts.id, { onDelete: "restrict" }),
+    branchId: uuid("branch_id").references(() => branches.id, { onDelete: "restrict" }),
+    deviceId: uuid("device_id").references(() => posRegisters.id, { onDelete: "restrict" }),
+    staffUserId: uuid("staff_user_id").references(() => posStaffAccounts.id, { onDelete: "restrict" }),
+    staffSessionId: uuid("staff_session_id"),
+    actorUserId: text("actor_user_id"),
+    type: varchar("type", { length: 10 }).notNull(),
+    amountOre: integer("amount_ore").notNull(),
+    reason: varchar("reason", { length: 200 }).notNull(),
+    clientMovementId: varchar("client_movement_id", { length: 64 }),
+    occurredAt: timestamp("occurred_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+  },
+  (table) => [
+    check("cash_movements_type_check", sql`type IN ('cash_in', 'cash_out')`),
+    check("cash_movements_amount_ore_check", sql`amount_ore > 0`),
+    uniqueIndex("cash_movements_merchant_number_idx").on(table.merchantId, table.movementNumber),
+    uniqueIndex("cash_movements_merchant_client_idx")
+      .on(table.merchantId, table.clientMovementId)
+      .where(sql`client_movement_id IS NOT NULL`),
+    index("cash_movements_shift_idx").on(table.shiftId),
+  ]
+);
+
+/** Diagnostic logs sent by tills, for support (migration 0027). Not fiscal; kept 30 days. */
+export const deviceLogs = pgTable(
+  "device_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    registerId: uuid("register_id")
+      .notNull()
+      .references(() => posRegisters.id, { onDelete: "cascade" }),
+    deviceTokenId: uuid("device_token_id").references(() => posDeviceTokens.id, { onDelete: "set null" }),
+    clientLogId: varchar("client_log_id", { length: 64 }),
+    level: varchar("level", { length: 8 }).notNull(),
+    tag: varchar("tag", { length: 60 }),
+    message: varchar("message", { length: 2000 }).notNull(),
+    context: jsonb("context"),
+    appVersion: varchar("app_version", { length: 50 }),
+    loggedAt: timestamp("logged_at", { withTimezone: true, mode: "date" }).notNull(),
+    receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }).defaultNow().notNull(),
+  },
+  (table) => [
+    check("device_logs_level_check", sql`level IN ('debug', 'info', 'warn', 'error')`),
+    uniqueIndex("device_logs_register_client_idx").on(table.registerId, table.clientLogId).where(sql`client_log_id IS NOT NULL`),
+    index("device_logs_register_logged_idx").on(table.registerId, table.loggedAt),
+    index("device_logs_received_idx").on(table.receivedAt),
   ]
 );

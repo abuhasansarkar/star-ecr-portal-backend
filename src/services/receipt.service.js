@@ -232,6 +232,8 @@ export async function renderReportHtml(merchantId, report) {
     <table>${report.vatBreakdown.map((v) => row(`${formatBpsDa(Math.round(v.rate * 100))}% af ${dkk(v.net)}`, dkk(v.vat), "small")).join("") || row("Ingen", "", "small")}</table>
     <hr><div class="small"><strong>Betalinger</strong></div>
     <table>${report.paymentBreakdown.map((p) => row(`${escapeHtml(p.description || p.code)} (${p.count})`, dkk(p.amount), "small")).join("") || row("Ingen", "", "small")}</table>
+    ${report.cashIn == null ? "" : `<hr><div class="small"><strong>Kontant ind/ud (ikke salg)</strong></div>
+    <table>${row(`Kontant ind`, dkk(report.cashIn), "small")}${row(`Kontant ud`, dkk(report.cashOut), "small")}${row(`Antal`, String(report.cashMovementCount), "small")}</table>`}
     <hr>
     <table class="small">
       ${row(`Træning (${report.trainingCount}), ikke medregnet`, dkk(report.trainingGross))}

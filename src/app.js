@@ -167,6 +167,8 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 // 4. Body parsers (only after Better Auth handler)
 // Signed till receipts carry a full snapshot of every line, so long receipts exceed 100 kB.
 app.use("/api/v1/skat", express.json({ limit: "1mb" }));
+// A batch of up to 200 till log lines.
+app.use("/api/v1/devices/logs", express.json({ limit: "1mb" }));
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 app.use(cookieParser());

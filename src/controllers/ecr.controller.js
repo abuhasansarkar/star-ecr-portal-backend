@@ -1,4 +1,5 @@
 import { isPilotMerchant, requirePilotCheckout } from "../services/pilotPolicy.js";
+import { createCashMovement, listCashMovements } from "../services/cashMovement.service.js";
 import {
   listBranches,
   createBranch,
@@ -216,6 +217,34 @@ export async function handleCloseShift(req, res, next) {
     const { id } = req.validated?.params || req.params;
     const item = await closeShift(req.user.id, id, { ...req.body, deviceId: req.device?.registerId ?? null });
     return res.status(200).json(new ApiResponse(200, item, "Shift closed successfully"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+// Cash in / cash out
+export async function handleCreateCashMovement(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const { movement, replay, expectedCash } = await createCashMovement(req.user.id, id, {
+      ...req.body,
+      deviceId: req.device?.registerId ?? null,
+      actorUserId: req.actor?.id ?? req.user.id,
+    });
+    if (replay) {
+      return res.status(200).json(new ApiResponse(200, { ...movement, idempotentReplay: true }, "Cash movement already recorded for this clientMovementId"));
+    }
+    return res.status(201).json(new ApiResponse(201, { ...movement, expectedCash, idempotentReplay: false }, "Cash movement recorded"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function handleListCashMovements(req, res, next) {
+  try {
+    const { id } = req.validated?.params || req.params;
+    const data = await listCashMovements(req.user.id, id, { deviceId: req.device?.registerId ?? null });
+    return res.status(200).json(new ApiResponse(200, data, "Cash movements retrieved successfully"));
   } catch (error) {
     next(error);
   }

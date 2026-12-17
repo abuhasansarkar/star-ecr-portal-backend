@@ -4,6 +4,7 @@ import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
 import { syncAllSubscriptions } from "../services/billing.service.js";
 import { retryDueDeliveries } from "../services/accounting/deliveries.js";
+import { purgeOldDeviceLogs } from "../services/deviceLog.service.js";
 import { releaseOrphanedCardPayments } from "../services/payment.service.js";
 import { createNotification, dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
 import { teamMembers, user } from "../db/schema.js";
@@ -94,7 +95,11 @@ export async function runJobsOnce() {
       const expiredCheck = await checkExpiredTeamMembers();
       const campaigns = await sendDueCampaigns();
       const emails = await dispatchNotificationEmails();
-      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, campaigns, emails, accounting };
+      const deviceLogs = await purgeOldDeviceLogs().catch((error) => {
+        log("warn", "Deleting old till logs failed", errorFields(error));
+        return { failed: true };
+      });
+      return { deviceLogs, subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, campaigns, emails, accounting };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [JOBS_LOCK_KEY]);
     }

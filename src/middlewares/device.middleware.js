@@ -14,6 +14,7 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/devices\/(sync-events|sync-status)$/],
   ["POST", /^\/devices\/(push-token|sync-events\/ack|announcements\/ack)$/],
   ["DELETE", /^\/devices\/push-token$/],
+  ["POST", /^\/devices\/logs$/],
   ["GET", /^\/devices\/me$/],
   ["GET", /^\/products$/],
   ["GET", /^\/products\/sync$/],
@@ -29,6 +30,8 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/shifts$/],
   ["POST", /^\/shifts\/open$/],
   ["POST", new RegExp(`^/shifts/${UUID}/close$`)],
+  ["GET", new RegExp(`^/shifts/${UUID}/cash-movements$`)],
+  ["POST", new RegExp(`^/shifts/${UUID}/cash-movements$`)],
   ["POST", /^\/transactions$/],
   ["GET", new RegExp(`^/transactions/${UUID}$`)],
   ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
@@ -59,6 +62,7 @@ const STAFF_SESSION_REQUIRED = [
   ["POST", /^\/transactions$/],
   ["POST", new RegExp(`^/transactions/${UUID}/refund$`)],
   ["POST", new RegExp(`^/shifts/${UUID}/close$`)],
+  ["POST", new RegExp(`^/shifts/${UUID}/cash-movements$`)],
   ["POST", new RegExp(`^/customers/${UUID}/points$`)],
 ];
 
