@@ -25,6 +25,7 @@ import notificationRoutes from "./notification.routes.js";
 import skatRoutes from "./skat.routes.js";
 import settingsRoutes from "./settings.routes.js";
 import billingRoutes from "./billing.routes.js";
+import accountingRoutes from "./accounting.routes.js";
 import { checkDatabaseHealth } from "../config/db.js";
 import { env } from "../config/env.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -113,6 +114,7 @@ router.use("/customers", customerRoutes);
 router.use("/loyalty", loyaltyRoutes);
 router.use("/notifications", notificationRoutes);
 router.use("/billing", billingRoutes);
+router.use("/accounting", accountingRoutes);
 router.use("/settings", settingsRoutes);
 
 export default router;

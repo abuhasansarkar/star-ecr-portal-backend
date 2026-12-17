@@ -22,6 +22,8 @@ export const NOTIFICATION_TYPES = [
   "low_margin",
   "team_access_expired",
   "device_inactive",
+  "accounting_failed",
+  "accounting_disconnected",
 ];
 
 function serialize(row) {

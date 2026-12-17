@@ -162,6 +162,13 @@ export const env = {
   // Refuse to start in production while required settings (email, invoice seller details, ...) are missing.
   REQUIRE_COMPLETE_CONFIG: process.env.REQUIRE_COMPLETE_CONFIG === "true",
 
+  // e-conomic (accounting). From the StarPay app in the e-conomic developer agreement: its AppSecretToken and
+  // Installation URL. ACCOUNTING_ENCRYPTION_KEY (32 bytes, base64) encrypts each merchant's access token.
+  ECONOMIC_APP_SECRET_TOKEN: process.env.ECONOMIC_APP_SECRET_TOKEN?.trim() || "",
+  ECONOMIC_INSTALLATION_URL: process.env.ECONOMIC_INSTALLATION_URL?.trim() || "",
+  ECONOMIC_API_BASE_URL: (process.env.ECONOMIC_API_BASE_URL?.trim() || "https://restapi.e-conomic.com").replace(/\/+$/, ""),
+  ACCOUNTING_ENCRYPTION_KEY: process.env.ACCOUNTING_ENCRYPTION_KEY?.trim() || "",
+
   // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
   // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients
   // spoof X-Forwarded-For and bypass per-IP rate limits.

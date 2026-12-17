@@ -91,6 +91,9 @@ const AUDITED = {
   "PATCH /team/members/:id": "team_member",
   "PATCH /team/members/:id/role": "team_member",
   "POST /team/members/:id/remove": "team_member",
+  "POST /accounting/e-conomic/disconnect": "accounting_connection",
+  "PUT /accounting/e-conomic/mapping": "accounting_mapping",
+  "POST /accounting/e-conomic/z-reports/:id/send": "accounting_delivery",
 };
 
 /** Audited, but not called here: the reason, and where it is tested. */
@@ -98,6 +101,9 @@ const NOT_RUN_HERE = {
   "POST /auth/cvr-verification/verify": "needs the code from the email (phase2.test.js)",
   "POST /auth/admin/merchants/:id/release-cvr": "needs an unverified merchant that is not the caller (review6.test.js)",
   "POST /billing/admin/invoices/:id/mark-paid": "needs an issued, overdue invoice (production.test.js)",
+  "POST /accounting/e-conomic/disconnect": "needs a connected e-conomic agreement (accounting.test.js)",
+  "PUT /accounting/e-conomic/mapping": "needs a connected e-conomic agreement (accounting.test.js)",
+  "POST /accounting/e-conomic/z-reports/:id/send": "needs a connected e-conomic agreement (accounting.test.js)",
 };
 
 /** Change endpoints that are deliberately not in the activity log, and why. */
@@ -109,6 +115,7 @@ const EXEMPT = {
   "POST /auth/otp/verify-reset-code": "password reset step",
   "POST /auth/password/reset-with-otp": "password reset (security event, not configuration)",
   "POST /auth/cvr-verification/send": "sends a code; the verification itself is audited",
+  "POST /accounting/e-conomic/connect": "only opens e-conomic; the finished connection is audited (accounting_connection)",
   "POST /notifications/:id/read": "marks the user's own alert as read",
   "POST /notifications/read-all": "marks the user's own alerts as read",
   "POST /settings/merchant/test-email": "sends a test email; changes nothing",

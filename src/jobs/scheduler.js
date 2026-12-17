@@ -3,6 +3,7 @@ import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
 import { syncAllSubscriptions } from "../services/billing.service.js";
+import { retryDueDeliveries } from "../services/accounting/deliveries.js";
 import { releaseOrphanedCardPayments } from "../services/payment.service.js";
 import { createNotification, dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
 import { teamMembers, user } from "../db/schema.js";
@@ -72,6 +73,10 @@ export async function runJobsOnce() {
         log("warn", "Releasing unused card payments failed", errorFields(error));
         return { failed: true };
       });
+      const accounting = await retryDueDeliveries().catch((error) => {
+        log("warn", "Retrying Z-reports to e-conomic failed", errorFields(error));
+        return { failed: 1 };
+      });
       const merchants = await merchantsToCheck();
       let checkFailures = 0;
       for (const merchantId of merchants) {
@@ -89,7 +94,7 @@ export async function runJobsOnce() {
       const expiredCheck = await checkExpiredTeamMembers();
       const campaigns = await sendDueCampaigns();
       const emails = await dispatchNotificationEmails();
-      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, campaigns, emails };
+      return { subscriptions, cardPayments, notificationChecks: { merchants: merchants.length, failed: checkFailures }, expiredTeamMembers: expiredCheck, campaigns, emails, accounting };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [JOBS_LOCK_KEY]);
     }
@@ -115,7 +120,7 @@ export function startScheduler() {
     running = runJobsOnce()
       .then(async (summary) => {
         if (!summary.skipped) {
-          const failures=(summary.notificationChecks?.failed||0)+(summary.emails?.failed||0)+(summary.campaigns?.failed||0)+(summary.cardPayments?.failed?1:0);
+          const failures=(summary.notificationChecks?.failed||0)+(summary.emails?.failed||0)+(summary.campaigns?.failed||0)+(summary.cardPayments?.failed?1:0)+(summary.accounting?.failed||0);
           await pool.query("INSERT INTO platform_job_runs(status,duration_ms,checked,failures) VALUES ($1,$2,$3,$4)",
             [failures?"partial":"completed",Date.now()-started,summary.notificationChecks?.merchants||0,failures]);
           await pool.query("DELETE FROM platform_job_runs WHERE completed_at<now()-interval '90 days'");

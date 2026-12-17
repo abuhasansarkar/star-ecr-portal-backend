@@ -1262,6 +1262,69 @@ export const merchantSettings = pgTable("merchant_settings", {
     .notNull(),
 });
 
+/**
+ * Connection to the merchant's bookkeeping (e-conomic). `mapping`: { journalNumber, vat: { "2500": { accountNumber,
+ * vatCode } }, payments: { CASH: accountNumber }, roundingAccount }. The token is deleted on disconnect.
+ */
+export const accountingConnections = pgTable("accounting_connections", {
+  merchantId: text("merchant_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  status: varchar("status", { length: 16 }).notNull(), // active | revoked | disconnected
+  agreementNumber: integer("agreement_number").notNull(),
+  companyName: varchar("company_name", { length: 255 }).default("").notNull(),
+  companyCvr: varchar("company_cvr", { length: 32 }),
+  grantTokenEncrypted: text("grant_token_encrypted"),
+  mapping: jsonb("mapping"),
+  connectedBy: text("connected_by"),
+  connectedAt: timestamp("connected_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
+});
+
+/** A pending "Connect": only the person who started it can finish it, within a few minutes. */
+export const accountingConnectRequests = pgTable("accounting_connect_requests", {
+  actorUserId: text("actor_user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  merchantId: text("merchant_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+});
+
+/** A Z-report sent to an e-conomic agreement, at most once (unique key). See services/accounting/deliveries.js. */
+export const accountingDeliveries = pgTable(
+  "accounting_deliveries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
+    zReportId: uuid("z_report_id")
+      .notNull()
+      .references(() => zReports.id, { onDelete: "restrict" }),
+    agreementNumber: integer("agreement_number").notNull(),
+    status: varchar("status", { length: 16 }).notNull(), // sending | sent | retry | failed
+    reference: varchar("reference", { length: 40 }).notNull(),
+    journalNumber: integer("journal_number").notNull(),
+    payload: jsonb("payload").notNull(),
+    idempotencyKey: uuid("idempotency_key").notNull(),
+    keyCreatedAt: timestamp("key_created_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
+    attempts: integer("attempts").default(1).notNull(),
+    claimedAt: timestamp("claimed_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" }),
+    voucherNumber: integer("voucher_number"),
+    lastError: text("last_error"),
+    sentBy: text("sent_by"),
+    sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
+  },
+  (table) => [
+    unique("accounting_deliveries_z_report_id_agreement_number_key").on(table.zReportId, table.agreementNumber),
+    index("accounting_deliveries_merchant").on(table.merchantId, table.createdAt),
+  ]
+);
+
 /** Products added automatically with another product, same quantity (bottle deposit, packaging). */
 export const productLinks = pgTable(
   "product_links",

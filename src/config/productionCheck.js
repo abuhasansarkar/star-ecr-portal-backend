@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { env } from "./env.js";
 import { isMailerConfigured } from "./mailer.js";
+import { isEncryptionKey } from "../utils/secretBox.js";
 
 /**
  * Lists settings a real production deployment still needs. "error" items break a feature for
@@ -55,6 +56,14 @@ export function collectConfigIssues(e = env, { mailerConfigured = isMailerConfig
     );
   } else if (e.PAYMENT_SIMULATOR_ALLOW_LIVE) {
     add("warning", "PAYMENT_SIMULATOR_ALLOW_LIVE", "PAYMENT_SIMULATOR_ALLOW_LIVE is set but has no effect with a real provider; remove it.");
+  }
+  if (e.ECONOMIC_APP_SECRET_TOKEN || e.ECONOMIC_INSTALLATION_URL) {
+    if (!e.ECONOMIC_APP_SECRET_TOKEN || !/^https:\/\//.test(e.ECONOMIC_INSTALLATION_URL || "") || !isEncryptionKey(e.ACCOUNTING_ENCRYPTION_KEY)) {
+      add("error", "ECONOMIC_*", "e-conomic needs ECONOMIC_APP_SECRET_TOKEN, ECONOMIC_INSTALLATION_URL (https) and ACCOUNTING_ENCRYPTION_KEY (32 bytes, base64); merchants cannot connect until all three are set.");
+    }
+    if (e.ECONOMIC_API_BASE_URL && !/^https:\/\//.test(e.ECONOMIC_API_BASE_URL)) {
+      add("error", "ECONOMIC_API_BASE_URL", "Must be https: the access tokens to the merchants' books are sent to it.");
+    }
   }
   if (!e.GOOGLE_CLIENT_ID || !e.GOOGLE_CLIENT_SECRET) {
     add("warning", "GOOGLE_CLIENT_*", "Google sign-in is not configured (email and password still work).");

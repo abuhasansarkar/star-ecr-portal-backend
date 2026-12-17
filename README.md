@@ -117,6 +117,7 @@ All settings are documented in [`.env.example`](.env.example). Required in produ
 | `CVR_API_USER`/`CVR_API_PASSWORD` or `CVR_API_TOKEN` | Company check against Virk |
 | `BILLING_SELLER_NAME`, `BILLING_SELLER_CVR`, `BILLING_SELLER_ADDRESS`, `BILLING_BANK_ACCOUNT` | Legal Danish invoices |
 | `BILLING_PRICE_STARTER`, `BILLING_PRICE_BUSINESS`, `BILLING_PRICE_PRO` | Monthly plan prices in DKK excl. VAT (defaults 149 / 349 / 799 are placeholders) |
+| `ECONOMIC_APP_SECRET_TOKEN`, `ECONOMIC_INSTALLATION_URL`, `ACCOUNTING_ENCRYPTION_KEY` | Only for sending Z-reports to e-conomic; leave empty to switch it off |
 | `TRUST_PROXY` | Number of proxies in front of the API (per-IP rate limits) |
 
 `NODE_ENV` defaults to **production** when unset. Development behaviour has to be switched on explicitly.

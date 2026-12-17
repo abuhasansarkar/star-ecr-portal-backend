@@ -183,6 +183,13 @@
       "when": 1797431000000,
       "tag": "0025_platform_administration",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797480000000,
+      "tag": "0026_accounting_economic",
+      "breakpoints": true
     }
   ]
 }

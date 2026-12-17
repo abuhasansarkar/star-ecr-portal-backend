@@ -105,10 +105,13 @@ const ROLE_RULES = {
     ["POST", /^\/payments/], // card terminal payments
   ],
   accountant: [
-    // Accountant: read-only + SAF-T export
+    // Accountant: read-only + SAF-T export + bookkeeping (account mapping, sending Z-reports)
     ["GET", /./],
     ["HEAD", /./],
     ["POST", /^\/compliance\/saft-exports$/],
+    // Bookkeeping: choose accounts and send Z-reports. Connecting and disconnecting is for owner/administrator.
+    ["PUT", /^\/accounting\/e-conomic\/mapping$/],
+    ["POST", /^\/accounting\/e-conomic\/z-reports\/[^/]+\/send$/],
   ],
 };
 
