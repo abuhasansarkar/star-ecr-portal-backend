@@ -53,8 +53,8 @@ const authLimiter = rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  // Session checks run on every dashboard page load; they are not a brute-force target.
-  skip: (req) => req.method === "GET" && /^\/(get-session|me)\/?$/.test(req.path),
+  // Page loads are not a brute-force target: the session checks, and the two lists staff open in the console.
+  skip: (req) => req.method === "GET" && /^\/(get-session|me|crypto-whitelist|admin\/unverified-merchants)\/?$/.test(req.path),
   message: {
     success: false,
     message: "Too many authentication requests, please try again later.",
