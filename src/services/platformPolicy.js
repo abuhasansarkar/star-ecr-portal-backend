@@ -5,13 +5,14 @@ import { ApiError } from "../utils/ApiError.js";
  * What each Platform Role may do. This is the only place permissions are defined: the API checks them
  * on every request and the console hides what they do not include.
  *
+ * "overview" is the dashboard at /admin; only Super Admins have it, the other roles start at /admin/merchants.
  * Some areas are visible to a role in reduced form ("Limited" in the permission matrix):
  *   contacts  owner email/phone in the merchant directory
  *   payments  amounts and card details on payment exceptions
  *   evidence  export, signature and journal evidence in compliance
  */
 const ALL = [
-  "directory", "contacts", "export", "invite", "activate", "suspend", "verify", "whitelist", "team",
+  "overview", "directory", "contacts", "export", "invite", "activate", "suspend", "verify", "whitelist", "team",
   "devices", "sync", "revoke",
   "revenue", "subscriptions", "billing", "invoices", "invoice", "exceptions", "payments",
   "compliance", "evidence",
@@ -61,20 +62,21 @@ export async function platformIdentity(user, db = pool) {
   if (!user || user.role !== "admin") return null;
   const { rows: [member] } = await db.query(
     `SELECT p.role FROM platform_members p JOIN "user" u ON u.id=p.user_id
-     WHERE u.id=$1 AND u.role='admin' AND u."emailVerified" AND u."twoFactorEnabled" AND p.active`,
+     WHERE u.id=$1 AND u.role='admin' AND u."emailVerified" AND p.active`,
     [user.id]
   );
   return member ? { role: member.role, permissions: permissions[member.role] } : null;
 }
 
 /**
- * Express guard: active Platform Staff with two-factor sign-in and, when given, `permission`.
+ * Express guard: active Platform Staff and, when given, `permission`. Two-factor sign-in is each person's own
+ * choice; once it is on, every sign-in asks for the code (see twoFactorSignIn.js).
  * A refused change by a staff member is written to the audit log.
  */
 export const platformOnly = (permission) => async (req, res, next) => {
   if (req.device || req.actor) throw new ApiError(403, "Platform staff required.");
   const staff = await platformIdentity(req.user);
-  if (!staff) throw new ApiError(403, "Active platform access and two-factor authentication required.");
+  if (!staff) throw new ApiError(403, "Active platform access required.");
   req.platform = staff;
   if (permission && !staff.permissions.includes(permission)) {
     if (req.method !== "GET") {

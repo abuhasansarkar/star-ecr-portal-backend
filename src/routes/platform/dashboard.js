@@ -20,7 +20,7 @@ const SEVERITY = { critical: 0, warning: 1, info: 2 };
 
 /** The overview. Each block is only worked out, and only returned, for roles that may see it. */
 export function dashboardRoutes(_admin, { get }) {
-  get("/dashboard", "directory", async (req) => {
+  get("/dashboard", "overview", async (req) => {
     const range = await period(req);
     const settings = await getSettings();
     const result = { period: { from: range.from, to: range.to }, generatedAt: new Date() };

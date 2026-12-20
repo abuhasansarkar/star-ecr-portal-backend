@@ -18,7 +18,7 @@ import { lookupCvr } from "../services/cvr.service.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { db, pool } from "../config/db.js";
-import { accountRestriction, audit } from "../services/platformPolicy.js";
+import { accountRestriction, audit, platformIdentity } from "../services/platformPolicy.js";
 import { env } from "../config/env.js";
 import { account as accountTable, user as userTable } from "../db/schema.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -526,6 +526,9 @@ export async function getMerchantProfile(req, res, next) {
         cvrVerificationMethod: owner.cvrVerificationMethod,
         createdAt: req.actor.createdAt,
       };
+    } else if (userProfile.role === "admin") {
+      // StarPay staff: decides where the portal starts. null = no active membership.
+      userProfile = { ...userProfile, platformRole: (await platformIdentity(userProfile))?.role ?? null };
     }
     const safeSession = req.session
       ? {

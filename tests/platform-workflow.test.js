@@ -44,7 +44,7 @@ async function account(name, email, prepare) {
   const res = await fetch(`${BASE}/api/auth/sign-in/email`, { method: "POST", headers: { "Content-Type": "application/json", Origin: ORIGIN }, body: JSON.stringify({ email, password }) });
   return { id: user.id, email, api: client({ cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") }) };
 }
-/** Signed in before two-factor is switched on, because the sign-in itself is covered in twofactor.test.js. */
+/** A colleague without two-factor sign-in, which is optional (signing in with it is covered in twofactor.test.js). */
 async function staff(role) {
   const email = `${role}_${stamp}@workflow.test`;
   const person = await account(role, email, (id) => executeQuery(`UPDATE "user" SET role='admin',"emailVerified"=true WHERE id=$1`, [id]));
@@ -59,6 +59,8 @@ async function run() {
     const superAdmin = await staff("super_admin");
     const agent = await staff("support");
     const finance = await staff("finance");
+    const admin = await staff("admin");
+    const compliance = await staff("compliance");
     const owner = await account("Mette", `owner_${stamp}@workflow.test`, (id) =>
       executeQuery(
         `UPDATE "user" SET cvr=$2,"companyName"='Workflow ApS',"addressStreet"='Algade',"addressNumber"='9',"postCode"='4000',city='Roskilde',"emailVerified"=true,"cvrVerifiedAt"=now(),"cvrVerificationMethod"='test' WHERE id=$1`,
@@ -66,6 +68,16 @@ async function run() {
       )
     );
     const adminMerchant = `admin/merchants/${owner.id}`;
+
+    // ---- Where each role starts: the overview is for Super Admins, the merchant list is for everyone
+    for (const [role, person] of Object.entries({ super_admin: superAdmin, admin, support: agent, finance, compliance })) {
+      const me = await person.api("GET", "auth/me");
+      const [console_, overview, list] = await Promise.all(["admin/me", "admin/dashboard", "admin/merchants"].map((path) => person.api("GET", path)));
+      check(me.data?.user?.platformRole === role && console_.status === 200, `${role} signs in with a password only, and the portal knows the role`, { me: me.data?.user?.platformRole, status: console_.status });
+      check(overview.status === (role === "super_admin" ? 200 : 403) && list.status === 200, `${role}: ${role === "super_admin" ? "overview and merchant list" : "merchant list, not the overview"}`, { overview: overview.status, list: list.status });
+    }
+    const ownerMe = await owner.api("GET", "auth/me");
+    check(ownerMe.status === 200 && !("platformRole" in ownerMe.data.user) && (await owner.api("GET", "admin/merchants")).status === 403, "a merchant has no platform role and no way into the console", ownerMe.status);
 
     // ---- Onboarding: the checklist follows what the merchant really did
     const early = await superAdmin.api("POST", `${adminMerchant}/activate`, { reason: "Too early" });

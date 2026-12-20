@@ -98,7 +98,7 @@ export async function sendDueCampaigns() {
     await transaction(async (db) => {
       const { rows: [author] } = await db.query(
         `SELECT c.author_id,c.audience,p.role FROM announcement_campaigns c LEFT JOIN platform_members p ON p.user_id=c.author_id AND p.active
-           AND EXISTS(SELECT 1 FROM "user" u WHERE u.id=p.user_id AND u.role='admin' AND u."twoFactorEnabled" AND u."emailVerified") WHERE c.id=$1`,
+           AND EXISTS(SELECT 1 FROM "user" u WHERE u.id=p.user_id AND u.role='admin' AND u."emailVerified") WHERE c.id=$1`,
         [id]
       );
       const req = { user: { id: author.author_id }, platform: { role: author.role } };

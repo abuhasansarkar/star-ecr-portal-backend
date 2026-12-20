@@ -19,5 +19,5 @@ try {
       DO UPDATE SET role='super_admin', active=true, deactivated_at=NULL, updated_at=now()`,[id]);
     await db.query("INSERT INTO platform_audit_logs(actor_id,actor_role,action,target) VALUES($1,'bootstrap','first_super_admin',$1)",[id]);
   });
-  console.log("Initial membership provisioned. Sign in again and complete two-factor setup.");
+  console.log("Initial membership provisioned. Sign in again at /login. Two-factor sign-in is optional but strongly recommended (Security, top right).");
 } finally {await pool.end();}

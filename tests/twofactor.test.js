@@ -165,6 +165,25 @@ async function run() {
     j.clear();
     const plain = await call(j, "POST", "/api/auth/sign-in/email", { email, password });
     assert(plain.status === 200 && !plain.json?.twoFactorRedirect, "after disabling, the password alone signs in again");
+
+    // ---------- StarPay staff: optional, and asked for at every sign-in once it is on ----------
+    const staffEmail = `tfa_staff_${stamp}@example.test`;
+    await auth.api.signUpEmail({ body: { email: staffEmail, password, name: "Super Admin" } });
+    await executeQuery(`UPDATE "user" SET role = 'admin', "emailVerified" = true WHERE email = $1`, [staffEmail]);
+    await executeQuery(`INSERT INTO platform_members(user_id, role) SELECT id, 'super_admin' FROM "user" WHERE email = $1`, [staffEmail]);
+    const s = jar();
+    const staffLogin = await call(s, "POST", "/api/auth/sign-in/email", { email: staffEmail, password });
+    assert(!staffLogin.json?.twoFactorRedirect && (await call(s, "GET", "/api/v1/admin/me")).status === 200, "staff open the console without two-factor sign-in");
+    const staffSetup = await call(s, "POST", "/api/auth/two-factor/enable", { password });
+    const staffSecret = new URL(staffSetup.json.totpURI.replace("otpauth://", "https://")).searchParams.get("secret");
+    const staffConfirm = await call(s, "POST", "/api/auth/two-factor/verify-totp", { code: totp(staffSecret) });
+    assert(staffConfirm.status === 200 && (await call(s, "GET", "/api/v1/admin/me")).status === 200, "staff can turn it on and keep working");
+    await call(s, "POST", "/api/auth/sign-out", {});
+    s.clear();
+    const staffAgain = await call(s, "POST", "/api/auth/sign-in/email", { email: staffEmail, password });
+    assert(staffAgain.json?.twoFactorRedirect === true && (await call(s, "GET", "/api/v1/admin/me")).status === 401, "from then on the password alone does not open the console");
+    await call(s, "POST", "/api/auth/two-factor/verify-totp", { code: totp(staffSecret) });
+    assert((await call(s, "GET", "/api/v1/admin/me")).json?.data?.role === "super_admin", "the code from the app completes the staff sign-in");
   } catch (err) {
     console.error("Unexpected error:", err);
     failed++;

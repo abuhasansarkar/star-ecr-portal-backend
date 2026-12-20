@@ -38,7 +38,7 @@ const { planCatalog } = await import("../src/services/billing.service.js");
 // --- People and one merchant with a branch, a register and a pairing -------------------------------
 const ROLES = ["super_admin", "admin", "support", "finance", "compliance"];
 for (const role of [...ROLES, "second_super"]) {
-  await query(`INSERT INTO "user"(id,email,name,role,"twoFactorEnabled","emailVerified") VALUES($1,$2,$1,'admin',true,true)`, [role, `${role}@staff.test`]);
+  await query(`INSERT INTO "user"(id,email,name,role,"twoFactorEnabled","emailVerified") VALUES($1,$2,$1,'admin',false,true)`, [role, `${role}@staff.test`]);
   await query("INSERT INTO platform_members(user_id,role) VALUES($1,$2)", [role, role === "second_super" ? "super_admin" : role]);
 }
 for (const [id, cvr, verified] of [["owner", "11111111", true], ["other", "22222222", true], ["pending", "33333333", false], ["plain", null, false]]) {
@@ -98,7 +98,7 @@ const reason = "Automated test";
 const latestAudit = async (action) => (await query("SELECT * FROM platform_audit_logs WHERE action=$1 ORDER BY id DESC LIMIT 1", [action])).rows[0];
 
 try {
-  // --- Access: only active staff with two-factor sign-in, and only what the role allows -------------
+  // --- Access: only active staff, and only what the role allows --------------------------------------
   for (const role of ROLES) assert.equal((await call(role, "admin/me")).role, role);
   await call(null, "admin/me", undefined, 401);
   for (const outsider of ["owner", "member"]) {
@@ -123,7 +123,7 @@ try {
     "system/health": ["super_admin"],
     settings: ["super_admin"],
     "audit-logs": ROLES,
-    dashboard: ROLES,
+    dashboard: ["super_admin"],
   };
   for (const [path, allowed] of Object.entries(MATRIX)) {
     if (allowed) for (const role of ROLES) await call(role, `admin/${path}`, undefined, allowed.includes(role) ? 200 : 403);
@@ -146,9 +146,8 @@ try {
   assert.ok(!("email" in limited) && !("phone" in limited));
   assert.ok("email" in (await call("admin", "admin/merchants/owner")));
   assert.ok(!("plan" in (await call("compliance", "admin/merchants/owner"))));
-  assert.ok(!("revenue" in (await call("admin", "admin/dashboard"))));
-  assert.ok("revenue" in (await call("finance", "admin/dashboard")));
-  assert.ok(!("devices" in (await call("finance", "admin/dashboard"))));
+  const overview = await call("super_admin", "admin/dashboard");
+  for (const block of ["merchants", "devices", "tickets", "revenue"]) assert.ok(block in overview, `the overview has ${block}`);
   assert.deepEqual((await call("support", "admin/compliance/merchants/owner")).exports, []);
   await call("support", "admin/compliance/merchants?issue=signature_failed", undefined, 400);
 
@@ -394,9 +393,7 @@ try {
   await call(null, "admin/invitations/accept", { token: fresh, name: "New Agent", password: "long-enough-1" });
   await call(null, "admin/invitations/accept", { token: fresh, name: "New Agent", password: "long-enough-1" }, 410);
   const [agent] = (await call(root, "admin/platform-users?q=new@staff.test")).items;
-  assert.equal(agent.status, "pending_setup");
-  await call(agent.id, "admin/me", undefined, 403);
-  await query('UPDATE "user" SET "twoFactorEnabled"=true WHERE id=$1', [agent.id]);
+  assert.deepEqual([agent.status, agent.two_factor], ["active", false], "ready to work at once; two-factor sign-in is optional");
   assert.equal((await call(agent.id, "admin/me")).role, "support");
   // A signed-in account accepts only its own invitation, and only without a company.
   const forPlain = await invitation("plain@shop.test", "finance");
@@ -421,7 +418,7 @@ try {
   assert.equal((await call("owner", path)).assigned_to, null, "open tickets of someone who left return to the queue");
   await call(root, "admin/platform-users/second_super/suspend", { reason });
   await call("second_super", "admin/platform-users/super_admin/suspend", { reason }, 403);
-  await query(`UPDATE "user" SET "twoFactorEnabled"=false WHERE id='finance'`);
+  await query(`UPDATE "user" SET "emailVerified"=false WHERE id='finance'`);
   await call("finance", "admin/me", undefined, 403);
 
   // --- Audit log: each role reads its own part ----------------------------------------------------------

@@ -5,7 +5,7 @@ import { emailAddress } from "./merchants.js";
 import { fail, filter, filterOption, has, like, maybeOne, one, option, paged, period, reason, rows, uuid } from "./shared.js";
 
 const STATUS = `CASE WHEN p.deactivated_at IS NOT NULL THEN 'deactivated' WHEN NOT p.active THEN 'suspended'
-  WHEN coalesce(u."twoFactorEnabled",false) AND u."emailVerified" THEN 'active' ELSE 'pending_setup' END`;
+  WHEN u."emailVerified" THEN 'active' ELSE 'pending_setup' END`;
 const STAFF = `SELECT p.user_id AS id,u.name,u.email,p.role,${STATUS} AS status,coalesce(u."twoFactorEnabled",false) AS two_factor,u."lastLoginAt" AS last_login,
   p.created_at,i.name AS invited_by,
   (SELECT count(*) FROM support_tickets t WHERE t.assigned_to=p.user_id AND t.status NOT IN ('resolved','closed'))::int AS open_tickets
