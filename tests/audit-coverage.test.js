@@ -94,6 +94,11 @@ const AUDITED = {
   "POST /accounting/e-conomic/disconnect": "accounting_connection",
   "PUT /accounting/e-conomic/mapping": "accounting_mapping",
   "POST /accounting/e-conomic/z-reports/:id/send": "accounting_delivery",
+  "POST /accounting/dinero/organization": "accounting_connection",
+  "POST /accounting/dinero/disconnect": "accounting_connection",
+  "PUT /accounting/dinero/mapping": "accounting_mapping",
+  "POST /accounting/dinero/z-reports/:id/send": "accounting_delivery",
+  "POST /accounting/dinero/z-reports/:id/confirm": "accounting_delivery",
 };
 
 /** Audited, but not called here: the reason, and where it is tested. */
@@ -104,6 +109,11 @@ const NOT_RUN_HERE = {
   "POST /accounting/e-conomic/disconnect": "needs a connected e-conomic agreement (accounting.test.js)",
   "PUT /accounting/e-conomic/mapping": "needs a connected e-conomic agreement (accounting.test.js)",
   "POST /accounting/e-conomic/z-reports/:id/send": "needs a connected e-conomic agreement (accounting.test.js)",
+  "POST /accounting/dinero/organization": "needs a Visma login with several companies (accounting-dinero.test.js)",
+  "POST /accounting/dinero/disconnect": "needs a connected Dinero company (accounting-dinero.test.js)",
+  "PUT /accounting/dinero/mapping": "needs a connected Dinero company (accounting-dinero.test.js)",
+  "POST /accounting/dinero/z-reports/:id/send": "needs a connected Dinero company (accounting-dinero.test.js)",
+  "POST /accounting/dinero/z-reports/:id/confirm": "needs a Z-report whose arrival in Dinero is uncertain (accounting-dinero.test.js)",
 };
 
 /** Change endpoints that are deliberately not in the activity log, and why. */
@@ -116,6 +126,7 @@ const EXEMPT = {
   "POST /auth/password/reset-with-otp": "password reset (security event, not configuration)",
   "POST /auth/cvr-verification/send": "sends a code; the verification itself is audited",
   "POST /accounting/e-conomic/connect": "only opens e-conomic; the finished connection is audited (accounting_connection)",
+  "POST /accounting/dinero/connect": "only opens Visma's sign-in; the finished connection is audited (accounting_connection)",
   "POST /notifications/:id/read": "marks the user's own alert as read",
   "POST /notifications/read-all": "marks the user's own alerts as read",
   "POST /settings/merchant/test-email": "sends a test email; changes nothing",

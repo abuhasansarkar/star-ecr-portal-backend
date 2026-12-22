@@ -1,22 +1,17 @@
 /**
  * Minimal client for the e-conomic REST API (https://restdocs.e-conomic.com).
- * Every failure is an EconomicError whose `kind` says what is safe to do next:
+ * Every failure is an EconomicError whose `kind` says what is safe to do next (see errors.js):
  *   auth       the merchant's access was withdrawn (or our app token is wrong)
  *   rejected   e-conomic said no; nothing was created
  *   temporary  nothing is known to be wrong with the request; for a POST the voucher may exist
  */
 import { env } from "../../config/env.js";
+import { ProviderError } from "./errors.js";
 
 const TIMEOUT_MS = 15_000;
 const PAGE_SIZE = 1000;
 
-export class EconomicError extends Error {
-  constructor(kind, message, status = 0) {
-    super(message);
-    this.kind = kind;
-    this.status = status;
-  }
-}
+export class EconomicError extends ProviderError {}
 
 /** e-conomic nests validation messages under the field they belong to; collect the readable ones. */
 function errorText(body) {

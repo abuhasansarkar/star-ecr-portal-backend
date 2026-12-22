@@ -110,6 +110,14 @@ async function run() {
     // Sanity: legitimate spelling still works for allowed roles.
     const ok = await manager("GET", "/api/v1/products");
     assert(ok.status === 200, "manager can still read products", ok.status);
+
+    // Last, because it uses up this address's sign-in limit (100 in 15 minutes).
+    const attempts = await Promise.all(Array.from({ length: 110 }, () => anon("POST", "/api/v1/auth/signup-merchant", {})));
+    assert(attempts.some((r) => r.status === 429), "repeated sign-up and sign-in attempts are stopped by the limit", attempts.at(-1).status);
+    for (const list of ["crypto-whitelist", "admin/unverified-merchants"]) {
+      const r = await anon("GET", `/api/v1/auth/${list}`);
+      assert(r.status === 401, `the staff list ${list} is not counted as a sign-in attempt, and still needs a login`, r.status);
+    }
   } finally {
     server.close();
     await pool.end();

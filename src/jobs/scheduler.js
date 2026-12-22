@@ -75,7 +75,7 @@ export async function runJobsOnce() {
         return { failed: true };
       });
       const accounting = await retryDueDeliveries().catch((error) => {
-        log("warn", "Retrying Z-reports to e-conomic failed", errorFields(error));
+        log("warn", "Retrying Z-reports to bookkeeping (e-conomic, Dinero) failed", errorFields(error));
         return { failed: 1 };
       });
       const merchants = await merchantsToCheck();

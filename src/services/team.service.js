@@ -109,9 +109,11 @@ const ROLE_RULES = {
     ["GET", /./],
     ["HEAD", /./],
     ["POST", /^\/compliance\/saft-exports$/],
-    // Bookkeeping: choose accounts and send Z-reports. Connecting and disconnecting is for owner/administrator.
-    ["PUT", /^\/accounting\/e-conomic\/mapping$/],
-    ["POST", /^\/accounting\/e-conomic\/z-reports\/[^/]+\/send$/],
+    // Bookkeeping: choose accounts and send Z-reports (Dinero: also mark one found in Dinero as sent).
+    // Connecting, choosing the company and disconnecting is for owner/administrator.
+    ["PUT", /^\/accounting\/(e-conomic|dinero)\/mapping$/],
+    ["POST", /^\/accounting\/(e-conomic|dinero)\/z-reports\/[^/]+\/send$/],
+    ["POST", /^\/accounting\/dinero\/z-reports\/[^/]+\/confirm$/],
   ],
 };
 

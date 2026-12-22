@@ -59,6 +59,7 @@ export async function initializeDatabase() {
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'notifications' AND column_name = 'emailed_at')
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'merchant_settings' AND column_name = 'require_team_2fa')
           AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pos_transactions' AND column_name = 'checkout_fingerprint')
+          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'accounting_deliveries' AND column_name = 'external_id')
           AND to_regclass('public.push_deliveries') IS NOT NULL AND to_regclass('public.platform_members') IS NOT NULL AND to_regclass('public.merchant_status_history') IS NOT NULL AND to_regclass('public.accounting_deliveries') IS NOT NULL AND to_regclass('public.cash_movements') IS NOT NULL AND to_regclass('public.device_logs') IS NOT NULL
           AND position('partially_refunded' in pg_get_functiondef(to_regproc('starpay_pos_transactions_guard'))) > 0 AS has_latest_migration;
     `);

@@ -90,6 +90,7 @@ compliance/saft/         put the official SAF-T Cash Register XSD here
 - **Till logs.** A till sends diagnostic lines with `POST /api/v1/devices/logs` (1–200 per request, deduplicated by `clientLogId`, at most 20,000 per till per 24 hours); the portal reads them with `GET /api/v1/devices/:id/logs`. Kept 30 days. Not fiscal: signed register events go to `/api/v1/skat/journal-events`.
 - **Catalog VAT is authoritative.** Lines that reference a product cannot override its VAT.
 - **Training receipts** have their own numbering and are left out of SAF-T and totals.
+- **Z-reports to bookkeeping.** A merchant connects e-conomic or Dinero (one at a time) under Taxes & accounts and sends each Z-report as a draft for the accountant to book (`/api/v1/accounting/e-conomic/*`, `/api/v1/accounting/dinero/*`). A report is never booked twice: e-conomic uses an idempotency key and looks the voucher up before a second attempt. Dinero has neither, so when its answer is lost the report is marked `unknown` and waits for a person to look in Dinero (`POST /dinero/z-reports/:id/confirm`, or send again with `confirmUnknown: true`).
 - **Billing never blocks sales.** An expired trial or an overdue invoice only blocks adding registers, branches, staff or team members.
 - **GDPR.** No customer personal data is written to the journal. Erasing a customer removes the personal data and keeps the receipts.
 - **Merchant identity fields** (CVR, company, address) cannot be changed through `/api/auth/*`. Raw Better Auth sign-up is disabled; new merchants go through `POST /api/v1/auth/signup-merchant`.
@@ -124,6 +125,7 @@ All settings are documented in [`.env.example`](.env.example). Required in produ
 | `BILLING_SELLER_NAME`, `BILLING_SELLER_CVR`, `BILLING_SELLER_ADDRESS`, `BILLING_BANK_ACCOUNT` | Legal Danish invoices |
 | `BILLING_PRICE_STARTER`, `BILLING_PRICE_BUSINESS`, `BILLING_PRICE_PRO` | Monthly plan prices in DKK excl. VAT (defaults 149 / 349 / 799 are placeholders) |
 | `ECONOMIC_APP_SECRET_TOKEN`, `ECONOMIC_INSTALLATION_URL`, `ACCOUNTING_ENCRYPTION_KEY` | Only for sending Z-reports to e-conomic; leave empty to switch it off |
+| `DINERO_CLIENT_ID`, `DINERO_CLIENT_SECRET` (+ `ACCOUNTING_ENCRYPTION_KEY`, optional `DINERO_REDIRECT_URI`) | Only for sending Z-reports to Dinero (Visma Connect app); leave empty to switch it off |
 | `TRUST_PROXY` | Number of proxies in front of the API (per-IP rate limits) |
 
 `NODE_ENV` defaults to **production** when unset. Development behaviour has to be switched on explicitly.

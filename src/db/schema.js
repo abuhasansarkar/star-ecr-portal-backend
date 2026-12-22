@@ -1268,25 +1268,33 @@ export const merchantSettings = pgTable("merchant_settings", {
 });
 
 /**
- * Connection to the merchant's bookkeeping (e-conomic). `mapping`: { journalNumber, vat: { "2500": { accountNumber,
- * vatCode } }, payments: { CASH: accountNumber }, roundingAccount }. The token is deleted on disconnect.
+ * Connection to the merchant's bookkeeping: e-conomic or Dinero (`provider`), one at a time. `mapping`: { journalNumber
+ * (e-conomic only), vat: { "2500": { accountNumber, vatCode } }, payments: { CASH: accountNumber }, roundingAccount }.
+ * `agreementNumber` is the e-conomic agreement or the Dinero organization id. `grantTokenEncrypted` is e-conomic's
+ * grant token or Dinero's refresh token; Dinero's short-lived access token is kept beside it. Tokens are deleted on disconnect.
  */
 export const accountingConnections = pgTable("accounting_connections", {
   merchantId: text("merchant_id")
     .primaryKey()
     .references(() => user.id, { onDelete: "cascade" }),
+  provider: varchar("provider", { length: 16 }).default("economic").notNull(), // economic | dinero
   status: varchar("status", { length: 16 }).notNull(), // active | revoked | disconnected
   agreementNumber: integer("agreement_number").notNull(),
   companyName: varchar("company_name", { length: 255 }).default("").notNull(),
   companyCvr: varchar("company_cvr", { length: 32 }),
   grantTokenEncrypted: text("grant_token_encrypted"),
+  accessTokenEncrypted: text("access_token_encrypted"),
+  accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true, mode: "date" }),
   mapping: jsonb("mapping"),
   connectedBy: text("connected_by"),
   connectedAt: timestamp("connected_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
 });
 
-/** A pending "Connect": only the person who started it can finish it, within a few minutes. */
+/**
+ * A pending "Connect": only the person who started it can finish it, within a few minutes. Dinero: `stateHash` matches
+ * the OAuth answer; when the login opens several companies, the tokens and `organizations` wait here until one is chosen.
+ */
 export const accountingConnectRequests = pgTable("accounting_connect_requests", {
   actorUserId: text("actor_user_id")
     .primaryKey()
@@ -1294,10 +1302,14 @@ export const accountingConnectRequests = pgTable("accounting_connect_requests", 
   merchantId: text("merchant_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  provider: varchar("provider", { length: 16 }).default("economic").notNull(),
+  stateHash: varchar("state_hash", { length: 64 }),
+  pendingTokensEncrypted: text("pending_tokens_encrypted"),
+  organizations: jsonb("organizations"),
   expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
 });
 
-/** A Z-report sent to an e-conomic agreement, at most once (unique key). See services/accounting/deliveries.js. */
+/** A Z-report sent to one set of books, at most once (unique key). See services/accounting/deliveries.js. */
 export const accountingDeliveries = pgTable(
   "accounting_deliveries",
   {
@@ -1308,10 +1320,11 @@ export const accountingDeliveries = pgTable(
     zReportId: uuid("z_report_id")
       .notNull()
       .references(() => zReports.id, { onDelete: "restrict" }),
+    provider: varchar("provider", { length: 16 }).default("economic").notNull(),
     agreementNumber: integer("agreement_number").notNull(),
-    status: varchar("status", { length: 16 }).notNull(), // sending | sent | retry | failed
+    status: varchar("status", { length: 16 }).notNull(), // sending | sent | retry | failed | unknown (Dinero: check by hand)
     reference: varchar("reference", { length: 40 }).notNull(),
-    journalNumber: integer("journal_number").notNull(),
+    journalNumber: integer("journal_number"), // e-conomic only
     payload: jsonb("payload").notNull(),
     idempotencyKey: uuid("idempotency_key").notNull(),
     keyCreatedAt: timestamp("key_created_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
@@ -1319,13 +1332,14 @@ export const accountingDeliveries = pgTable(
     claimedAt: timestamp("claimed_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true, mode: "date" }),
     voucherNumber: integer("voucher_number"),
+    externalId: varchar("external_id", { length: 64 }), // Dinero's guid of the draft voucher
     lastError: text("last_error"),
     sentBy: text("sent_by"),
     sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
   },
   (table) => [
-    unique("accounting_deliveries_z_report_id_agreement_number_key").on(table.zReportId, table.agreementNumber),
+    unique("accounting_deliveries_z_report_provider_agreement_key").on(table.zReportId, table.provider, table.agreementNumber),
     index("accounting_deliveries_merchant").on(table.merchantId, table.createdAt),
   ]
 );

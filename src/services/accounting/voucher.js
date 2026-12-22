@@ -10,11 +10,14 @@
 const parse = (value) => (typeof value === "string" ? JSON.parse(value) : value) || [];
 const percent = (bps) => String(bps / 100).replace(".", ",");
 
-/** Returns the lines and the `problems` that must be fixed before the report can be sent. */
-export function buildLines(zReport, mapping) {
+/**
+ * Returns the lines and the `problems` that must be fixed before the report can be sent.
+ * The lines are the same for every bookkeeping system; only e-conomic also needs a journal.
+ */
+export function buildLines(zReport, mapping, { requireJournal = true } = {}) {
   const lines = [];
   const problems = [];
-  if (!mapping?.journalNumber) problems.push({ code: "journal" });
+  if (requireJournal && !mapping?.journalNumber) problems.push({ code: "journal" });
 
   for (const p of parse(zReport.paymentBreakdown)) {
     if (!p.amountOre) continue;

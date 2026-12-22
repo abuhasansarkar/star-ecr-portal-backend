@@ -65,6 +65,17 @@ export function collectConfigIssues(e = env, { mailerConfigured = isMailerConfig
       add("error", "ECONOMIC_API_BASE_URL", "Must be https: the access tokens to the merchants' books are sent to it.");
     }
   }
+  if (e.DINERO_CLIENT_ID || e.DINERO_CLIENT_SECRET) {
+    if (!e.DINERO_CLIENT_ID || !e.DINERO_CLIENT_SECRET || !isEncryptionKey(e.ACCOUNTING_ENCRYPTION_KEY)) {
+      add("error", "DINERO_*", "Dinero needs DINERO_CLIENT_ID, DINERO_CLIENT_SECRET and ACCOUNTING_ENCRYPTION_KEY (32 bytes, base64); merchants cannot connect until all three are set.");
+    }
+    if (!/^https:\/\//.test(e.DINERO_REDIRECT_URI || "")) {
+      add("error", "DINERO_REDIRECT_URI", "Must be the public https address of /api/v1/accounting/dinero/callback, exactly as registered in Visma Developer Portal.");
+    }
+    for (const key of ["DINERO_API_BASE_URL", "DINERO_AUTH_BASE_URL"]) {
+      if (e[key] && !/^https:\/\//.test(e[key])) add("error", key, "Must be https: the access tokens to the merchants' books are sent to it.");
+    }
+  }
   if (!e.GOOGLE_CLIENT_ID || !e.GOOGLE_CLIENT_SECRET) {
     add("warning", "GOOGLE_CLIENT_*", "Google sign-in is not configured (email and password still work).");
   }

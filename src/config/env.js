@@ -169,6 +169,15 @@ export const env = {
   ECONOMIC_API_BASE_URL: (process.env.ECONOMIC_API_BASE_URL?.trim() || "https://restapi.e-conomic.com").replace(/\/+$/, ""),
   ACCOUNTING_ENCRYPTION_KEY: process.env.ACCOUNTING_ENCRYPTION_KEY?.trim() || "",
 
+  // Dinero (accounting). From StarPay's application in Visma Developer Portal (Visma Connect): client id "isv_...",
+  // client secret, and the redirect URI registered there, which must be this API's /api/v1/accounting/dinero/callback.
+  DINERO_CLIENT_ID: process.env.DINERO_CLIENT_ID?.trim() || "",
+  DINERO_CLIENT_SECRET: process.env.DINERO_CLIENT_SECRET?.trim() || "",
+  DINERO_REDIRECT_URI:
+    process.env.DINERO_REDIRECT_URI?.trim() || `${(process.env.BETTER_AUTH_URL || "http://localhost:5000").replace(/\/+$/, "")}/api/v1/accounting/dinero/callback`,
+  DINERO_API_BASE_URL: (process.env.DINERO_API_BASE_URL?.trim() || "https://api.dinero.dk").replace(/\/+$/, ""),
+  DINERO_AUTH_BASE_URL: (process.env.DINERO_AUTH_BASE_URL?.trim() || "https://connect.visma.com").replace(/\/+$/, ""),
+
   // Number of reverse-proxy hops to trust for client IPs (rate limiting). 0 = connect directly.
   // Set to 1 behind a single load balancer / Nginx. Trusting a proxy that isn't there lets clients
   // spoof X-Forwarded-For and bypass per-IP rate limits.

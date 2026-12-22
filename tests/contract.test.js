@@ -141,10 +141,11 @@ async function run() {
     hasKeys(list.json?.data?.pagination, ["page", "limit", "total", "totalPages"], "PaginationMeta");
     hasKeys(list.json?.data?.summary, ["totalActiveItems", "avgGrossMargin", "starredCount", "quickKeyLimit"], "ProductListSummary");
 
-    const stale = await api("PATCH", `/api/v1/products/${productId}`, { salePrice: "45", version: 1 });
-    assert(stale.status === 409, "stale product version is rejected with 409 (UI offers Refresh)", String(stale.status));
     const fresh = await api("PATCH", `/api/v1/products/${productId}`, { salePrice: "1.000", version: prod.json?.data?.version });
     assert(fresh.status === 200 && fresh.json?.data?.salePrice === 1000, "Danish thousands '1.000' = 1000 DKK", String(fresh.json?.data?.salePrice));
+    // The version from before that edit. Not a fixed number: the first product in an empty database has version 1.
+    const stale = await api("PATCH", `/api/v1/products/${productId}`, { salePrice: "45", version: prod.json?.data?.version });
+    assert(stale.status === 409, "stale product version is rejected with 409 (UI offers Refresh)", String(stale.status));
     const back = await api("PATCH", `/api/v1/products/${productId}`, { salePrice: "42,30", version: fresh.json?.data?.version });
     assert(back.status === 200, "price restored");
 
