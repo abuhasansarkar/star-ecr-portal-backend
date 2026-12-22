@@ -146,13 +146,16 @@ async function markSent(delivery, { voucherNumber = null, externalId = null } = 
 /**
  * "retry" when it may work later, "failed" when someone has to act, "unknown" (Dinero) when the voucher may exist.
  * e-conomic: an unknown outcome is "retry", because the next attempt looks the voucher up first.
+ * Dinero: a refused token (401) means nothing was created, so it is "retry" too: with a new token, or, when the
+ * connection is broken, after the merchant connects again (the job only sends over active connections).
  */
 async function markNotSent(delivery, error) {
   const known = error instanceof ProviderError;
   const kind = known ? error.kind : delivery.provider === "dinero" ? "unknown" : "temporary";
   const lastError = known ? error.message : "Unexpected error.";
   if (kind === "unknown") return settle(delivery, { status: "unknown", nextAttemptAt: null, lastError });
-  const again = kind === "temporary" && delivery.attempts < MAX_AUTOMATIC_ATTEMPTS;
+  const nothingCreated = kind === "temporary" || (kind === "auth" && delivery.provider === "dinero");
+  const again = nothingCreated && delivery.attempts < MAX_AUTOMATIC_ATTEMPTS;
   return settle(delivery, {
     status: again ? "retry" : "failed",
     nextAttemptAt: again ? new Date(Date.now() + delivery.attempts * 5 * 60_000) : null,

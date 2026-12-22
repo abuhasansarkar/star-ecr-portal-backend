@@ -382,10 +382,23 @@ async function run() {
 
     // Dinero stops accepting an access token that should still work; the refresh token is fine.
     fake.access.clear();
+    const tokenCallsStale = fake.tokenCalls;
     const stale = await api("GET", `${API}/options`);
     const staleView = (await api("GET", API)).json.data;
-    const recovered = await api("GET", `${API}/options`);
-    assert(stale.status === 424 && staleView.connection.status === "active" && recovered.status === 200, "a refused access token is replaced without calling the connection broken", JSON.stringify([stale.status, staleView.connection.status, recovered.status]));
+    assert(
+      stale.status === 200 && fake.tokenCalls === tokenCallsStale + 1 && staleView.connection.status === "active",
+      "a refused access token is replaced and the request still works, without calling the connection broken",
+      JSON.stringify([stale.status, fake.tokenCalls - tokenCallsStale, staleView.connection.status])
+    );
+    fake.access.clear();
+    const zStale = await quickZ();
+    const staleSend = await send(zStale.id);
+    const staleRow = await deliveryOf(zStale.id);
+    assert(
+      staleSend.status === 200 && staleRow.status === "sent" && vouchersFor(staleRow.reference).length === 1 && staleRow.attempts === 2,
+      "a send refused for an old token goes through once with a new one",
+      JSON.stringify([staleSend.status, staleRow.status, staleRow.attempts])
+    );
 
     // =============================== WHEN THINGS GO WRONG ===============================
     // Too many requests: nothing was created, so the job may try again.
@@ -397,6 +410,17 @@ async function run() {
     fake.mode = "ok";
     await retryDueDeliveries();
     assert((await deliveryOf(zBusy.id)).status === "retry", "the job waits before trying again");
+    // Meanwhile Dinero also stopped accepting the stored access token: refused before anything was created.
+    fake.access.clear();
+    await executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE id = $1`, [row.id]);
+    await retryDueDeliveries();
+    row = await deliveryOf(zBusy.id);
+    const jobView = (await api("GET", API)).json.data;
+    assert(
+      row.status === "retry" && vouchersFor(row.reference).length === 0 && jobView.connection.status === "active",
+      "a token refused in the job leaves the report for the next round, with the connection intact",
+      JSON.stringify([row.status, jobView.connection.status])
+    );
     await executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE id = $1`, [row.id]);
     await retryDueDeliveries();
     row = await deliveryOf(zBusy.id);
@@ -475,19 +499,23 @@ async function run() {
     assert(corrected.status === 200 && vouchersFor(row.reference)[0]?.body.Lines.some((l) => l.BalancingAccountNumber === 1010 && l.BalancingAccountVatCode === "U25"), "after a correction the new accounts are used");
     await api("PUT", `${API}/mapping`, mapping);
 
-    // Access withdrawn in Dinero.
+    // Access withdrawn in Dinero: the stored access token is refused, and so is the refresh token.
     fake.refresh.clear();
     fake.access.clear();
-    await executeQuery(`UPDATE accounting_connections SET access_token_expires_at = NOW() - INTERVAL '1 minute' WHERE merchant_id = $1`, [merchantId]);
     const zRevoked = await quickZ();
     const revoked = await send(zRevoked.id);
     const revokedView = (await api("GET", API)).json.data;
     const revokedNotes = (await api("GET", "/api/v1/notifications")).json.data.items.filter((n) => n.type === "accounting_disconnected");
+    const revokedRow = await deliveryOf(zRevoked.id);
     assert(
       revoked.status === 409 && revoked.json.errors?.[0]?.code === "DINERO_AUTH" && revokedView.connection.status === "revoked" && revokedNotes.length === 1 && revokedNotes[0].data.provider === "dinero",
       "withdrawn access is shown and reported",
       JSON.stringify([revoked.status, revokedView.connection.status, revokedNotes.length])
     );
+    assert(revokedRow.status === "retry" && vouchersFor(revokedRow.reference).length === 0, "the refused report waits to be sent after the merchant connects again", JSON.stringify(revokedRow.status));
+    await executeQuery(`UPDATE accounting_connections SET access_token_expires_at = NOW() - INTERVAL '1 minute' WHERE merchant_id = $1`, [merchantId]);
+    const revokedAgain = await send(zRevoked.id);
+    assert(revokedAgain.status === 409 && revokedAgain.json.errors?.[0]?.code === "DINERO_AUTH", "while the access is withdrawn, Send asks for a new connection");
     const tokenCallsRevoked = fake.tokenCalls;
     await retryDueDeliveries();
     assert(fake.tokenCalls === tokenCallsRevoked && (await api("GET", API)).json.data.connection.status === "revoked", "the job does not keep knocking on a refused Dinero connection");

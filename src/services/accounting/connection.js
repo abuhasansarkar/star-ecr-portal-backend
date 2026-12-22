@@ -103,6 +103,8 @@ async function dineroAccess(merchantId, connection, { force = false } = {}) {
  * Runs `fn(token, connection)` against this provider and keeps the connection's status in line with the answers.
  * e-conomic: "revoked" is not final, because e-conomic gives the same answer when StarPay's own app token is wrong;
  * the first call that works makes the connection active again (see recheckRevoked).
+ * Dinero: when a stored access token is refused before it should have expired, `fn` runs once more with a new token.
+ * Dinero did nothing with the refused request (401), but `fn` must cope with what its own first run stored.
  */
 export async function withConnection(merchantId, provider, fn) {
   assertConfigured(provider);
@@ -127,20 +129,24 @@ export async function withConnection(merchantId, provider, fn) {
     access = { error };
   }
   connection = access.connection ?? connection;
-  try {
-    if (access.error) throw access.error;
-    const result = await fn(access.token, connection);
+  const worked = async (result) => {
     if (connection.status === "revoked") await setStatus("active");
     return result;
+  };
+  try {
+    if (access.error) throw access.error;
+    return await worked(await fn(access.token, connection));
   } catch (caught) {
     let error = caught;
-    // Dinero refused a stored access token that should still work. If a new one can be made, the access is fine.
+    // Dinero refused a stored access token that should still work (it can end early). If a new one can be made,
+    // the access is fine: try once more with it. Only a refused refresh token means the connection is broken.
     if (provider === "dinero" && error instanceof ProviderError && error.kind === "auth" && access.renewed === false) {
       try {
-        connection = (await dineroAccess(merchantId, connection, { force: true })).connection;
-        error = new dinero.DineroError("temporary", "Dinero refused an access token that should still work.", 401);
-      } catch (refreshError) {
-        error = refreshError;
+        const fresh = await dineroAccess(merchantId, connection, { force: true });
+        connection = fresh.connection;
+        return await worked(await fn(fresh.token, connection));
+      } catch (retryError) {
+        error = retryError;
       }
     }
     if (error instanceof ProviderError && error.kind === "auth" && connection.status === "active" && (await setStatus("revoked"))) {
