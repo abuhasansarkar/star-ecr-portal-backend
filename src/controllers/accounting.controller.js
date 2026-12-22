@@ -1,12 +1,25 @@
 import { env } from "../config/env.js";
 import { requireAuth, requireCompletedMerchant } from "../middlewares/auth.middleware.js";
-import { disconnect, finishConnect, getOverview, listOptions, saveMapping, startConnect } from "../services/accounting/connection.js";
-import { listZReportsForAccounting, sendZReport } from "../services/accounting/deliveries.js";
+import {
+  PROVIDERS,
+  chooseDineroOrganization,
+  disconnect,
+  finishConnect,
+  finishDineroConnect,
+  getOverview,
+  listOptions,
+  saveMapping,
+  startConnect,
+} from "../services/accounting/connection.js";
+import { confirmSent, listZReportsForAccounting, sendZReport } from "../services/accounting/deliveries.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { errorFields, log } from "../utils/logger.js";
 
 const actor = (req) => req.actor?.id || req.user.id;
+/** Set by the route: "economic" or "dinero". */
+const provider = (req) => req.accountingProvider;
+const label = (req) => PROVIDERS[provider(req)].label;
 
 /** Wraps `(req) => [data, message]` with the usual JSON envelope. Express 5 passes thrown errors on. */
 const handle = (fn) => async (req, res) => {
@@ -14,19 +27,33 @@ const handle = (fn) => async (req, res) => {
   return res.status(200).json(new ApiResponse(200, data, message));
 };
 
-export const handleOverview = handle(async (req) => [await getOverview(req.user.id), "e-conomic"]);
-export const handleOptions = handle(async (req) => [await listOptions(req.user.id), "e-conomic accounts"]);
-export const handleListZReports = handle(async (req) => [await listZReportsForAccounting(req.user.id, req.validated.query), "Z-reports"]);
-export const handleConnect = handle(async (req) => [await startConnect(req.user.id, actor(req)), "Continue in e-conomic"]);
-export const handleDisconnect = handle(async (req) => [await disconnect(req.user.id, actor(req)), "e-conomic disconnected"]);
-export const handleSaveMapping = handle(async (req) => [await saveMapping(req.user.id, req.validated.body, actor(req)), "Accounts saved"]);
-export const handleSend = handle(async (req) => [await sendZReport(req.user.id, req.validated.params.id, actor(req)), "Z-report sent to e-conomic"]);
+export const handleOverview = handle(async (req) => [await getOverview(req.user.id, provider(req), actor(req)), label(req)]);
+export const handleOptions = handle(async (req) => [await listOptions(req.user.id, provider(req)), `${label(req)} accounts`]);
+export const handleListZReports = handle(async (req) => [await listZReportsForAccounting(req.user.id, provider(req), req.validated.query), "Z-reports"]);
+export const handleConnect = handle(async (req) => [await startConnect(req.user.id, actor(req), provider(req)), `Continue in ${label(req)}`]);
+export const handleDisconnect = handle(async (req) => [await disconnect(req.user.id, actor(req), provider(req)), `${label(req)} disconnected`]);
+export const handleSaveMapping = handle(async (req) => [await saveMapping(req.user.id, provider(req), req.validated.body, actor(req)), "Accounts saved"]);
+export const handleSend = handle(async (req) => [
+  await sendZReport(req.user.id, provider(req), req.validated.params.id, actor(req), { confirmUnknown: req.validated.body?.confirmUnknown === true }),
+  `Z-report sent to ${label(req)}`,
+]);
+export const handleConfirmSent = handle(async (req) => [await confirmSent(req.user.id, "dinero", req.validated.params.id, actor(req)), "Z-report marked as sent"]);
+export const handleChooseOrganization = handle(async (req) => [
+  await chooseDineroOrganization(req.user.id, actor(req), req.validated.body.organizationId),
+  "Dinero connected",
+]);
 
 /** Runs a middleware and turns next(error) or a throw into a rejected promise. */
 const run = (middleware, req, res) =>
   new Promise((resolve, reject) => {
     Promise.resolve(middleware(req, res, (error) => (error ? reject(error) : resolve()))).catch(reject);
   });
+
+/** Back to the portal's accounting page with the outcome in the address, and nothing else. */
+function backToPortal(res, key, outcome) {
+  res.setHeader("Cache-Control", "no-store");
+  return res.redirect(303, `${env.CLIENT_URL}/dashboard/accounting?${key}=${outcome}`);
+}
 
 /**
  * e-conomic sends the browser here with ?token=... after access was given. It is a page visit, so every
@@ -45,6 +72,33 @@ export async function handleCallback(req, res) {
     outcome = status === 401 ? "signin" : "failed";
     log(status >= 500 ? "error" : "warn", "Connecting e-conomic failed", { requestId: req.id, ...(status >= 500 ? errorFields(error) : { error: error.message }) });
   }
-  res.setHeader("Cache-Control", "no-store");
-  return res.redirect(303, `${env.CLIENT_URL}/dashboard/accounting?economic=${outcome}`);
+  return backToPortal(res, "economic", outcome);
+}
+
+/**
+ * Visma Connect sends the browser here after the person decided: ?code=...&state=... when access was given,
+ * ?error=access_denied when not. The code is exchanged here, so no token reaches the portal's address bar.
+ * Outcomes: connected | choose (several companies: pick one in the portal) | cancelled | nopro | signin | failed.
+ */
+export async function handleDineroCallback(req, res) {
+  let outcome;
+  try {
+    await run(requireAuth, req, res);
+    await run(requireCompletedMerchant, req, res);
+    const { code, state, error } = req.query;
+    if (error === "access_denied") {
+      outcome = "cancelled";
+    } else {
+      if (typeof code !== "string" || !/^[\w.~-]{8,2048}$/.test(code) || typeof state !== "string" || !/^[\w-]{20,128}$/.test(state)) {
+        throw new ApiError(400, "No answer from Dinero.");
+      }
+      outcome = await finishDineroConnect(req.user.id, actor(req), { code, state });
+    }
+  } catch (error) {
+    const status = error?.statusCode ?? 500;
+    const noPro = Array.isArray(error?.errors) && error.errors.some((e) => e?.code === "DINERO_NO_PRO");
+    outcome = status === 401 ? "signin" : noPro ? "nopro" : "failed";
+    log(status >= 500 ? "error" : "warn", "Connecting Dinero failed", { requestId: req.id, ...(status >= 500 ? errorFields(error) : { error: error.message }) });
+  }
+  return backToPortal(res, "dinero", outcome);
 }

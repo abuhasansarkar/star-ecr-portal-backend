@@ -49,6 +49,7 @@
     "test:review4": "node tests/review4.test.js",
     "test:review6": "node tests/review6.test.js",
     "test:accounting": "node tests/accounting.test.js",
+    "test:accounting-dinero": "node tests/accounting-dinero.test.js",
     "test:till": "node tests/till-api.test.js",
     "test:security": "node tests/security-routing.test.js",
     "jobs:run": "node scripts/run-jobs.js",

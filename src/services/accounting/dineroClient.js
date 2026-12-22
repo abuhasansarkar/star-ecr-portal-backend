@@ -1,0 +1,201 @@
+/**
+ * Minimal client for the Dinero public API (https://api.dinero.dk/openapi/index.html) and for Visma Connect, where
+ * a merchant gives StarPay access (OAuth 2.0, authorization code). Every failure is a DineroError (kinds: errors.js).
+ *
+ * Dinero has no idempotency key, and draft manual vouchers cannot be listed or searched. So for the one call that
+ * creates something, a failure that may have happened after Dinero made the voucher is "unknown", never "temporary":
+ * repeating it could book the Z-report twice.
+ */
+import { env } from "../../config/env.js";
+import { ProviderError } from "./errors.js";
+
+const TIMEOUT_MS = 15_000;
+const SCOPES = "dineropublicapi:read dineropublicapi:write offline_access";
+const INT32_MAX = 2_147_483_647;
+
+export class DineroError extends ProviderError {}
+
+/** Network failures that happen before a request leaves this server: nothing can have been created. */
+const NOT_SENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+function neverSent(error) {
+  const cause = error?.cause;
+  const codes = [cause?.code, ...(Array.isArray(cause?.errors) ? cause.errors.map((e) => e?.code) : [])].filter(Boolean);
+  return codes.length > 0 && codes.every((code) => NOT_SENT.has(code));
+}
+
+const unknownOutcome = (status = 0) => new DineroError("unknown", "Dinero did not answer, so StarPay cannot tell whether the voucher was created.", status);
+
+/** Dinero answers in PascalCase; accept camelCase too. */
+const get = (object, key) => object?.[key] ?? object?.[key[0].toLowerCase() + key.slice(1)];
+
+/** The readable parts of a Dinero error: its message, the field messages, and the Danish ones it adds. */
+function errorText(body) {
+  if (!body || typeof body !== "object") return "";
+  const found = [get(body, "Message")];
+  const fields = get(body, "ValidationErrors");
+  if (fields && typeof fields === "object") for (const value of Object.values(fields)) found.push(...[value].flat());
+  const local = get(body, "LanguageSpecificMessages");
+  if (Array.isArray(local)) for (const m of local) found.push(get(m, "Message"));
+  return [...new Set(found.filter((x) => typeof x === "string" && x.trim()))].join(" ").slice(0, 500);
+}
+
+async function call(accessToken, method, path, { body, creates = false } = {}) {
+  let res;
+  try {
+    res = await fetch(`${env.DINERO_API_BASE_URL}${path}`, {
+      method,
+      redirect: "error", // never carry the token to another address
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (error) {
+    if (creates && !neverSent(error)) throw unknownOutcome();
+    throw new DineroError("temporary", "Dinero could not be reached.");
+  }
+  const text = await res.text().catch(() => null);
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    // An answer that cannot be read: only a problem when it was meant to carry data (below).
+  }
+  if (res.ok) {
+    // A create that succeeded has happened, even when its answer is empty or unreadable (201 may have no body).
+    if (creates || (text && json !== null)) return json;
+    throw new DineroError("temporary", "Dinero sent an answer StarPay could not read.", res.status);
+  }
+  if (res.status === 401) throw new DineroError("auth", "Dinero no longer accepts this connection.", 401);
+  if (res.status === 403) {
+    const code = Number(get(json, "Code") ?? get(json, "ErrorCode"));
+    throw new DineroError("rejected", code === 90 ? "This Dinero company does not have Dinero Pro or Total." : errorText(json) || "Dinero refused access (403).", 403);
+  }
+  if (res.status === 429) throw new DineroError("temporary", "Dinero asked StarPay to slow down (429).", 429);
+  if (res.status === 408 || res.status >= 500) {
+    if (creates) throw unknownOutcome(res.status);
+    throw new DineroError("temporary", `Dinero is busy or unavailable (${res.status}).`, res.status);
+  }
+  // 480 is Dinero's warning that an endpoint is being switched off: StarPay itself has to be updated.
+  if (res.status === 480) throw new DineroError("rejected", "Dinero has switched off this part of its API (480). Contact StarPay support.", 480);
+  throw new DineroError("rejected", errorText(json) || `Dinero refused the request (${res.status}).`, res.status);
+}
+
+// ---------------------------------------------------------------- Visma Connect (OAuth)
+
+/** Visma Connect's page where the merchant signs in and gives StarPay access. It returns to DINERO_REDIRECT_URI. */
+export function authorizeUrl(state) {
+  const query = new URLSearchParams({
+    client_id: env.DINERO_CLIENT_ID,
+    response_type: "code",
+    // A plain redirect (GET). With form_post Visma would POST from its own origin, which the API's CORS check refuses.
+    response_mode: "query",
+    scope: SCOPES,
+    redirect_uri: env.DINERO_REDIRECT_URI,
+    state,
+    ui_locales: "da-DK",
+  });
+  return `${env.DINERO_AUTH_BASE_URL}/connect/authorize?${query}`;
+}
+
+async function tokenRequest(params) {
+  let res;
+  let json;
+  try {
+    res = await fetch(`${env.DINERO_AUTH_BASE_URL}/connect/token`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      // Visma Connect accepts form fields only, not JSON.
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: new URLSearchParams({ ...params, client_id: env.DINERO_CLIENT_ID, client_secret: env.DINERO_CLIENT_SECRET }),
+    });
+    json = await res.json().catch(() => null);
+  } catch {
+    throw new DineroError("temporary", "Visma Connect could not be reached.");
+  }
+  if (res.ok && typeof json?.access_token === "string" && json.access_token) {
+    return {
+      accessToken: json.access_token,
+      refreshToken: typeof json.refresh_token === "string" && json.refresh_token ? json.refresh_token : null,
+      expiresAt: new Date(Date.now() + Math.max(60, Number(json.expires_in) || 3600) * 1000).toISOString(),
+    };
+  }
+  if (res.ok) throw new DineroError("temporary", "Visma Connect sent an answer StarPay could not read.", res.status);
+  if (res.status === 429 || res.status >= 500) throw new DineroError("temporary", `Visma Connect is busy or unavailable (${res.status}).`, res.status);
+  // invalid_grant: the code was used or the refresh token is gone (access withdrawn, or the year is over).
+  // invalid_client: StarPay's own client id or secret is wrong.
+  if (res.status === 401 || ["invalid_grant", "invalid_client", "unauthorized_client"].includes(json?.error)) {
+    throw new DineroError("auth", "Visma Connect no longer accepts this access.", res.status);
+  }
+  throw new DineroError("rejected", String(json?.error_description || json?.error || `Visma Connect refused (${res.status}).`).slice(0, 300), res.status);
+}
+
+/** The code from the redirect, for an access token (about an hour) and a refresh token (a year, reusable). */
+export const exchangeCode = (code) => tokenRequest({ grant_type: "authorization_code", code, redirect_uri: env.DINERO_REDIRECT_URI });
+
+/** A new access token. The answer may carry a new refresh token too; null means keep the old one. */
+export const refreshTokens = (refreshToken) => tokenRequest({ grant_type: "refresh_token", refresh_token: refreshToken });
+
+// ---------------------------------------------------------------- Dinero API
+
+/** The companies this login opens. `hasPro`: the API only works with Dinero Pro or Total. Contact details are not kept. */
+export async function listOrganizations(accessToken) {
+  const rows = await call(accessToken, "GET", "/v1.1/organizations");
+  if (!Array.isArray(rows)) throw new DineroError("rejected", "Dinero did not return any companies.");
+  return rows
+    .map((o) => {
+      const subscription = get(o, "Subscription") || {};
+      return {
+        id: Number(get(o, "Id")),
+        name: String(get(o, "Name") || "").slice(0, 255),
+        cvr: String(get(o, "VatNumber") || "").replace(/\D/g, "").slice(0, 32) || null,
+        hasPro: Boolean(get(subscription, "HasPro") || get(subscription, "HasTotal")),
+      };
+    })
+    .filter((o) => Number.isInteger(o.id) && o.id > 0 && o.id <= INT32_MAX);
+}
+
+/** "0.25" or "25" → 2500 basis points. */
+const toBps = (rate) => {
+  const n = Number(rate) || 0;
+  return Math.round((n > 1 ? n : n * 100) * 100);
+};
+
+/** What a merchant can choose from: entry accounts (sales, rounding), deposit accounts (cash, bank) and sales VAT codes. */
+export async function getOptions(accessToken, organizationId) {
+  const base = `/v1/${organizationId}`;
+  const [entry, deposit, vatTypes] = await Promise.all([
+    call(accessToken, "GET", `${base}/accounts/entry`), // default fields: AccountNumber, Name, IsHidden
+    call(accessToken, "GET", `${base}/accounts/deposit?fields=${encodeURIComponent("AccountNumber,Name,IsHidden")}`),
+    call(accessToken, "GET", `${base}/vatTypes`),
+  ]);
+  const visible = (list, type) =>
+    (Array.isArray(list) ? list : [])
+      .filter((a) => Number.isInteger(get(a, "AccountNumber")) && !get(a, "IsHidden"))
+      .map((a) => ({ accountNumber: get(a, "AccountNumber"), name: String(get(a, "Name") || ""), type }));
+  return {
+    accounts: [...visible(entry, "entry"), ...visible(deposit, "deposit")],
+    // Sales codes start with U ("udgående moms"): U25, and the 0% codes for EU and export sales.
+    vatCodes: (Array.isArray(vatTypes) ? vatTypes : [])
+      .filter((v) => /^U/i.test(String(get(v, "VatCode") || "")))
+      .map((v) => ({ vatCode: String(get(v, "VatCode")), name: String(get(v, "Name") || ""), rateBps: toBps(get(v, "VatRate")) })),
+  };
+}
+
+/**
+ * Creates a draft manual voucher ("finansbilag", under Bilagsoversigt): nothing is booked until the accountant books it.
+ * `guid` and `voucherNumber` may be null when Dinero's answer had no body.
+ */
+export async function createManualVoucher(accessToken, organizationId, payload) {
+  const created = await call(accessToken, "POST", `/v1/${organizationId}/vouchers/manuel`, { body: payload, creates: true });
+  const guid = get(created, "Guid");
+  const number = Number(get(created, "VoucherNumber"));
+  return {
+    guid: typeof guid === "string" && guid ? guid.slice(0, 64) : null,
+    voucherNumber: Number.isInteger(number) && number > 0 && number <= INT32_MAX ? number : null,
+  };
+}

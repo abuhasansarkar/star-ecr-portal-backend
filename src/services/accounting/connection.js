@@ -1,5 +1,9 @@
-/** The merchant's connection to e-conomic: connecting, the encrypted token, and the chosen accounts. */
-import { and, asc, desc, eq, gt, inArray } from "drizzle-orm";
+/**
+ * The merchant's connection to its bookkeeping: e-conomic or Dinero, one at a time. Connecting, the encrypted
+ * tokens, and the chosen accounts. "provider" is "economic" or "dinero", as stored in the database.
+ */
+import crypto from "node:crypto";
+import { and, asc, desc, eq, gt, inArray, isNotNull } from "drizzle-orm";
 import { db } from "../../config/db.js";
 import { env } from "../../config/env.js";
 import { accountingConnectRequests, accountingConnections, paymentMethods, taxes, user, zReports } from "../../db/schema.js";
@@ -8,51 +12,102 @@ import { recordConfigAudit } from "../../utils/audit.js";
 import { errorFields, log } from "../../utils/logger.js";
 import { isEncryptionKey, open, seal } from "../../utils/secretBox.js";
 import { createNotification } from "../notification.service.js";
-import { EconomicError, getOptions, getSelf } from "./economicClient.js";
+import * as dinero from "./dineroClient.js";
+import * as economic from "./economicClient.js";
+import { ProviderError } from "./errors.js";
 
 const CONNECT_TTL_MS = 15 * 60_000;
 const RECHECK_DAYS = 7;
+/** Dinero's access token is renewed when less than this is left of it. */
+const TOKEN_MARGIN_MS = 60_000;
 export const ACCOUNTING_PAGE = "/dashboard/accounting";
+
+/** What people read, and the segment in the API address. */
+export const PROVIDERS = {
+  economic: { label: "e-conomic", slug: "e-conomic" },
+  dinero: { label: "Dinero", slug: "dinero" },
+};
+const label = (provider) => PROVIDERS[provider].label;
+/** Statuses in which a connection holds a token and blocks connecting the other system. */
+const LIVE = ["active", "revoked"];
+const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
 
 export const isEconomicConfigured = () =>
   Boolean(env.ECONOMIC_APP_SECRET_TOKEN && /^https?:\/\//.test(env.ECONOMIC_INSTALLATION_URL) && isEncryptionKey(env.ACCOUNTING_ENCRYPTION_KEY));
+export const isDineroConfigured = () =>
+  Boolean(env.DINERO_CLIENT_ID && env.DINERO_CLIENT_SECRET && /^https?:\/\//.test(env.DINERO_REDIRECT_URI) && isEncryptionKey(env.ACCOUNTING_ENCRYPTION_KEY));
+export const isConfigured = (provider) => (provider === "dinero" ? isDineroConfigured() : isEconomicConfigured());
 
-function assertConfigured() {
-  if (!isEconomicConfigured()) throw new ApiError(409, "e-conomic is not set up on this StarPay server yet.");
+function assertConfigured(provider) {
+  if (!isConfigured(provider)) throw new ApiError(409, `${label(provider)} is not set up on this StarPay server yet.`);
 }
 
 export const loadConnection = async (merchantId, executor = db) =>
   (await executor.select().from(accountingConnections).where(eq(accountingConnections.merchantId, merchantId)).limit(1))[0] ?? null;
 
-const connectAgain = () => new ApiError(409, "e-conomic no longer accepts this connection. Connect again.", [{ code: "ECONOMIC_AUTH" }]);
+/** Z-reports go to one bookkeeping system at a time, so the other one must be disconnected first. */
+async function assertNoOtherSystem(merchantId, provider, executor = db) {
+  const current = await loadConnection(merchantId, executor);
+  if (current && current.provider !== provider && LIVE.includes(current.status)) {
+    throw new ApiError(409, `Disconnect ${label(current.provider)} before you connect ${label(provider)}.`);
+  }
+}
+
+const connectAgain = (provider) =>
+  new ApiError(409, `${label(provider)} no longer accepts this connection. Connect again.`, [{ code: provider === "dinero" ? "DINERO_AUTH" : "ECONOMIC_AUTH" }]);
+const startAgain = () => new ApiError(409, "Start the connection again from the portal.");
+const noPro = () =>
+  new ApiError(409, "This Dinero company does not have Dinero Pro or Total. StarPay needs one of them to send vouchers.", [{ code: "DINERO_NO_PRO" }]);
 
 /**
- * Errors shown to the merchant. The text from e-conomic itself is kept: it names the account or field.
+ * Errors shown to the merchant. The text from the bookkeeping system itself is kept: it names the account or field.
  * 424 (failed dependency) rather than 502: in production the text of 5xx answers is hidden.
  */
-export function toApiError(error) {
-  if (!(error instanceof EconomicError)) return error;
-  if (error.kind === "auth") return connectAgain();
-  if (error.kind === "temporary") return new ApiError(424, "e-conomic is not answering right now. Try again in a few minutes.");
-  return new ApiError(422, `e-conomic refused: ${error.message}`);
+export function toApiError(error, provider = "economic") {
+  if (!(error instanceof ProviderError)) return error;
+  if (error.kind === "auth") return connectAgain(provider);
+  if (error.kind === "temporary") return new ApiError(424, `${label(provider)} is not answering right now. Try again in a few minutes.`);
+  if (error.kind === "unknown") {
+    return new ApiError(424, "Dinero did not answer, so StarPay cannot tell whether the voucher was created. Look for it in Dinero before you send the Z-report again.", [
+      { code: "DINERO_UNKNOWN" },
+    ]);
+  }
+  return new ApiError(422, `${label(provider)} refused: ${error.message}`);
 }
 
 /**
- * Runs `fn(token, connection)` and keeps the connection's status in line with what e-conomic answers.
- * "revoked" is not final: the token is kept and still tried, because e-conomic gives the same answer when
- * StarPay's own app token is wrong. The first call that works makes the connection active again (see recheckRevoked).
+ * Dinero's access token: the stored one while it lasts, otherwise a new one made with the refresh token.
+ * Returns the connection as it is now stored, so later updates can still find the row by its token.
  */
-export async function withConnection(merchantId, fn) {
-  assertConfigured();
-  const connection = await loadConnection(merchantId);
-  if (!connection?.grantTokenEncrypted) throw new ApiError(409, "Connect e-conomic first.");
-  let token;
-  try {
-    token = open(connection.grantTokenEncrypted, merchantId);
-  } catch (error) {
-    log("error", "Stored e-conomic token cannot be decrypted (was ACCOUNTING_ENCRYPTION_KEY changed?)", { merchantId, ...errorFields(error) });
-    throw connectAgain();
+async function dineroAccess(merchantId, connection, { force = false } = {}) {
+  if (!force && connection.accessTokenEncrypted && connection.accessTokenExpiresAt?.getTime() - Date.now() > TOKEN_MARGIN_MS) {
+    return { token: open(connection.accessTokenEncrypted, merchantId), connection, renewed: false };
   }
+  const refreshToken = open(connection.grantTokenEncrypted, merchantId);
+  const tokens = await dinero.refreshTokens(refreshToken);
+  const values = {
+    accessTokenEncrypted: seal(tokens.accessToken, merchantId),
+    accessTokenExpiresAt: new Date(tokens.expiresAt),
+    // Sealing changes the stored text even for the same token, so it is replaced only when Visma gave a new one.
+    ...(tokens.refreshToken && tokens.refreshToken !== refreshToken ? { grantTokenEncrypted: seal(tokens.refreshToken, merchantId) } : {}),
+  };
+  const [saved] = await db
+    .update(accountingConnections)
+    .set(values)
+    .where(and(eq(accountingConnections.merchantId, merchantId), eq(accountingConnections.grantTokenEncrypted, connection.grantTokenEncrypted)))
+    .returning();
+  return { token: tokens.accessToken, connection: saved ?? connection, renewed: true };
+}
+
+/**
+ * Runs `fn(token, connection)` against this provider and keeps the connection's status in line with the answers.
+ * e-conomic: "revoked" is not final, because e-conomic gives the same answer when StarPay's own app token is wrong;
+ * the first call that works makes the connection active again (see recheckRevoked).
+ */
+export async function withConnection(merchantId, provider, fn) {
+  assertConfigured(provider);
+  let connection = await loadConnection(merchantId);
+  if (connection?.provider !== provider || !connection.grantTokenEncrypted) throw new ApiError(409, `Connect ${label(provider)} first.`);
   const setStatus = async (status) =>
     (
       await db
@@ -61,19 +116,42 @@ export async function withConnection(merchantId, fn) {
         .where(and(eq(accountingConnections.merchantId, merchantId), eq(accountingConnections.grantTokenEncrypted, connection.grantTokenEncrypted)))
         .returning()
     )[0];
+  let access;
   try {
-    const result = await fn(token, connection);
+    access = provider === "dinero" ? await dineroAccess(merchantId, connection) : { token: open(connection.grantTokenEncrypted, merchantId), connection };
+  } catch (error) {
+    if (!(error instanceof ProviderError)) {
+      log("error", "A stored accounting token cannot be decrypted (was ACCOUNTING_ENCRYPTION_KEY changed?)", { merchantId, provider, ...errorFields(error) });
+      throw connectAgain(provider);
+    }
+    access = { error };
+  }
+  connection = access.connection ?? connection;
+  try {
+    if (access.error) throw access.error;
+    const result = await fn(access.token, connection);
     if (connection.status === "revoked") await setStatus("active");
     return result;
-  } catch (error) {
-    if (error instanceof EconomicError && error.kind === "auth" && connection.status === "active" && (await setStatus("revoked"))) {
+  } catch (caught) {
+    let error = caught;
+    // Dinero refused a stored access token that should still work. If a new one can be made, the access is fine.
+    if (provider === "dinero" && error instanceof ProviderError && error.kind === "auth" && access.renewed === false) {
+      try {
+        connection = (await dineroAccess(merchantId, connection, { force: true })).connection;
+        error = new dinero.DineroError("temporary", "Dinero refused an access token that should still work.", 401);
+      } catch (refreshError) {
+        error = refreshError;
+      }
+    }
+    if (error instanceof ProviderError && error.kind === "auth" && connection.status === "active" && (await setStatus("revoked"))) {
       await createNotification(db, {
         merchantId,
         type: "accounting_disconnected",
         severity: "warning",
-        title: "The connection to e-conomic has stopped working",
+        title: `The connection to ${label(provider)} has stopped working`,
         body: "Z-reports cannot be sent until you connect again under Taxes & accounts.",
         link: ACCOUNTING_PAGE,
+        data: { provider },
         dedupeKey: `accounting_disconnected:${new Date().toISOString()}`,
       });
     }
@@ -81,63 +159,91 @@ export async function withConnection(merchantId, fn) {
   }
 }
 
-/** Background job: tries connections that stopped working during the last week, so they recover by themselves. */
+/**
+ * Background job: tries e-conomic connections that stopped working during the last week, so they recover by
+ * themselves. Not Dinero: there a refused refresh token is final, and Dinero asks integrations not to repeat
+ * requests that keep failing. A Dinero merchant connects again.
+ */
 export async function recheckRevoked() {
+  if (!isEconomicConfigured()) return;
   const rows = await db
     .select({ merchantId: accountingConnections.merchantId })
     .from(accountingConnections)
-    .where(and(eq(accountingConnections.status, "revoked"), gt(accountingConnections.updatedAt, new Date(Date.now() - RECHECK_DAYS * 86_400_000))))
+    .where(
+      and(
+        eq(accountingConnections.provider, "economic"),
+        eq(accountingConnections.status, "revoked"),
+        gt(accountingConnections.updatedAt, new Date(Date.now() - RECHECK_DAYS * 86_400_000))
+      )
+    )
     .orderBy(asc(accountingConnections.updatedAt))
     .limit(50);
   for (const { merchantId } of rows) {
     try {
-      await withConnection(merchantId, (token) => getSelf(token));
+      await withConnection(merchantId, "economic", (token) => economic.getSelf(token));
     } catch (error) {
-      if (error instanceof EconomicError && error.kind === "temporary") return; // e-conomic is down: next time
+      if (error instanceof ProviderError && error.kind === "temporary") return; // e-conomic is down: next time
     }
   }
 }
 
-/** Remembers who is connecting and returns e-conomic's page where access is given. */
-export async function startConnect(merchantId, actorUserId) {
-  assertConfigured();
-  const values = { merchantId, expiresAt: new Date(Date.now() + CONNECT_TTL_MS) };
+/**
+ * Remembers who is connecting and returns the page where access is given. Dinero: a random state goes with the
+ * person to Visma and back; only its hash is stored.
+ */
+export async function startConnect(merchantId, actorUserId, provider) {
+  assertConfigured(provider);
+  await assertNoOtherSystem(merchantId, provider);
+  const state = provider === "dinero" ? crypto.randomBytes(32).toString("base64url") : null;
+  const values = {
+    merchantId,
+    provider,
+    stateHash: state && sha256(state),
+    pendingTokensEncrypted: null,
+    organizations: null,
+    expiresAt: new Date(Date.now() + CONNECT_TTL_MS),
+  };
   await db
     .insert(accountingConnectRequests)
     .values({ actorUserId, ...values })
     .onConflictDoUpdate({ target: accountingConnectRequests.actorUserId, set: values });
-  return { url: env.ECONOMIC_INSTALLATION_URL };
+  return { url: provider === "dinero" ? dinero.authorizeUrl(state) : env.ECONOMIC_INSTALLATION_URL };
 }
 
-/** Finishes a connection this same person started. The token is tested before it is stored. */
+/** e-conomic: finishes a connection this same person started. The token is tested before it is stored. */
 export async function finishConnect(merchantId, actorUserId, token) {
-  assertConfigured();
+  assertConfigured("economic");
   const [request] = await db
     .delete(accountingConnectRequests)
     .where(
       and(
         eq(accountingConnectRequests.actorUserId, actorUserId),
         eq(accountingConnectRequests.merchantId, merchantId),
+        eq(accountingConnectRequests.provider, "economic"),
         gt(accountingConnectRequests.expiresAt, new Date())
       )
     )
     .returning();
-  if (!request) throw new ApiError(409, "Start the connection again from the portal.");
-  const self = await getSelf(token).catch((error) => {
-    throw toApiError(error);
+  if (!request) throw startAgain();
+  const self = await economic.getSelf(token).catch((error) => {
+    throw toApiError(error, "economic");
   });
 
   await db.transaction(async (tx) => {
+    await assertNoOtherSystem(merchantId, "economic", tx);
     const before = await loadConnection(merchantId, tx);
     const now = new Date();
     const values = {
+      provider: "economic",
       status: "active",
       agreementNumber: self.agreementNumber,
       companyName: self.companyName,
       companyCvr: self.companyCvr,
       grantTokenEncrypted: seal(token, merchantId),
+      accessTokenEncrypted: null,
+      accessTokenExpiresAt: null,
       // Account numbers belong to one agreement: keep the choices only when the same one is reconnected.
-      mapping: before?.agreementNumber === self.agreementNumber ? before.mapping : null,
+      mapping: before?.provider === "economic" && before.agreementNumber === self.agreementNumber ? before.mapping : null,
       connectedBy: actorUserId,
       connectedAt: now,
       updatedAt: now,
@@ -157,25 +263,152 @@ export async function finishConnect(merchantId, actorUserId, token) {
   });
 }
 
-/** Deletes the token. What was sent, and the chosen accounts, are kept. */
-export async function disconnect(merchantId, actorUserId) {
+/** Dinero: stores the connection to one company. The tokens are from Visma Connect. */
+async function connectDinero(merchantId, actorUserId, tokens, organization) {
+  if (!organization.hasPro) throw noPro();
   await db.transaction(async (tx) => {
-    const [row] = await tx
-      .update(accountingConnections)
-      .set({ status: "disconnected", grantTokenEncrypted: null, updatedAt: new Date() })
-      .where(and(eq(accountingConnections.merchantId, merchantId), inArray(accountingConnections.status, ["active", "revoked"])))
-      .returning();
-    if (!row) throw new ApiError(409, "Connect e-conomic first.");
+    await assertNoOtherSystem(merchantId, "dinero", tx);
+    const before = await loadConnection(merchantId, tx);
+    const now = new Date();
+    const values = {
+      provider: "dinero",
+      status: "active",
+      agreementNumber: organization.id,
+      companyName: organization.name,
+      companyCvr: organization.cvr,
+      grantTokenEncrypted: seal(tokens.refreshToken, merchantId),
+      accessTokenEncrypted: seal(tokens.accessToken, merchantId),
+      accessTokenExpiresAt: new Date(tokens.expiresAt),
+      // Account numbers belong to one company: keep the choices only when the same one is reconnected.
+      mapping: before?.provider === "dinero" && before.agreementNumber === organization.id ? before.mapping : null,
+      connectedBy: actorUserId,
+      connectedAt: now,
+      updatedAt: now,
+    };
+    await tx
+      .insert(accountingConnections)
+      .values({ merchantId, ...values })
+      .onConflictDoUpdate({ target: accountingConnections.merchantId, set: values });
     await recordConfigAudit(tx, {
       merchantId,
       actorUserId,
       entityType: "accounting_connection",
-      entityId: "e-conomic",
-      action: "disconnect",
-      oldValues: { provider: "e-conomic", companyName: row.companyName, agreementNumber: row.agreementNumber },
+      entityId: "dinero",
+      action: "connect",
+      newValues: { provider: "Dinero", companyName: organization.name, organizationId: organization.id },
     });
   });
-  return getOverview(merchantId);
+}
+
+/**
+ * Dinero: Visma sent the browser back with a code. Only the person who started, with the same state, can finish.
+ * Returns "connected", or "choose" when the login opens several companies and one must be picked in the portal.
+ */
+export async function finishDineroConnect(merchantId, actorUserId, { code, state }) {
+  assertConfigured("dinero");
+  // The request is used once, whatever happens next.
+  const [request] = await db
+    .delete(accountingConnectRequests)
+    .where(
+      and(
+        eq(accountingConnectRequests.actorUserId, actorUserId),
+        eq(accountingConnectRequests.merchantId, merchantId),
+        eq(accountingConnectRequests.provider, "dinero"),
+        eq(accountingConnectRequests.stateHash, sha256(state)),
+        gt(accountingConnectRequests.expiresAt, new Date())
+      )
+    )
+    .returning();
+  if (!request) throw startAgain();
+  const toApi = (error) => {
+    throw toApiError(error, "dinero");
+  };
+  const tokens = await dinero.exchangeCode(code).catch(toApi);
+  if (!tokens.refreshToken) throw new ApiError(409, "Visma did not give StarPay lasting access. Connect again and accept all the access StarPay asks for.");
+  const organizations = await dinero.listOrganizations(tokens.accessToken).catch(toApi);
+  if (!organizations.length) throw new ApiError(409, "This Visma login has no Dinero company.");
+  if (organizations.length === 1) {
+    await connectDinero(merchantId, actorUserId, tokens, organizations[0]);
+    return "connected";
+  }
+  const values = {
+    merchantId,
+    provider: "dinero",
+    stateHash: null,
+    pendingTokensEncrypted: seal(JSON.stringify(tokens), merchantId),
+    organizations,
+    expiresAt: new Date(Date.now() + CONNECT_TTL_MS),
+  };
+  await db
+    .insert(accountingConnectRequests)
+    .values({ actorUserId, ...values })
+    .onConflictDoUpdate({ target: accountingConnectRequests.actorUserId, set: values });
+  return "choose";
+}
+
+const pendingChoice = (merchantId, actorUserId) =>
+  and(
+    eq(accountingConnectRequests.actorUserId, actorUserId),
+    eq(accountingConnectRequests.merchantId, merchantId),
+    eq(accountingConnectRequests.provider, "dinero"),
+    isNotNull(accountingConnectRequests.pendingTokensEncrypted),
+    gt(accountingConnectRequests.expiresAt, new Date())
+  );
+
+/** Dinero: the companies this person can choose from right now, or null. */
+async function pendingOrganizations(merchantId, actorUserId) {
+  const [row] = await db
+    .select({ organizations: accountingConnectRequests.organizations })
+    .from(accountingConnectRequests)
+    .where(pendingChoice(merchantId, actorUserId))
+    .limit(1);
+  return row?.organizations ?? null;
+}
+
+/** Dinero: finishes a connection with the company the person picked. */
+export async function chooseDineroOrganization(merchantId, actorUserId, organizationId) {
+  assertConfigured("dinero");
+  const [request] = await db.select().from(accountingConnectRequests).where(pendingChoice(merchantId, actorUserId)).limit(1);
+  if (!request) throw startAgain();
+  const organization = (request.organizations || []).find((o) => o.id === organizationId);
+  if (!organization) throw new ApiError(400, "Choose one of the companies from Dinero.");
+  if (!organization.hasPro) throw noPro(); // the list stays, so another company can be chosen
+  const [claimed] = await db.delete(accountingConnectRequests).where(pendingChoice(merchantId, actorUserId)).returning();
+  if (!claimed) throw startAgain();
+  let tokens;
+  try {
+    tokens = JSON.parse(open(claimed.pendingTokensEncrypted, merchantId));
+  } catch {
+    throw startAgain();
+  }
+  await connectDinero(merchantId, actorUserId, tokens, organization);
+  return getOverview(merchantId, "dinero", actorUserId);
+}
+
+/** Deletes the tokens. What was sent, and the chosen accounts, are kept. */
+export async function disconnect(merchantId, actorUserId, provider) {
+  await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(accountingConnections)
+      .set({ status: "disconnected", grantTokenEncrypted: null, accessTokenEncrypted: null, accessTokenExpiresAt: null, updatedAt: new Date() })
+      .where(
+        and(eq(accountingConnections.merchantId, merchantId), eq(accountingConnections.provider, provider), inArray(accountingConnections.status, LIVE))
+      )
+      .returning();
+    if (!row) throw new ApiError(409, `Connect ${label(provider)} first.`);
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "accounting_connection",
+      entityId: PROVIDERS[provider].slug,
+      action: "disconnect",
+      oldValues:
+        provider === "dinero"
+          ? { provider: "Dinero", companyName: row.companyName, organizationId: row.agreementNumber }
+          : { provider: "e-conomic", companyName: row.companyName, agreementNumber: row.agreementNumber },
+    });
+  });
+  return getOverview(merchantId, provider, actorUserId);
 }
 
 /** VAT rates and payment methods that need an account: those in use now or on recent Z-reports. */
@@ -205,48 +438,49 @@ async function neededMappings(merchantId) {
   };
 }
 
-export async function getOverview(merchantId) {
-  const [connection, needed, [owner]] = await Promise.all([
+export async function getOverview(merchantId, provider = "economic", actorUserId = null) {
+  const [row, needed, [owner], organizations] = await Promise.all([
     loadConnection(merchantId),
     neededMappings(merchantId),
     db.select({ cvr: user.cvr }).from(user).where(eq(user.id, merchantId)).limit(1),
+    provider === "dinero" && actorUserId ? pendingOrganizations(merchantId, actorUserId) : null,
   ]);
+  const connection = row?.provider === provider ? row : null;
   return {
-    configured: isEconomicConfigured(),
+    configured: isConfigured(provider),
     connection: connection && {
       status: connection.status,
       companyName: connection.companyName,
-      agreementNumber: connection.agreementNumber,
-      // null = e-conomic has no CVR to compare with.
+      ...(provider === "dinero" ? { organizationId: connection.agreementNumber } : { agreementNumber: connection.agreementNumber }),
+      // null = the bookkeeping system has no CVR to compare with.
       cvrMatches: connection.companyCvr && owner?.cvr ? connection.companyCvr === owner.cvr : null,
       connectedAt: connection.connectedAt,
     },
+    // The other system while it is connected: the portal then offers this one only after a disconnect.
+    otherProvider: row && row.provider !== provider && LIVE.includes(row.status) ? row.provider : null,
     mapping: connection?.mapping ?? null,
     needed,
+    // Dinero: the login opened several companies and this person has not chosen one yet.
+    ...(provider === "dinero" ? { organizations } : {}),
   };
 }
 
-export async function listOptions(merchantId) {
-  return withConnection(merchantId, (token) => getOptions(token)).catch((error) => {
-    throw toApiError(error);
+const fetchOptions = (provider) => (token, connection) =>
+  provider === "dinero" ? dinero.getOptions(token, connection.agreementNumber) : economic.getOptions(token);
+
+export async function listOptions(merchantId, provider) {
+  return withConnection(merchantId, provider, fetchOptions(provider)).catch((error) => {
+    throw toApiError(error, provider);
   });
 }
 
-/** Saves the choices after checking each of them against the live lists in e-conomic. */
-export async function saveMapping(merchantId, mapping, actorUserId) {
-  const { options, agreementNumber } = await withConnection(merchantId, async (token, c) => ({
-    options: await getOptions(token),
-    agreementNumber: c.agreementNumber,
-  })).catch((error) => {
-    throw toApiError(error);
-  });
+function economicMappingErrors(mapping, options) {
   const accounts = new Set(options.accounts.map((a) => a.accountNumber));
   const codes = new Map(options.vatCodes.map((v) => [v.vatCode, v.rateBps]));
   const errors = [];
   const checkAccount = (number, field) => {
     if (!accounts.has(number)) errors.push(`${field}: Account ${number} cannot be used in e-conomic.`);
   };
-
   if (!options.journals.some((j) => j.journalNumber === mapping.journalNumber)) errors.push("journalNumber: Choose a journal from e-conomic.");
   for (const [rate, target] of Object.entries(mapping.vat)) {
     checkAccount(target.accountNumber, `vat.${rate}`);
@@ -257,6 +491,38 @@ export async function saveMapping(merchantId, mapping, actorUserId) {
   }
   for (const [code, number] of Object.entries(mapping.payments)) checkAccount(number, `payments.${code}`);
   if (mapping.roundingAccount) checkAccount(mapping.roundingAccount, "roundingAccount");
+  return errors;
+}
+
+/** Dinero: sales go to entry accounts; payments and rounding may also use deposit accounts (cash, bank). */
+function dineroMappingErrors(mapping, options) {
+  const types = new Map(options.accounts.map((a) => [a.accountNumber, a.type]));
+  const codes = new Map(options.vatCodes.map((v) => [v.vatCode, v.rateBps]));
+  const errors = [];
+  const checkAccount = (number, field, { entryOnly = false } = {}) => {
+    if (!types.has(number) || (entryOnly && types.get(number) !== "entry")) errors.push(`${field}: Account ${number} cannot be used in Dinero.`);
+  };
+  for (const [rate, target] of Object.entries(mapping.vat)) {
+    checkAccount(target.accountNumber, `vat.${rate}`, { entryOnly: true });
+    // The VAT code decides how much VAT Dinero takes out of the sale, so it must have the same rate.
+    if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
+      errors.push(`vat.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+    }
+  }
+  for (const [code, number] of Object.entries(mapping.payments)) checkAccount(number, `payments.${code}`);
+  if (mapping.roundingAccount) checkAccount(mapping.roundingAccount, "roundingAccount");
+  return errors;
+}
+
+/** Saves the choices after checking each of them against the live lists in the bookkeeping system. */
+export async function saveMapping(merchantId, provider, mapping, actorUserId) {
+  const { options, agreementNumber } = await withConnection(merchantId, provider, async (token, c) => ({
+    options: await fetchOptions(provider)(token, c),
+    agreementNumber: c.agreementNumber,
+  })).catch((error) => {
+    throw toApiError(error, provider);
+  });
+  const errors = provider === "dinero" ? dineroMappingErrors(mapping, options) : economicMappingErrors(mapping, options);
   if (errors.length) throw new ApiError(400, "Validation failed", errors);
 
   await db.transaction(async (tx) => {
@@ -264,18 +530,24 @@ export async function saveMapping(merchantId, mapping, actorUserId) {
     const [saved] = await tx
       .update(accountingConnections)
       .set({ mapping, updatedAt: new Date() })
-      .where(and(eq(accountingConnections.merchantId, merchantId), eq(accountingConnections.agreementNumber, agreementNumber)))
+      .where(
+        and(
+          eq(accountingConnections.merchantId, merchantId),
+          eq(accountingConnections.provider, provider),
+          eq(accountingConnections.agreementNumber, agreementNumber)
+        )
+      )
       .returning();
     if (!saved) throw new ApiError(409, "The connection was changed. Reload the page and try again.");
     await recordConfigAudit(tx, {
       merchantId,
       actorUserId,
       entityType: "accounting_mapping",
-      entityId: "e-conomic",
+      entityId: PROVIDERS[provider].slug,
       action: before?.mapping ? "update" : "create",
       oldValues: before?.mapping ?? null,
       newValues: mapping,
     });
   });
-  return getOverview(merchantId);
+  return getOverview(merchantId, provider, actorUserId);
 }
