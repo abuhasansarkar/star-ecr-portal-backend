@@ -83,7 +83,8 @@ async function call(accessToken, method, path, { body, form, creates = false, em
   }
   if (res.status === 429) throw new DineroError("temporary", "Dinero asked StarPay to slow down (429).", 429);
   // Code 58: the voucher changed in Dinero after StarPay read it (its Timestamp is old). Reading it again fixes that.
-  if (Number(get(json, "Code") ?? get(json, "ErrorCode")) === 58) throw new DineroError("temporary", "The voucher changed in Dinero meanwhile. StarPay tries again.", res.status);
+  if (Number(get(json, "Code") ?? get(json, "ErrorCode")) === 58)
+    throw new DineroError("temporary", "The voucher changed in Dinero meanwhile. StarPay tries again.", res.status, "TIMESTAMP_OUTDATED");
   if (res.status === 408 || res.status >= 500) {
     if (creates) throw unknownOutcome(res.status);
     throw new DineroError("temporary", `Dinero is busy or unavailable (${res.status}).`, res.status);
@@ -281,15 +282,39 @@ const archiveDate = (day) => day.replace(/-/g, "/");
  * Files in the archive uploaded on or after `since` (a day), with the vouchers each is linked to. `status`: "All",
  * "Used" (linked to a voucher) or "Unused".
  */
-export async function listFiles(accessToken, organizationId, { since, status = "All" } = {}) {
-  const query = new URLSearchParams({ fileStatus: status, extensions: "pdf" });
-  if (since) query.set("uploadedAfter", archiveDate(since));
-  const rows = await call(accessToken, "GET", `/v1/${organizationId}/files?${query}`);
-  return (Array.isArray(rows) ? rows : []).map((f) => ({
+const FILES_PAGE_SIZE = 500;
+const FILES_MAX_PAGES = 10;
+
+/** One filtered search of the archive, page by page (the answer is a bare array; a full page means there may be more). */
+async function filesWhere(accessToken, organizationId, status, filter) {
+  const out = [];
+  for (let page = 0; page < FILES_MAX_PAGES; page++) {
+    const query = new URLSearchParams({ fileStatus: status, extensions: "pdf", page: String(page), pageSize: String(FILES_PAGE_SIZE), ...filter });
+    const rows = await call(accessToken, "GET", `/v1/${organizationId}/files?${query}`);
+    const list = Array.isArray(rows) ? rows : [];
+    out.push(...list);
+    if (list.length < FILES_PAGE_SIZE) break;
+  }
+  return out.map((f) => ({
     fileGuid: get(f, "FileGuid") || null,
     name: String(get(f, "Name") || ""),
+    uploadedAt: String(get(f, "UploadedAt") || ""),
     linked: (Array.isArray(get(f, "Linked")) ? get(f, "Linked") : []).map((l) => ({ voucherGuid: get(l, "VoucherGuid") || null, voucherId: get(l, "VoucherId") ?? null })),
   }));
+}
+
+/**
+ * PDFs in the company's file archive uploaded on or after `since` (YYYY-MM-DD), with the vouchers each is linked to.
+ * Dinero's spec describes `uploadedAfter` as "before" and `uploadedBefore` as "after", so which one is which is not
+ * certain: StarPay asks with `uploadedAfter`, keeps only files whose UploadedAt is on or after `since`, and when that
+ * leaves nothing it asks once more with `uploadedBefore`. Either reading then finds the files.
+ */
+export async function listFiles(accessToken, organizationId, { since, status = "All" } = {}) {
+  if (!since) return filesWhere(accessToken, organizationId, status, {});
+  const recent = (files) => files.filter((f) => f.uploadedAt.slice(0, 10) >= since);
+  const found = recent(await filesWhere(accessToken, organizationId, status, { uploadedAfter: archiveDate(since) }));
+  if (found.length) return found;
+  return recent(await filesWhere(accessToken, organizationId, status, { uploadedBefore: archiveDate(since) }));
 }
 
 /**

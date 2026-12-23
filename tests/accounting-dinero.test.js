@@ -58,6 +58,8 @@ const fake = {
   bookMode: "ok", // booking: ok | lost | wrong
   closedBefore: null, // vouchers dated before this day are refused (a closed accounting year)
   closedBookingBefore: null, // drafts are made, but booking them before this day is refused
+  swappedDates: false, // the file search reads uploadedAfter as "before" and uploadedBefore as "after", as the spec's texts say
+  meddle: null, // the next book or delete finds the voucher changed in between: "edit" (new Timestamp) | "book" (booked by the accountant)
   years: [
     { Name: String(thisYear - 1), FromDate: `${thisYear - 1}-01-01`, ToDate: `${thisYear - 1}-12-31` },
     { Name: String(thisYear), FromDate: `${thisYear}-01-01`, ToDate: `${thisYear}-12-31` },
@@ -211,12 +213,17 @@ const fakeServer = http.createServer(async (req, res) => {
   }
   if (req.method === "GET" && rest === "files") {
     const status = url.searchParams.get("fileStatus") || "All";
-    const after = (url.searchParams.get("uploadedAfter") || "").replace(/\//g, "-");
+    const day = (name) => (url.searchParams.get(name) || "").replace(/\//g, "-");
+    let [from, until] = [day("uploadedAfter"), day("uploadedBefore")];
+    if (fake.swappedDates) [from, until] = [until, from];
+    const page = Number(url.searchParams.get("page") || 0);
+    const pageSize = Number(url.searchParams.get("pageSize") || 1000);
     return send(
       200,
       fake.files
-        .filter((f) => f.orgId === Number(orgId) && (!after || f.uploadedAt.slice(0, 10) >= after))
+        .filter((f) => f.orgId === Number(orgId) && (!from || f.uploadedAt.slice(0, 10) >= from) && (!until || f.uploadedAt.slice(0, 10) < until))
         .filter((f) => status === "All" || (status === "Used" ? f.links.length > 0 : f.links.length === 0))
+        .slice(page * pageSize, (page + 1) * pageSize)
         .map((f) => ({ FileGuid: f.guid, Name: f.name, Extension: ".pdf", Size: f.bytes.length, UploadedAt: f.uploadedAt, Note: null, NumberOfPages: 1, Linked: f.links, UploadedBy: "StarPay" }))
     );
   }
@@ -245,6 +252,16 @@ const fakeServer = http.createServer(async (req, res) => {
     const voucher = fake.vouchers.find((v) => v.guid === one[1] && v.orgId === Number(orgId) && !v.deleted);
     if (!voucher) return send(404, { Message: "Not found" });
     if (req.method === "GET" && !one[2]) return send(200, readModel(voucher));
+    if (fake.meddle) {
+      // Someone changes the voucher in Dinero after StarPay read it: its Timestamp is new.
+      if (fake.meddle === "book") {
+        voucher.status = "Booked";
+        voucher.number = 900 + fake.vouchers.indexOf(voucher);
+        fake.entries.push(...bookEntries(voucher));
+      }
+      voucher.timestamp = `T${crypto.randomBytes(6).toString("hex")}`;
+      fake.meddle = null;
+    }
     const body = raw ? JSON.parse(raw) : {};
     if (body.Timestamp !== voucher.timestamp) return send(400, { Code: 58, Message: "Timestamp outdated." });
     if (req.method === "POST" && one[2]) {
@@ -609,6 +626,36 @@ async function run() {
       JSON.stringify([lost.status, row.status, row.last_error])
     );
 
+    // Dinero's spec describes uploadedAfter and uploadedBefore the other way round: either reading finds the file.
+    fake.swappedDates = true;
+    fake.mode = "lost";
+    const zSwapped = await quickZ();
+    const swapped = await send(zSwapped.id);
+    fake.mode = "ok";
+    fake.swappedDates = false;
+    row = await deliveryOf(zSwapped.id);
+    assert(
+      swapped.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1,
+      "the Bilag file is found whichever way Dinero reads uploadedAfter and uploadedBefore",
+      JSON.stringify([swapped.status, row.status, row.last_error])
+    );
+
+    // Many files in the archive: the search reads on to later pages.
+    const fillerOrg = fake.files.at(-1).orgId; // the connected company
+    const filler = Array.from({ length: 600 }, (_, i) => ({ orgId: fillerOrg, guid: `filler${i}`, name: `other-${i}.pdf`, bytes: Buffer.from("x"), uploadedAt: new Date().toISOString(), links: [{ VoucherId: i, VoucherGuid: crypto.randomUUID() }] }));
+    fake.files.push(...filler);
+    fake.mode = "lost";
+    const zPaged = await quickZ();
+    const paged = await send(zPaged.id);
+    fake.mode = "ok";
+    fake.files = fake.files.filter((f) => !f.guid.startsWith("filler"));
+    row = await deliveryOf(zPaged.id);
+    assert(
+      paged.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1,
+      "a Bilag file on a later page of the archive is still found",
+      JSON.stringify([paged.status, row.status, row.last_error])
+    );
+
     // Lost, and Dinero does not show the file's link: unknown, and a person decides.
     fake.mode = "lostHidden";
     const zHidden = await quickZ();
@@ -737,6 +784,17 @@ async function run() {
     row = await deliveryOf(zBookLost.id);
     assert(row.status === "sent" && fake.bookCalls === bookCalls && row.verified_at, "the next round sees that it is booked and does not book it twice", JSON.stringify([row.status, row.last_error]));
 
+    // The voucher changes in Dinero between StarPay reading it and booking it (code 58): read again, then booked.
+    fake.meddle = "edit";
+    const zEdited = await quickZ();
+    const edited = await send(zEdited.id);
+    row = await deliveryOf(zEdited.id);
+    assert(
+      edited.status === 200 && row.status === "sent" && voucherOf(row)?.status === "Booked" && row.verified_at && fake.meddle === null,
+      "an outdated Timestamp (code 58) is read again and the voucher booked",
+      JSON.stringify([edited.json, row.status, row.last_error])
+    );
+
     fake.bookMode = "wrong";
     const zWrong = await quickZ();
     const wrongBooking = await send(zWrong.id);
@@ -853,6 +911,19 @@ async function run() {
     const accountantReversed = await api("POST", `${API}/deliveries/${accountantRow.id}/reverse`, { reason: "Forkert konto" });
     const accountantNow = (await rowsOf(zAccountant.id)).find((r) => r.id === accountantRow.id);
     assert(accountantReversed.status === 200 && accountantNow.voucher_number === 950, "it is reversed instead, and keeps the number Dinero gave it when it was booked", JSON.stringify([accountantReversed.json, accountantNow.voucher_number]));
+
+    // Booked by the accountant between StarPay reading the draft and deleting it: Dinero refuses the old Timestamp, so no
+    // offsetting entry is made, and StarPay sees that it is booked now.
+    const zRace = await quickZ();
+    await send(zRace.id);
+    const raceRow = await deliveryOf(zRace.id);
+    fake.meddle = "book";
+    const raceDelete = await api("POST", `${API}/deliveries/${raceRow.id}/delete-draft`, { reason: "Forkert konto" });
+    assert(
+      raceDelete.status === 409 && raceDelete.json.errors?.[0]?.code === "ALREADY_BOOKED" && voucherOf(raceRow)?.status === "Booked" && !voucherOf(raceRow).deleted,
+      "a draft booked just before it is deleted is not deleted (no offsetting entry), and is reported as booked",
+      JSON.stringify(raceDelete.json)
+    );
 
     // A reversal whose answer got lost, with the file's link not showing yet: a person is asked, then it is found.
     const zUnsure = await quickZ();

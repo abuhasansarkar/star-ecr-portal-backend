@@ -128,14 +128,24 @@ async function voucherOf(token, d) {
   return voucher;
 }
 
+/** Dinero refused an old Timestamp (code 58): the voucher changed after StarPay read it. */
+const outdated = (error) => error instanceof DineroError && error.code === "TIMESTAMP_OUTDATED";
+
+/**
+ * Books the draft with the Timestamp just read. If the voucher changes before the booking arrives (code 58), it is read
+ * once more: booked by someone meanwhile means done, otherwise it is booked with the new Timestamp.
+ */
 export async function book(token, d) {
-  const voucher = await voucherOf(token, d);
-  if (voucher.status === "Booked") return { bookedAt: new Date(), voucherNumber: voucher.voucherNumber ?? d.voucherNumber };
-  try {
-    const booked = await bookManualVoucher(token, org(d), d.externalId, voucher.timestamp);
-    return { bookedAt: new Date(), voucherNumber: booked.voucherNumber ?? voucher.voucherNumber ?? d.voucherNumber };
-  } catch (error) {
-    throw closedPeriod(error);
+  for (let attempt = 1; ; attempt++) {
+    const voucher = await voucherOf(token, d);
+    if (voucher.status === "Booked") return { bookedAt: new Date(), voucherNumber: voucher.voucherNumber ?? d.voucherNumber };
+    try {
+      const booked = await bookManualVoucher(token, org(d), d.externalId, voucher.timestamp);
+      return { bookedAt: new Date(), voucherNumber: booked.voucherNumber ?? voucher.voucherNumber ?? d.voucherNumber };
+    } catch (error) {
+      if (outdated(error) && attempt < 2) continue;
+      throw closedPeriod(error);
+    }
   }
 }
 
@@ -162,14 +172,25 @@ export async function bookingState(token, d) {
   return { state: voucher.status === "Booked" ? "booked" : "draft", voucherNumber: voucher.voucherNumber };
 }
 
-/** Deletes the draft. Returns false when it was booked meanwhile (then it has to be reversed). */
+/**
+ * Deletes the draft. Returns false when it was booked meanwhile (then it has to be reversed). A DELETE of a booked
+ * voucher would make Dinero add an offsetting entry, so StarPay deletes only with the Timestamp of a draft it just read:
+ * if the accountant books it in between, Dinero refuses the old Timestamp (code 58) and StarPay reads it again.
+ */
 export async function deleteDraft(token, d) {
   if (!d.externalId) throw new DineroError("rejected", "StarPay does not know which voucher this is in Dinero. Delete it in Dinero.", 0, "NO_VOUCHER_ID");
-  const voucher = await getManualVoucher(token, org(d), d.externalId);
-  if (!voucher) return true; // deleted in Dinero already
-  if (voucher.status === "Booked") return false;
-  await deleteManualVoucher(token, org(d), d.externalId, voucher.timestamp);
-  return true;
+  for (let attempt = 1; ; attempt++) {
+    const voucher = await getManualVoucher(token, org(d), d.externalId);
+    if (!voucher) return true; // deleted in Dinero already
+    if (voucher.status === "Booked") return false;
+    try {
+      await deleteManualVoucher(token, org(d), d.externalId, voucher.timestamp);
+      return true;
+    } catch (error) {
+      if (outdated(error) && attempt < 2) continue;
+      throw error;
+    }
+  }
 }
 
 /** Whether there is a voucher in Dinero StarPay can delete as a draft. */
