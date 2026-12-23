@@ -1286,6 +1286,8 @@ export const accountingConnections = pgTable("accounting_connections", {
   accessTokenEncrypted: text("access_token_encrypted"),
   accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true, mode: "date" }),
   mapping: jsonb("mapping"),
+  // { autoSend, autoSendFrom, bookingMode: "draft" | "book", inventory, inventoryFrom } (migration 0029)
+  settings: jsonb("settings").default(sql`'{}'::jsonb`).notNull(),
   connectedBy: text("connected_by"),
   connectedAt: timestamp("connected_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
@@ -1309,7 +1311,11 @@ export const accountingConnectRequests = pgTable("accounting_connect_requests", 
   expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
 });
 
-/** A Z-report sent to one set of books, at most once (unique key). See services/accounting/deliveries.js. */
+/**
+ * A voucher sent to one set of books: from a Z-report or a day of stock adjustments (`sourceType`). Only one voucher per
+ * source is in force (unique indexes in migration 0029); corrections add a reversal and a new revision. See
+ * services/accounting/deliveries.js.
+ */
 export const accountingDeliveries = pgTable(
   "accounting_deliveries",
   {
@@ -1317,12 +1323,33 @@ export const accountingDeliveries = pgTable(
     merchantId: text("merchant_id")
       .notNull()
       .references(() => user.id, { onDelete: "restrict" }),
-    zReportId: uuid("z_report_id")
-      .notNull()
-      .references(() => zReports.id, { onDelete: "restrict" }),
+    sourceType: varchar("source_type", { length: 20 }).default("z_report").notNull(), // z_report | inventory_day
+    sourceKey: varchar("source_key", { length: 64 }), // inventory_day: the local date
+    zReportId: uuid("z_report_id").references(() => zReports.id, { onDelete: "restrict" }),
     provider: varchar("provider", { length: 16 }).default("economic").notNull(),
     agreementNumber: integer("agreement_number").notNull(),
-    status: varchar("status", { length: 16 }).notNull(), // sending | sent | retry | failed | unknown (Dinero: check by hand)
+    // sending | sent | retry | failed | unknown (Dinero: check by hand) | blocked (closed period: a person picks a date)
+    status: varchar("status", { length: 16 }).notNull(),
+    stage: varchar("stage", { length: 10 }).default("create").notNull(), // create | attach | book | verify | done
+    bookingMode: varchar("booking_mode", { length: 8 }).default("draft").notNull(), // draft | book
+    kind: varchar("kind", { length: 12 }).default("original").notNull(), // original | reversal | correction
+    revision: integer("revision").default(0).notNull(),
+    reversesDeliveryId: uuid("reverses_delivery_id"),
+    supersededAt: timestamp("superseded_at", { withTimezone: true, mode: "date" }),
+    correctionReason: text("correction_reason"),
+    lines: jsonb("lines"),
+    accountingYear: varchar("accounting_year", { length: 16 }),
+    entryDate: date("entry_date"),
+    originalDate: date("original_date"),
+    voucherLink: text("voucher_link"),
+    externalEntryIds: jsonb("external_entry_ids"),
+    externalFileId: varchar("external_file_id", { length: 64 }),
+    attachmentSha256: varchar("attachment_sha256", { length: 64 }),
+    attachedAt: timestamp("attached_at", { withTimezone: true, mode: "date" }),
+    bookedAt: timestamp("booked_at", { withTimezone: true, mode: "date" }),
+    verifiedAt: timestamp("verified_at", { withTimezone: true, mode: "date" }),
+    verification: jsonb("verification"),
+    bookIdempotencyKey: uuid("book_idempotency_key"),
     reference: varchar("reference", { length: 40 }).notNull(),
     journalNumber: integer("journal_number"), // e-conomic only
     payload: jsonb("payload").notNull(),
@@ -1338,10 +1365,8 @@ export const accountingDeliveries = pgTable(
     sentAt: timestamp("sent_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).default(sql`NOW()`).notNull(),
   },
-  (table) => [
-    unique("accounting_deliveries_z_report_provider_agreement_key").on(table.zReportId, table.provider, table.agreementNumber),
-    index("accounting_deliveries_merchant").on(table.merchantId, table.createdAt),
-  ]
+  // The unique indexes (revision, voucher in force, one reversal each) use expressions; they live in migration 0029.
+  (table) => [index("accounting_deliveries_merchant").on(table.merchantId, table.createdAt)]
 );
 
 /** Products added automatically with another product, same quantity (bottle deposit, packaging). */

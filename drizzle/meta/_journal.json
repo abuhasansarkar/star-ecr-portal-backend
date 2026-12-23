@@ -204,6 +204,13 @@
       "when": 1797640000000,
       "tag": "0028_accounting_dinero",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797720000000,
+      "tag": "0029_accounting_bookkeeping",
+      "breakpoints": true
     }
   ]
 }

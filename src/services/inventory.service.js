@@ -91,9 +91,11 @@ export async function applyStockMovement(tx, { merchantId, productId, deltaMilli
   if (Math.abs(after) > MAX_STOCK_MILLI) throw new ApiError(400, "Stock level is out of range.");
 
   await tx.update(products).set({ stockQuantityMilli: after, stockUpdatedAt: new Date() }).where(eq(products.id, p.id));
+  // The cost at this moment (the product's buy price unless a price was given), so the bookkeeping can value sales,
+  // waste and counts later at the price that applied then.
   const [movement] = await tx
     .insert(stockMovements)
-    .values({ merchantId, productId: p.id, kind, quantityMilli: deltaMilli, balanceAfterMilli: after, unitCostOre, reason, transactionId, createdByUserId: actorUserId })
+    .values({ merchantId, productId: p.id, kind, quantityMilli: deltaMilli, balanceAfterMilli: after, unitCostOre: unitCostOre ?? p.purchasePriceOre ?? null, reason, transactionId, createdByUserId: actorUserId })
     .returning();
 
   const threshold = p.lowStockThresholdMilli;

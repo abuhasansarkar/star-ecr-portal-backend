@@ -61,8 +61,8 @@ export function collectConfigIssues(e = env, { mailerConfigured = isMailerConfig
     if (!e.ECONOMIC_APP_SECRET_TOKEN || !/^https:\/\//.test(e.ECONOMIC_INSTALLATION_URL || "") || !isEncryptionKey(e.ACCOUNTING_ENCRYPTION_KEY)) {
       add("error", "ECONOMIC_*", "e-conomic needs ECONOMIC_APP_SECRET_TOKEN, ECONOMIC_INSTALLATION_URL (https) and ACCOUNTING_ENCRYPTION_KEY (32 bytes, base64); merchants cannot connect until all three are set.");
     }
-    if (e.ECONOMIC_API_BASE_URL && !/^https:\/\//.test(e.ECONOMIC_API_BASE_URL)) {
-      add("error", "ECONOMIC_API_BASE_URL", "Must be https: the access tokens to the merchants' books are sent to it.");
+    for (const key of ["ECONOMIC_API_BASE_URL", "ECONOMIC_OPENAPI_BASE_URL"]) {
+      if (e[key] && !/^https:\/\//.test(e[key])) add("error", key, "Must be https: the access tokens to the merchants' books are sent to it.");
     }
   }
   if (e.DINERO_CLIENT_ID || e.DINERO_CLIENT_SECRET) {

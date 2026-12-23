@@ -9,7 +9,7 @@ import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
 import { collectConfigIssues } from "../src/config/productionCheck.js";
-import { retryDueDeliveries } from "../src/services/accounting/deliveries.js";
+import { autoSendNew, retryDueDeliveries } from "../src/services/accounting/deliveries.js";
 import { buildLines, buildPayload } from "../src/services/accounting/voucher.js";
 import { isAllowedForTeamRole } from "../src/services/team.service.js";
 import { open, seal } from "../src/utils/secretBox.js";
@@ -34,20 +34,67 @@ function assert(condition, name, details = "") {
 
 // ---------------------------------------------------------------- fake e-conomic
 const year = String(new Date().getFullYear());
-const fake = { mode: "ok", cvr: "", vouchers: [], booked: [], byKey: new Map(), posts: 0, agreements: { "grant-token-A": 111, "grant-token-B": 222 }, closed: false };
+const OPENAPI = "/journalsapi/v16.0.1";
+const fake = {
+  mode: "ok",
+  cvr: "",
+  vouchers: [], // drafts in journal 1
+  booked: [],
+  byKey: new Map(),
+  bookByKey: new Set(),
+  posts: 0,
+  attachPosts: 0,
+  bookPosts: 0,
+  deletes: 0,
+  entry: 1,
+  agreements: { "grant-token-A": 111, "grant-token-B": 222 },
+  closed: false,
+  barred: new Set(), // "YYYY-MM" periods locked by the accountant
+  nextYear: false, // the next accounting year has been created
+};
+const VAT_ACCOUNT = { U25: 7250, I25: 7260 };
+const pad = (n) => String(n).padStart(2, "0");
+const lastDay = (y, m) => new Date(Date.UTC(Number(y), m, 0)).getUTCDate();
+const years = () => [year, ...(fake.nextYear ? [String(Number(year) + 1)] : [])];
+const periodsOf = (y) =>
+  Array.from({ length: 12 }, (_, i) => ({ periodNumber: i + 1, fromDate: `${y}-${pad(i + 1)}-01`, toDate: `${y}-${pad(i + 1)}-${lastDay(y, i + 1)}`, barred: fake.barred.has(`${y}-${pad(i + 1)}`) }));
+const toOre = (kr) => Math.round(kr * 100);
+/** e-conomic books the VAT of a line with a VAT code on the code's account. */
+function bookedLines(v) {
+  return v.lines.flatMap((l) => {
+    const code = l.vatAccount?.vatCode;
+    if (!code) return [l];
+    const gross = toOre(l.amount);
+    const vat = Math.sign(gross) * Math.round((Math.abs(gross) * 2500) / 12500);
+    return [
+      { ...l, amount: (gross - vat) / 100 },
+      { account: { accountNumber: VAT_ACCOUNT[code] }, amount: vat / 100, text: l.text, date: l.date },
+    ];
+  });
+}
 
 const fakeServer = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://fake");
   const send = (status, body) => {
+    if (status === 204) {
+      res.writeHead(204);
+      return res.end();
+    }
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  let raw = "";
-  for await (const chunk of req) raw += chunk;
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const buffer = Buffer.concat(chunks);
+  const raw = buffer.toString();
   const agreement = fake.agreements[req.headers["x-agreementgranttoken"]];
   if (req.headers["x-appsecrettoken"] !== "app-secret" || !agreement) return send(401, { title: "Token does not correspond to a valid grant.", status: 401, errorCode: "GrantNotFound" });
   const collection = (items) => send(200, { collection: items, pagination: { results: items.length } });
-  const text = /^text\$like:(.+)$/.exec(url.searchParams.get("filter") || "")?.[1];
+  const filter = url.searchParams.get("filter") || "";
+  const text = /^text\$like:(.+)$/.exec(filter)?.[1];
+  const number = Number(/voucherNumber\$eq:(\d+)/.exec(filter)?.[1] ?? NaN);
+  const matches = (l, v) => (text ? l.text.includes(text) : v.number === number);
+  const draftOf = (y, n) => fake.vouchers.find((v) => v.year === y && v.number === n);
 
   if (url.pathname === "/self") return send(200, { agreementNumber: agreement, user: { email: "private@example.test" }, company: { name: `Firma ${agreement}`, companyIdentificationNumber: fake.cvr } });
   if (url.pathname === "/journals")
@@ -60,24 +107,39 @@ const fakeServer = http.createServer(async (req, res) => {
       { accountNumber: 1000, name: "SALG", accountType: "heading" },
       { accountNumber: 1010, name: "Salg med moms", accountType: "profitAndLoss", blockDirectEntries: false },
       { accountNumber: 1020, name: "Salg uden moms", accountType: "profitAndLoss", blockDirectEntries: false },
+      { accountNumber: 2010, name: "Vareforbrug", accountType: "profitAndLoss", blockDirectEntries: false },
+      { accountNumber: 2020, name: "Lagerregulering", accountType: "profitAndLoss", blockDirectEntries: false },
       { accountNumber: 3990, name: "Øreafrunding", accountType: "profitAndLoss", blockDirectEntries: false },
+      { accountNumber: 5500, name: "Varelager", accountType: "status", blockDirectEntries: false },
       { accountNumber: 5810, name: "Kasse", accountType: "status", blockDirectEntries: false },
       { accountNumber: 5820, name: "Kort", accountType: "status", blockDirectEntries: false },
+      { accountNumber: 5830, name: "Bank", accountType: "status", blockDirectEntries: false },
       { accountNumber: 5600, name: "Debitorer", accountType: "status", blockDirectEntries: true },
+      { accountNumber: 7250, name: "Salgsmoms", accountType: "status", blockDirectEntries: false },
     ]);
   if (url.pathname === "/vat-accounts")
     return collection([
-      { vatCode: "U25", name: "Salg", ratePercentage: 25, vatType: { vatTypeNumber: 1 } },
-      { vatCode: "I25", name: "Køb", ratePercentage: 25, vatType: { vatTypeNumber: 2 } },
+      { vatCode: "U25", name: "Salg", ratePercentage: 25, vatType: { vatTypeNumber: 1 }, account: { accountNumber: VAT_ACCOUNT.U25 } },
+      { vatCode: "I25", name: "Køb", ratePercentage: 25, vatType: { vatTypeNumber: 2 }, account: { accountNumber: VAT_ACCOUNT.I25 } },
     ]);
   if (url.pathname === "/accounting-years")
-    return collection([{ year, fromDate: `${year}-01-01`, toDate: `${year}-12-31`, ...(fake.closed ? { closed: true } : {}), entries: `https://restapi.e-conomic.com/accounting-years/${year}/entries` }]);
+    return collection(
+      years().map((y) => ({
+        year: y,
+        fromDate: `${y}-01-01`,
+        toDate: `${y}-12-31`,
+        ...(fake.closed && y === year ? { closed: true } : {}),
+        self: `https://restapi.e-conomic.com/accounting-years/${y}`,
+        entries: `https://restapi.e-conomic.com/accounting-years/${y}/entries`,
+      }))
+    );
+  const inYear = /^\/accounting-years\/(\d{4})\/(entries|periods)$/.exec(url.pathname);
+  if (inYear && inYear[2] === "periods") return collection(periodsOf(inYear[1]));
+  if (inYear) return collection(fake.booked.filter((v) => v.year === inYear[1]).flatMap((v) => v.lines.filter((l) => matches(l, v)).map((l) => ({ ...l, voucherNumber: v.number }))));
   if (url.pathname === "/journals/1/entries") {
     if (fake.mode === "down") return send(503, {});
     return collection(fake.vouchers.flatMap((v) => v.lines.filter((l) => l.text.includes(text)).map((l) => ({ ...l, voucher: { voucherNumber: v.number } }))));
   }
-  if (url.pathname === `/accounting-years/${year}/entries`)
-    return collection(fake.booked.flatMap((v) => v.lines.filter((l) => l.text.includes(text)).map((l) => ({ ...l, voucherNumber: v.number }))));
   if (req.method === "POST" && url.pathname === "/journals/1/vouchers") {
     fake.posts++;
     if (fake.mode === "down") return send(503, {});
@@ -86,14 +148,66 @@ const fakeServer = http.createServer(async (req, res) => {
     let voucher = fake.byKey.get(key);
     if (!voucher) {
       const body = JSON.parse(raw);
-      voucher = { number: 500 + fake.vouchers.length + fake.booked.length, body, lines: body.entries.financeVouchers };
+      const lines = body.entries.financeVouchers;
+      voucher = { number: 500 + fake.vouchers.length + fake.booked.length, year: body.accountingYear.year, body, lines, entries: lines.map(() => fake.entry++), attachment: null };
       fake.vouchers.push(voucher);
       if (key) fake.byKey.set(key, voucher);
     }
     if (fake.mode === "slow") await new Promise((r) => setTimeout(r, 400));
     // The voucher was created, but the answer never arrives.
     if (fake.mode === "lost") return req.socket.destroy();
-    return send(201, [{ voucherNumber: voucher.number }]);
+    return send(201, [{ voucherNumber: voucher.number, self: `https://restapi.e-conomic.com/journals/1/vouchers/${voucher.year}-${voucher.number}` }]);
+  }
+  // The Bilag: only on drafts, one file per voucher.
+  const attachment = /^\/journals\/1\/vouchers\/(\d{4})-(\d+)\/attachment(\/file)?$/.exec(url.pathname);
+  if (attachment) {
+    const v = draftOf(attachment[1], Number(attachment[2]));
+    if (!v) return send(404, { message: "Voucher not found among the drafts.", httpStatusCode: 404 });
+    if (req.method === "GET" && !attachment[3]) return send(200, { pages: v.attachment ? 1 : 0 });
+    if (req.method === "POST" && attachment[3]) {
+      fake.attachPosts++;
+      if (v.attachment) return send(400, { message: "The voucher already has an attachment.", httpStatusCode: 400 });
+      const form = await new Response(buffer, { headers: { "content-type": req.headers["content-type"] } }).formData();
+      const [[field, file]] = [...form.entries()];
+      const pdf = Buffer.from(await file.arrayBuffer());
+      v.attachment = { field, filename: file.name, type: file.type, pdf, sha256: crypto.createHash("sha256").update(pdf).digest("hex") };
+      if (fake.mode === "lostAttach") return req.socket.destroy();
+      return send(201, { pages: 1 });
+    }
+  }
+  // Journals OpenAPI: draft entries, booking and deleting them.
+  if (url.pathname === `${OPENAPI}/draft-entries` && req.method === "GET") {
+    return send(200, fake.vouchers.filter((v) => v.number === number).flatMap((v) => v.lines.map((l, i) => ({ entryNumber: v.entries[i], journalNumber: 1, voucherNumber: v.number, date: l.date, accountNumber: l.account.accountNumber, amount: l.amount }))));
+  }
+  const deleting = new RegExp(`^${OPENAPI}/draft-entries/(\\d+)$`).exec(url.pathname);
+  if (deleting && req.method === "DELETE") {
+    const entryNumber = Number(deleting[1]);
+    const v = fake.vouchers.find((x) => x.entries.includes(entryNumber));
+    if (!v) return send(404, { message: "Not found" });
+    fake.deletes++;
+    const i = v.entries.indexOf(entryNumber);
+    v.entries.splice(i, 1);
+    v.lines.splice(i, 1);
+    if (!v.entries.length) fake.vouchers.splice(fake.vouchers.indexOf(v), 1);
+    return send(204);
+  }
+  if (url.pathname === `${OPENAPI}/journals/1/bookdraftentries` && req.method === "POST") {
+    fake.bookPosts++;
+    if (fake.mode === "noRole") return send(403, { message: "Forbidden" });
+    const key = req.headers["idempotency-key"];
+    if (!fake.bookByKey.has(key)) {
+      const { entryNumbers } = JSON.parse(raw);
+      for (const v of fake.vouchers.filter((x) => x.entries.some((e) => entryNumbers.includes(e)))) {
+        fake.vouchers.splice(fake.vouchers.indexOf(v), 1);
+        const lines = bookedLines(v);
+        // Something else ends up in the books than was sent.
+        if (fake.mode === "bookWrong") lines[0] = { ...lines[0], amount: lines[0].amount + 1, account: { accountNumber: 3990 } };
+        fake.booked.push({ ...v, lines });
+      }
+      fake.bookByKey.add(key);
+    }
+    if (fake.mode === "lostBook") return req.socket.destroy();
+    return send(204);
   }
   return send(404, { message: "Not found", httpStatusCode: 404 });
 });
@@ -107,8 +221,10 @@ function client(cookie) {
       headers: { Accept: "application/json", Origin: ORIGIN, ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const json = (res.headers.get("content-type") || "").includes("json") ? await res.json().catch(() => null) : null;
-    return { status: res.status, json, location: res.headers.get("location") };
+    const isJson = (res.headers.get("content-type") || "").includes("json");
+    const json = isJson ? await res.json().catch(() => null) : null;
+    const bytes = isJson ? null : Buffer.from(await res.arrayBuffer());
+    return { status: res.status, json, location: res.headers.get("location"), headers: res.headers, bytes };
   };
 }
 
@@ -167,6 +283,13 @@ async function run() {
     can("accountant", "PUT", "/accounting/e-conomic/mapping") && can("accountant", "POST", "/accounting/e-conomic/z-reports/abc/send") && !can("supervisor", "POST", "/accounting/e-conomic/z-reports/abc/send") && !can("manager", "PUT", "/accounting/e-conomic/mapping"),
     "the accountant chooses accounts and sends; supervisor and manager do not"
   );
+  assert(
+    ["PUT /accounting/e-conomic/settings", "POST /accounting/e-conomic/z-reports/abc/resolve-period", "POST /accounting/e-conomic/inventory-days/2026-12-01/send", "POST /accounting/e-conomic/deliveries/abc/reverse", "POST /accounting/e-conomic/deliveries/abc/delete-draft"].every((r) => {
+      const [method, path] = r.split(" ");
+      return can("accountant", method, path) && !can("supervisor", method, path) && !can("manager", method, path);
+    }),
+    "the accountant also handles settings, closed periods, stock days and corrections"
+  );
 
   await initializeDatabase();
   const server = app.listen(PORT);
@@ -184,7 +307,7 @@ async function run() {
     const offConnect = await api("POST", `${API}/connect`);
     assert(off.status === 200 && off.json.data.configured === false && offConnect.status === 409, "without server settings the feature says it is not set up");
 
-    Object.assign(env, { ECONOMIC_APP_SECRET_TOKEN: "app-secret", ECONOMIC_INSTALLATION_URL: "https://secure.e-conomic.example/install", ECONOMIC_API_BASE_URL: `http://localhost:${FAKE_PORT}` });
+    Object.assign(env, { ECONOMIC_APP_SECRET_TOKEN: "app-secret", ECONOMIC_INSTALLATION_URL: "https://secure.e-conomic.example/install", ECONOMIC_API_BASE_URL: `http://localhost:${FAKE_PORT}`, ECONOMIC_OPENAPI_BASE_URL: `http://localhost:${FAKE_PORT}${OPENAPI}` });
     fake.cvr = cvr;
 
     const unasked = await api("GET", `${API}/callback?token=grant-token-B`);
@@ -212,7 +335,7 @@ async function run() {
     // =============================== MAPPING ===============================
     const options = (await api("GET", `${API}/options`)).json.data;
     assert(options.journals.map((j) => j.journalNumber).join() === "1", "only journals that take finance vouchers are offered");
-    assert(!options.accounts.some((a) => [1000, 5600].includes(a.accountNumber)) && options.accounts.length === 5, "headings and blocked accounts are not offered");
+    assert(!options.accounts.some((a) => [1000, 5600].includes(a.accountNumber)) && options.accounts.length === 10, "headings and blocked accounts are not offered");
     assert(options.vatCodes.map((v) => v.vatCode).join() === "U25", "only sales VAT codes are offered");
 
     await api("GET", "/api/v1/payment-methods"); // creates the default methods, CASH among them
@@ -275,6 +398,20 @@ async function run() {
     assert(voucher.lines.find((l) => l.account.accountNumber === 1010).vatAccount.vatCode === "U25" && voucher.lines.filter((l) => l.vatAccount).length === 1, "only the 25% sales line carries the VAT code");
     assert(voucher.body.accountingYear.year === year && voucher.lines.every((l) => l.currency.code === "DKK" && l.date.startsWith(year)), "the voucher has the accounting year, currency and date");
 
+    const row1 = await deliveryOf(z1.id);
+    assert(
+      voucher.attachment?.field === "" && voucher.attachment.type === "application/pdf" && voucher.attachment.sha256 === row1.attachment_sha256 && row1.attached_at && row1.stage === "done" && row1.booking_mode === "draft" && !row1.booked_at,
+      "the Bilag is attached to the draft voucher, and by default the accountant books it",
+      JSON.stringify({ field: voucher.attachment?.field, stage: row1.stage, mode: row1.booking_mode })
+    );
+    const bilag1 = await api("GET", `${API}/deliveries/${row1.id}/bilag`);
+    const zBilag1 = await api("GET", `${API}/z-reports/${z1.id}/bilag`);
+    assert(
+      bilag1.status === 200 && bilag1.headers.get("content-type").includes("application/pdf") && bilag1.bytes.equals(voucher.attachment.pdf) && zBilag1.bytes?.equals(voucher.attachment.pdf),
+      "the Bilag can be downloaded again, byte for byte the file in e-conomic"
+    );
+    assert((await other.api("GET", `${API}/deliveries/${row1.id}/bilag`)).status === 404, "another merchant cannot download it");
+
     const twice = await send(z1.id);
     assert(twice.status === 409 && fake.vouchers.length === 1, "a sent Z-report cannot be sent again");
     const foreign = await other.api("POST", `${API}/z-reports/${z1.id}/send`);
@@ -295,6 +432,8 @@ async function run() {
     const lateItem = (await items()).find((i) => i.id === zLate.id);
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: env.DEFAULT_TIMEZONE }).format(new Date());
     assert(lateItem.date === today, "the accounting date is the day of the last sale", JSON.stringify([lateItem.date, today]));
+    const preview = await api("GET", `${API}/z-reports/${zLate.id}/bilag`);
+    assert(preview.status === 200 && preview.bytes.subarray(0, 5).toString() === "%PDF-" && preview.headers.get("content-disposition").includes("preview"), "before sending, the Bilag can be previewed");
 
     // =============================== WHEN THINGS GO WRONG ===============================
     // Two clicks at once.
@@ -409,6 +548,254 @@ async function run() {
     assert((await api("GET", API)).json.data.connection.status === "active", "when it works again the job makes the connection active by itself");
     const recovered = await send(zClosed.id);
     assert(recovered.status === 200, "and Z-reports can be sent again");
+
+    // =============================== STEPS: BILAG, BOOKING, CHECK ===============================
+    const due = (zId) => executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE z_report_id = $1 AND status = 'retry'`, [zId]);
+    const rowsOf = async (zId) => (await executeQuery(`SELECT *, entry_date::text AS entry_day, original_date::text AS original_day FROM accounting_deliveries WHERE z_report_id = $1 ORDER BY created_at`, [zId])).rows;
+    const settings = (body) => api("PUT", `${API}/settings`, body);
+    const notifications = async () => (await api("GET", "/api/v1/notifications")).json.data.items;
+
+    // The Bilag arrived, but the answer got lost: it is not attached twice.
+    fake.mode = "lostAttach";
+    const zAttach = await quickZ();
+    const lostAttach = await send(zAttach.id);
+    const midAttach = await deliveryOf(zAttach.id);
+    const attachPosts = fake.attachPosts;
+    fake.mode = "ok";
+    await due(zAttach.id);
+    await retryDueDeliveries();
+    row = await deliveryOf(zAttach.id);
+    assert(
+      lostAttach.status === 424 && midAttach.stage === "attach" && midAttach.status === "retry" && row.status === "sent" && fake.attachPosts === attachPosts && vouchersFor(row.reference).length === 1 && vouchersFor(row.reference)[0].attachment,
+      "a Bilag whose answer got lost is not attached twice",
+      JSON.stringify([lostAttach.status, midAttach.stage, midAttach.status, row.status, fake.attachPosts - attachPosts])
+    );
+
+    // StarPay books, then checks what e-conomic booked.
+    const booking = await settings({ autoSend: false, bookingMode: "book", inventory: false });
+    assert(booking.status === 200 && booking.json.data.settings.bookingMode === "book" && booking.json.data.settings.autoSend === false, "the merchant can let StarPay book the vouchers", JSON.stringify(booking.json));
+    const zBook = await quickZ(250);
+    const bookedNow = await send(zBook.id);
+    const [rowBook] = await rowsOf(zBook.id);
+    const inBooks = fake.booked.find((v) => v.number === rowBook.voucher_number);
+    assert(
+      bookedNow.status === 200 && bookedNow.json.data.bookedAt && rowBook.status === "sent" && rowBook.booked_at && rowBook.verified_at && rowBook.verification?.ok === true && inBooks && !fake.vouchers.some((v) => v.number === rowBook.voucher_number),
+      "in booking mode the voucher is booked and the booking is checked",
+      JSON.stringify([bookedNow.json, rowBook.verification])
+    );
+    assert(inBooks.attachment && inBooks.lines.some((l) => l.account.accountNumber === 7250 && toOre(l.amount) === -5000), "the Bilag was attached before booking, and e-conomic moved the VAT to its VAT account", JSON.stringify(inBooks.lines));
+
+    // Booked, but the answer got lost: the next attempt finds the booking and only checks it.
+    fake.mode = "lostBook";
+    const zLostBook = await quickZ();
+    const lostBook = await send(zLostBook.id);
+    const midBook = await deliveryOf(zLostBook.id);
+    const bookPosts = fake.bookPosts;
+    fake.mode = "ok";
+    await due(zLostBook.id);
+    await retryDueDeliveries();
+    row = await deliveryOf(zLostBook.id);
+    assert(
+      lostBook.status === 424 && midBook.stage === "book" && midBook.status === "retry" && row.status === "sent" && row.verified_at && fake.bookPosts === bookPosts && vouchersFor(row.reference).length === 1,
+      "a booking whose answer got lost is checked, not booked again",
+      JSON.stringify([lostBook.status, midBook.stage, midBook.status, row.status, fake.bookPosts - bookPosts])
+    );
+
+    // Something else was booked than was sent.
+    fake.mode = "bookWrong";
+    const zWrong = await quickZ();
+    const wrongBooking = await send(zWrong.id);
+    fake.mode = "ok";
+    row = await deliveryOf(zWrong.id);
+    assert(
+      wrongBooking.status === 422 && wrongBooking.json.errors?.[0]?.code === "VERIFY_MISMATCH" && row.status === "failed" && row.stage === "verify" && row.verification?.ok === false,
+      "a booking that differs from the voucher is reported",
+      JSON.stringify(wrongBooking.json)
+    );
+    fake.mode = "noRole";
+    const zNoRole = await quickZ();
+    const noRole = await send(zNoRole.id);
+    fake.mode = "ok";
+    assert(noRole.status === 422 && noRole.json.message.includes("Bookkeeping role") && (await deliveryOf(zNoRole.id)).stage === "book", "without the Bookkeeping role the merchant is told what to change in e-conomic", JSON.stringify(noRole.json));
+
+    // =============================== CORRECTIONS ===============================
+    // Booked: reversed by a new voucher, then sent again as a correction.
+    const reversed = await api("POST", `${API}/deliveries/${rowBook.id}/reverse`, { reason: "Forkert konto for kort" });
+    let [original, reversal] = await rowsOf(zBook.id);
+    const reversalVoucher = fake.booked.find((v) => v.number === reversal?.voucher_number);
+    assert(
+      reversed.status === 200 && reversal?.kind === "reversal" && reversal.reverses_delivery_id === rowBook.id && reversal.status === "sent" && reversal.verified_at && original.superseded_at && reversalVoucher?.attachment,
+      "a booked voucher is reversed by a new, booked voucher with its own Bilag",
+      JSON.stringify(reversed.json)
+    );
+    const net = {};
+    for (const v of fake.booked.filter((x) => [rowBook.voucher_number, reversal.voucher_number].includes(x.number))) {
+      for (const l of v.lines) net[l.account.accountNumber] = (net[l.account.accountNumber] || 0) + toOre(l.amount);
+    }
+    assert(
+      Object.values(net).length >= 3 && Object.values(net).every((n) => n === 0) && reversalVoucher.lines.every((l) => l.text.includes("Tilbageført")) && reversal.entry_day === original.entry_day,
+      "the reversal cancels every account, VAT included, on the original date",
+      JSON.stringify(net)
+    );
+    const correctionSend = await send(zBook.id);
+    const correction = (await rowsOf(zBook.id)).find((r) => r.kind === "correction");
+    assert(correctionSend.status === 200 && correction?.revision === 1 && correction.reference.startsWith("SPC1-") && vouchersFor(correction.reference).length === 1, "then the Z-report can be sent again as a correction", JSON.stringify(correctionSend.json));
+    const listedBook = (await items()).find((i) => i.id === zBook.id);
+    assert(listedBook.delivery.kind === "correction" && listedBook.history.length === 2 && listedBook.history.some((h) => h.kind === "reversal"), "the list shows the voucher in force and what it replaced", JSON.stringify(listedBook.history));
+    assert((await api("POST", `${API}/deliveries/${rowBook.id}/reverse`, { reason: "Igen" })).status === 409, "a voucher is reversed only once");
+    const noDelete = await api("POST", `${API}/deliveries/${correction.id}/delete-draft`, { reason: "Forkert" });
+    assert(noDelete.status === 409 && noDelete.json.errors?.[0]?.code === "ALREADY_BOOKED", "a booked voucher cannot be deleted, only reversed", JSON.stringify(noDelete.json));
+
+    // A draft: deleted in e-conomic and sent again.
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+    const zDraft = await quickZ();
+    await send(zDraft.id);
+    const [rowDraft] = await rowsOf(zDraft.id);
+    const notReversible = await api("POST", `${API}/deliveries/${rowDraft.id}/reverse`, { reason: "Forkert" });
+    assert(notReversible.status === 409 && notReversible.json.errors?.[0]?.code === "STILL_DRAFT", "a draft is not reversed but deleted", JSON.stringify(notReversible.json));
+    const deletes = fake.deletes;
+    const redo = await api("POST", `${API}/deliveries/${rowDraft.id}/delete-draft`, { reason: "Forkert konto" });
+    const correctedDraft = (await rowsOf(zDraft.id)).find((r) => r.kind === "correction");
+    assert(
+      redo.status === 200 && redo.json.data.deleted && redo.json.data.resent?.status === "sent" && vouchersFor(rowDraft.reference).length === 0 && fake.deletes - deletes === rowDraft.payload.entries.financeVouchers.length && correctedDraft?.status === "sent",
+      "a draft is deleted in e-conomic and the Z-report sent again",
+      JSON.stringify(redo.json)
+    );
+    const { rows: corrections } = await executeQuery(`SELECT entity_type, action FROM config_audit_logs WHERE merchant_id = $1 AND action IN ('reverse','delete_draft')`, [merchantId]);
+    assert(corrections.some((a) => a.action === "reverse") && corrections.some((a) => a.action === "delete_draft"), "corrections are in the activity log");
+
+    // =============================== CLOSED PERIODS ===============================
+    fake.nextYear = true;
+    fake.barred.add(today.slice(0, 7));
+    const zBarred = await quickZ();
+    const barred = await send(zBarred.id);
+    const suggested = barred.json?.errors?.[0]?.suggestedDate;
+    assert(
+      barred.status === 409 && barred.json.errors[0].code === "PERIOD_CLOSED" && barred.json.errors[0].reason === "period_barred" && suggested > today && !(await deliveryOf(zBarred.id)),
+      "a locked period is refused before anything is sent, with the first open day",
+      JSON.stringify(barred.json)
+    );
+    const tooEarly = await api("POST", `${API}/z-reports/${zBarred.id}/resolve-period`, { entryDate: `${Number(year) - 1}-12-31` });
+    assert(tooEarly.status === 400, "it cannot be booked before the day of the sales", JSON.stringify(tooEarly.json));
+    const resolved = await api("POST", `${API}/z-reports/${zBarred.id}/resolve-period`, { entryDate: suggested });
+    [row] = await rowsOf(zBarred.id);
+    const movedVoucher = vouchersFor(row.reference)[0];
+    assert(
+      resolved.status === 200 && row.entry_day === suggested && row.original_day === today && movedVoucher.lines.every((l) => l.date === suggested) && movedVoucher.lines[0].text.includes(`salg ${today}`) && movedVoucher.year === suggested.slice(0, 4),
+      "it is booked on the chosen open day, with the day of the sales in the text",
+      JSON.stringify([resolved.json, row.entry_day, row.original_day, movedVoucher?.lines[0]])
+    );
+
+    // =============================== AUTOMATIC SENDING ===============================
+    fake.barred.clear();
+    const zBefore = await quickZ(); // made before automatic sending was turned on
+    const auto = await settings({ autoSend: true, bookingMode: "draft", inventory: false });
+    const zAuto = await quickZ();
+    await Promise.all([autoSendNew(), autoSendNew()]);
+    row = await deliveryOf(zAuto.id);
+    assert(
+      auto.json.data.settings.autoSend && auto.json.data.settings.autoSendFrom && row?.status === "sent" && row.sent_by === null && vouchersFor(row.reference).length === 1 && !(await deliveryOf(zBefore.id)),
+      "new Z-reports are sent by themselves, once, from the moment it is turned on",
+      JSON.stringify([row?.status, row?.sent_by])
+    );
+    const autoLog = await executeQuery(`SELECT actor_user_id, new_values FROM config_audit_logs WHERE entity_type = 'accounting_delivery' AND entity_id = $1`, [zAuto.id]);
+    assert(autoLog.rows.length === 1 && autoLog.rows[0].actor_user_id === merchantId && JSON.parse(autoLog.rows[0].new_values).automatic === true, "an automatic send is in the activity log as automatic", JSON.stringify(autoLog.rows));
+
+    // A locked period stops it and asks for an open day.
+    fake.barred.add(today.slice(0, 7));
+    const zAutoBarred = await quickZ();
+    await autoSendNew();
+    row = await deliveryOf(zAutoBarred.id);
+    const blockedItem = (await items()).find((i) => i.id === zAutoBarred.id);
+    assert(
+      row?.status === "blocked" && blockedItem.delivery?.blocked?.suggestedDate === suggested && (await notifications()).some((n) => n.type === "accounting_failed" && n.data.blocked && n.data.zReportId === zAutoBarred.id),
+      "in a locked period automatic sending stops and asks for an open day",
+      JSON.stringify(blockedItem?.delivery)
+    );
+    await autoSendNew();
+    const stillBlocked = await deliveryOf(zAutoBarred.id);
+    const blockedSend = await send(zAutoBarred.id);
+    assert(stillBlocked.status === "blocked" && stillBlocked.attempts === row.attempts && blockedSend.status === 409 && blockedSend.json.errors?.[0]?.code === "PERIOD_CLOSED", "it is not tried again by itself, and Send asks for a day");
+    const autoResolved = await api("POST", `${API}/z-reports/${zAutoBarred.id}/resolve-period`, { entryDate: suggested });
+    assert(autoResolved.status === 200 && (await deliveryOf(zAutoBarred.id)).status === "sent", "after choosing a day it is sent", JSON.stringify(autoResolved.json));
+    fake.barred.clear();
+
+    // Something without an account waits until the accounts are chosen.
+    const mobile = `M${String(stamp).slice(-5)}`;
+    await api("POST", "/api/v1/payment-methods", { code: mobile, description: "MobilePay", isDigital: true });
+    await sale([line("Kage", 40)], [{ paymentMethodCode: mobile, amount: 40 }]);
+    const zUnmapped = await closeDay();
+    await autoSendNew();
+    row = await deliveryOf(zUnmapped.id);
+    assert(
+      row?.status === "failed" && row.payload.problems?.some((p) => p.code === "payment") && (await notifications()).some((n) => n.data?.needsAccounts && n.data.zReportId === zUnmapped.id),
+      "a Z-report with something unmapped waits, and the owner is told what to do",
+      JSON.stringify(row)
+    );
+    await autoSendNew();
+    assert((await deliveryOf(zUnmapped.id)).attempts === row.attempts, "it is not tried again until the accounts change");
+    await api("PUT", `${API}/mapping`, { ...mapping, payments: { ...mapping.payments, [mobile]: 5820 } });
+    await autoSendNew();
+    row = await deliveryOf(zUnmapped.id);
+    assert(row.status === "sent" && vouchersFor(row.reference).length === 1, "when the accounts are chosen it is sent by itself", JSON.stringify([row.status, row.last_error]));
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+
+    // =============================== STOCK ===============================
+    const tax25 = await api("POST", "/api/v1/taxes", { name: `Moms ${stamp}`, rate: "25", isDefault: false, isActive: true });
+    const cat = await api("POST", "/api/v1/categories", { name: `Varer ${stamp}`, sequence: 1, isActive: true });
+    const product = await api("POST", "/api/v1/products", { barcode: `9${String(stamp).slice(-10)}`, name: "Chokolade", salePrice: "25", purchasePrice: "8", categoryId: cat.json?.data?.id, taxId: tax25.json?.data?.id, isTaxInclusive: true, isActive: true });
+    const productId = product.json?.data?.id;
+    await api("PATCH", `/api/v1/inventory/${productId}`, { trackStock: true });
+    await api("POST", `/api/v1/inventory/${productId}/movements`, { kind: "receive", quantity: 10 });
+    const stockMapping = { ...mapping, payments: { ...mapping.payments, [mobile]: 5820 }, inventory: { cogsAccount: 2010, inventoryAccount: 5500, adjustmentAccount: 2020 } };
+    const stockSaved = await api("PUT", `${API}/mapping`, stockMapping);
+    const stockOn = await settings({ autoSend: false, bookingMode: "draft", inventory: true });
+    assert(stockSaved.status === 200 && stockOn.json?.data?.settings?.inventory === true, "stock accounts can be chosen and stock bookkeeping turned on", JSON.stringify([stockSaved.json, stockOn.json]));
+    await sale([{ productId, productName: "Chokolade", quantity: 2, unitPrice: 25 }], [{ paymentMethodCode: "CASH", amount: 50 }]);
+    const zStock = await closeDay();
+    const stockSend = await send(zStock.id);
+    row = await deliveryOf(zStock.id);
+    const stockAmounts = Object.fromEntries((vouchersFor(row?.reference ?? "-")[0]?.lines || []).map((l) => [l.account.accountNumber, l.amount]));
+    assert(stockSend.status === 200 && stockAmounts[2010] === 16 && stockAmounts[5500] === -16 && stockAmounts[1010] === -50, "with stock bookkeeping the cost of goods sold is booked with the sales", JSON.stringify([stockSend.json, stockAmounts]));
+
+    // Waste yesterday: booked as its own voucher once the day is over.
+    await api("POST", `/api/v1/inventory/${productId}/movements`, { kind: "waste", quantity: 1, reason: "Knust" });
+    const yesterday = new Intl.DateTimeFormat("en-CA", { timeZone: env.DEFAULT_TIMEZONE }).format(new Date(Date.now() - 86_400_000));
+    const back = await pool.connect();
+    try {
+      await back.query("SET session_replication_role = replica");
+      await back.query(`UPDATE stock_movements SET created_at = created_at - INTERVAL '1 day' WHERE product_id = $1 AND kind = 'waste'`, [productId]);
+    } finally {
+      await back.query("SET session_replication_role = DEFAULT");
+      back.release();
+    }
+    await executeQuery(`UPDATE accounting_connections SET settings = jsonb_set(settings, '{inventoryFrom}', to_jsonb($2::text)) WHERE merchant_id = $1`, [merchantId, new Date(Date.now() - 2 * 86_400_000).toISOString()]);
+    const todaySend = await api("POST", `${API}/inventory-days/${today}/send`);
+    assert(todaySend.status === 409, "a day of stock adjustments waits until the day is over");
+    const days = (await api("GET", `${API}/inventory-days`)).json?.data;
+    const day = days?.items.find((x) => x.date === yesterday);
+    assert(days?.enabled && day?.lines.some((l) => l.accountNumber === 2020 && cents(l.amount) === 800) && day.problems.length === 0, "a day of waste is ready to book on the stock accounts", JSON.stringify(days));
+    const daySent = await api("POST", `${API}/inventory-days/${yesterday}/send`);
+    const [dayRow] = (await executeQuery(`SELECT * FROM accounting_deliveries WHERE merchant_id = $1 AND source_type = 'inventory_day' AND source_key = $2`, [merchantId, yesterday])).rows;
+    assert(daySent.status === 200 && dayRow?.status === "sent" && dayRow.reference.startsWith("SPI-") && vouchersFor(dayRow.reference)[0]?.attachment, "it is sent as its own voucher, with a Bilag", JSON.stringify(daySent.json));
+    assert((await api("POST", `${API}/inventory-days/${yesterday}/send`)).status === 409, "a day is sent once");
+    const dayBilag = await api("GET", `${API}/deliveries/${dayRow?.id}/bilag`);
+    assert(dayBilag.bytes?.equals(vouchersFor(dayRow.reference)[0].attachment.pdf), "its Bilag can be downloaded again");
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+
+    // =============================== OLD ROWS ===============================
+    // A voucher sent before the steps existed: no lines or Bilag of its own, still listed and printable.
+    const zOld = await quickZ();
+    const sample = await deliveryOf(z1.id);
+    await executeQuery(
+      `INSERT INTO accounting_deliveries(merchant_id,z_report_id,agreement_number,status,stage,reference,journal_number,voucher_number,payload,idempotency_key,sent_at)
+       VALUES($1,$2,111,'sent','done',$3,1,999,$4,gen_random_uuid(),NOW())`,
+      [merchantId, zOld.id, `SP-${zOld.id.replace(/-/g, "").slice(0, 16)}`, JSON.stringify(sample.payload)]
+    );
+    const oldItem = (await items()).find((i) => i.id === zOld.id);
+    const [oldRow] = await rowsOf(zOld.id);
+    const oldBilag = await api("GET", `${API}/deliveries/${oldRow.id}/bilag`);
+    assert(oldItem.delivery?.status === "sent" && oldItem.delivery.voucherNumber === 999 && !oldItem.delivery.bilagMissing && (await send(zOld.id)).status === 409 && oldBilag.status === 200, "vouchers sent before still show as sent, and their Bilag can be printed", JSON.stringify(oldItem?.delivery));
 
     // =============================== DISCONNECT / RECONNECT ===============================
     const offNow = await api("POST", `${API}/disconnect`);

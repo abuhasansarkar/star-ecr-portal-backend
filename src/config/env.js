@@ -167,6 +167,8 @@ export const env = {
   ECONOMIC_APP_SECRET_TOKEN: process.env.ECONOMIC_APP_SECRET_TOKEN?.trim() || "",
   ECONOMIC_INSTALLATION_URL: process.env.ECONOMIC_INSTALLATION_URL?.trim() || "",
   ECONOMIC_API_BASE_URL: (process.env.ECONOMIC_API_BASE_URL?.trim() || "https://restapi.e-conomic.com").replace(/\/+$/, ""),
+  // Journals OpenAPI, used to book entries (JournalBooking). The app must have the Bookkeeping role in e-conomic.
+  ECONOMIC_OPENAPI_BASE_URL: (process.env.ECONOMIC_OPENAPI_BASE_URL?.trim() || "https://apis.e-conomic.com/journalsapi/v16.0.1").replace(/\/+$/, ""),
   ACCOUNTING_ENCRYPTION_KEY: process.env.ACCOUNTING_ENCRYPTION_KEY?.trim() || "",
 
   // Dinero (accounting). From StarPay's application in Visma Developer Portal (Visma Connect): client id "isv_...",
