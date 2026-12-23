@@ -3,7 +3,7 @@ import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
 import { db, pool } from "../config/db.js";
 import { env } from "../config/env.js";
 import { syncAllSubscriptions } from "../services/billing.service.js";
-import { retryDueDeliveries } from "../services/accounting/deliveries.js";
+import { autoSendNew, retryDueDeliveries } from "../services/accounting/deliveries.js";
 import { purgeOldDeviceLogs } from "../services/deviceLog.service.js";
 import { releaseOrphanedCardPayments } from "../services/payment.service.js";
 import { createNotification, dispatchNotificationEmails, runNotificationChecks } from "../services/notification.service.js";
@@ -76,6 +76,11 @@ export async function runJobsOnce() {
       });
       const accounting = await retryDueDeliveries().catch((error) => {
         log("warn", "Retrying Z-reports to bookkeeping (e-conomic, Dinero) failed", errorFields(error));
+        return { failed: 1 };
+      });
+      // After the retries, so a voucher that is under way is finished before new ones are started.
+      accounting.autoSend = await autoSendNew().catch((error) => {
+        log("warn", "Sending new Z-reports to bookkeeping automatically failed", errorFields(error));
         return { failed: 1 };
       });
       const merchants = await merchantsToCheck();

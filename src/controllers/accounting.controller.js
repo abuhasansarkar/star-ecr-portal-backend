@@ -9,9 +9,21 @@ import {
   getOverview,
   listOptions,
   saveMapping,
+  saveSettings,
   startConnect,
 } from "../services/accounting/connection.js";
-import { confirmSent, listZReportsForAccounting, sendZReport } from "../services/accounting/deliveries.js";
+import {
+  bilagFor,
+  confirmDelivery,
+  confirmSent,
+  deleteDraftAndResend,
+  listInventoryDaysForAccounting,
+  listZReportsForAccounting,
+  resolveClosedPeriod,
+  reverseDelivery,
+  sendInventoryDay,
+  sendZReport,
+} from "../services/accounting/deliveries.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { errorFields, log } from "../utils/logger.js";
@@ -38,6 +50,45 @@ export const handleSend = handle(async (req) => [
   `Z-report sent to ${label(req)}`,
 ]);
 export const handleConfirmSent = handle(async (req) => [await confirmSent(req.user.id, "dinero", req.validated.params.id, actor(req)), "Z-report marked as sent"]);
+export const handleConfirmDelivery = handle(async (req) => [await confirmDelivery(req.user.id, "dinero", req.validated.params.id, actor(req)), "Voucher marked as sent"]);
+export const handleSaveSettings = handle(async (req) => [await saveSettings(req.user.id, provider(req), req.validated.body, actor(req)), "Settings saved"]);
+export const handleListInventoryDays = handle(async (req) => [await listInventoryDaysForAccounting(req.user.id, provider(req)), "Stock adjustments"]);
+export const handleSendInventoryDay = handle(async (req) => [
+  await sendInventoryDay(req.user.id, provider(req), req.validated.params.date, actor(req), { confirmUnknown: req.validated.body?.confirmUnknown === true }),
+  `Stock adjustments sent to ${label(req)}`,
+]);
+export const handleResolvePeriod = handle(async (req) => [
+  await resolveClosedPeriod(req.user.id, provider(req), { zReportId: req.validated.params.id }, actor(req), req.validated.body.entryDate),
+  `Z-report sent to ${label(req)}`,
+]);
+export const handleResolveDayPeriod = handle(async (req) => [
+  await resolveClosedPeriod(req.user.id, provider(req), { day: req.validated.params.date }, actor(req), req.validated.body.entryDate),
+  `Stock adjustments sent to ${label(req)}`,
+]);
+export const handleReverse = handle(async (req) => [
+  await reverseDelivery(req.user.id, provider(req), req.validated.params.id, actor(req), req.validated.body.reason, {
+    confirmUnknown: req.validated.body.confirmUnknown === true,
+  }),
+  `Voucher reversed in ${label(req)}`,
+]);
+export const handleDeleteDraft = handle(async (req) => [
+  await deleteDraftAndResend(req.user.id, provider(req), req.validated.params.id, actor(req), req.validated.body.reason),
+  `Draft deleted in ${label(req)}`,
+]);
+
+/** Sends a Bilag as a PDF file. */
+const pdf = (find) => async (req, res) => {
+  const { pdf: body, sha256, filename } = await find(req);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="${filename.replace(/[^\w.-]/g, "_")}"`);
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-SHA256", sha256);
+  return res.status(200).send(body);
+};
+export const handleZReportBilag = pdf((req) => bilagFor(req.user.id, provider(req), { zReportId: req.validated.params.id }));
+export const handleInventoryDayBilag = pdf((req) => bilagFor(req.user.id, provider(req), { day: req.validated.params.date }));
+export const handleDeliveryBilag = pdf((req) => bilagFor(req.user.id, provider(req), { deliveryId: req.validated.params.id }));
+
 export const handleChooseOrganization = handle(async (req) => [
   await chooseDineroOrganization(req.user.id, actor(req), req.validated.body.organizationId),
   "Dinero connected",

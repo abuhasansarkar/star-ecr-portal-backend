@@ -114,6 +114,12 @@ const ROLE_RULES = {
     ["PUT", /^\/accounting\/(e-conomic|dinero)\/mapping$/],
     ["POST", /^\/accounting\/(e-conomic|dinero)\/z-reports\/[^/]+\/send$/],
     ["POST", /^\/accounting\/dinero\/z-reports\/[^/]+\/confirm$/],
+    // e-conomic: automatic sending and booking, closed periods, stock days and corrections (reverse, delete a draft).
+    ["PUT", /^\/accounting\/(e-conomic|dinero)\/settings$/],
+    ["POST", /^\/accounting\/(e-conomic|dinero)\/z-reports\/[^/]+\/resolve-period$/],
+    ["POST", /^\/accounting\/(e-conomic|dinero)\/inventory-days\/[^/]+\/(send|resolve-period)$/],
+    ["POST", /^\/accounting\/(e-conomic|dinero)\/deliveries\/[^/]+\/(reverse|delete-draft)$/],
+    ["POST", /^\/accounting\/dinero\/deliveries\/[^/]+\/confirm$/],
   ],
 };
 

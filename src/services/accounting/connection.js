@@ -3,10 +3,10 @@
  * tokens, and the chosen accounts. "provider" is "economic" or "dinero", as stored in the database.
  */
 import crypto from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { db } from "../../config/db.js";
 import { env } from "../../config/env.js";
-import { accountingConnectRequests, accountingConnections, paymentMethods, taxes, user, zReports } from "../../db/schema.js";
+import { accountingConnectRequests, accountingConnections, cashMovements, paymentMethods, products, revenueAccounts, shifts, taxes, user, zReports } from "../../db/schema.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { recordConfigAudit } from "../../utils/audit.js";
 import { errorFields, log } from "../../utils/logger.js";
@@ -31,6 +31,13 @@ const label = (provider) => PROVIDERS[provider].label;
 /** Statuses in which a connection holds a token and blocks connecting the other system. */
 const LIVE = ["active", "revoked"];
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+
+/**
+ * A connection's settings, with the defaults filled in. autoSend: the background job sends new Z-reports from
+ * autoSendFrom on. bookingMode: "draft" (the accountant books) or "book" (StarPay books and checks the booking).
+ * inventory: the portal manages stock, so the cost of goods sold and stock adjustments are booked from inventoryFrom on.
+ */
+export const settingsOf = (connection) => ({ autoSend: false, autoSendFrom: null, bookingMode: "draft", inventory: false, inventoryFrom: null, ...(connection?.settings || {}) });
 
 export const isEconomicConfigured = () =>
   Boolean(env.ECONOMIC_APP_SECRET_TOKEN && /^https?:\/\//.test(env.ECONOMIC_INSTALLATION_URL) && isEncryptionKey(env.ACCOUNTING_ENCRYPTION_KEY));
@@ -72,6 +79,8 @@ export function toApiError(error, provider = "economic") {
       { code: "DINERO_UNKNOWN" },
     ]);
   }
+  // A case the portal explains itself, such as a booking that differs from the voucher.
+  if (error.code) return new ApiError(422, error.message, [{ code: error.code }]);
   return new ApiError(422, `${label(provider)} refused: ${error.message}`);
 }
 
@@ -250,6 +259,7 @@ export async function finishConnect(merchantId, actorUserId, token) {
       accessTokenExpiresAt: null,
       // Account numbers belong to one agreement: keep the choices only when the same one is reconnected.
       mapping: before?.provider === "economic" && before.agreementNumber === self.agreementNumber ? before.mapping : null,
+      settings: before?.provider === "economic" && before.agreementNumber === self.agreementNumber ? before.settings ?? {} : {},
       connectedBy: actorUserId,
       connectedAt: now,
       updatedAt: now,
@@ -287,6 +297,7 @@ async function connectDinero(merchantId, actorUserId, tokens, organization) {
       accessTokenExpiresAt: new Date(tokens.expiresAt),
       // Account numbers belong to one company: keep the choices only when the same one is reconnected.
       mapping: before?.provider === "dinero" && before.agreementNumber === organization.id ? before.mapping : null,
+      settings: before?.provider === "dinero" && before.agreementNumber === organization.id ? before.settings ?? {} : {},
       connectedBy: actorUserId,
       connectedAt: now,
       updatedAt: now,
@@ -417,9 +428,12 @@ export async function disconnect(merchantId, actorUserId, provider) {
   return getOverview(merchantId, provider, actorUserId);
 }
 
-/** VAT rates and payment methods that need an account: those in use now or on recent Z-reports. */
+/**
+ * What needs an account: VAT rates and payment methods in use now or on recent Z-reports, the portal's revenue
+ * accounts (for a split of sales), and whether cash moves outside sales or stock is tracked.
+ */
 async function neededMappings(merchantId) {
-  const [taxRows, methodRows, recent] = await Promise.all([
+  const [taxRows, methodRows, recent, revenueRows, [flags]] = await Promise.all([
     db.select({ rateBps: taxes.rateBps }).from(taxes).where(and(eq(taxes.merchantId, merchantId), eq(taxes.isActive, true))),
     db
       .select({ code: paymentMethods.code, description: paymentMethods.description })
@@ -431,6 +445,18 @@ async function neededMappings(merchantId) {
       .where(eq(zReports.merchantId, merchantId))
       .orderBy(desc(zReports.createdAt))
       .limit(200),
+    db
+      .select({ code: revenueAccounts.code, name: revenueAccounts.name })
+      .from(revenueAccounts)
+      .where(and(eq(revenueAccounts.merchantId, merchantId), eq(revenueAccounts.isActive, true))),
+    db
+      .select({
+        cash: sql`(EXISTS (SELECT 1 FROM ${cashMovements} WHERE ${cashMovements.merchantId} = ${merchantId})
+               OR EXISTS (SELECT 1 FROM ${shifts} WHERE ${shifts.merchantId} = ${merchantId} AND COALESCE(${shifts.cashDifferenceOre}, 0) <> 0))`,
+        stock: sql`EXISTS (SELECT 1 FROM ${products} WHERE ${products.merchantId} = ${merchantId} AND ${products.trackStock})`,
+      })
+      .from(user)
+      .where(eq(user.id, merchantId)),
   ]);
   const rates = new Set(taxRows.map((t) => t.rateBps));
   const methods = new Map(methodRows.map((m) => [m.code, m.description]));
@@ -441,6 +467,9 @@ async function neededMappings(merchantId) {
   return {
     vatRates: [...rates].sort((a, b) => b - a),
     paymentMethods: [...methods].map(([code, description]) => ({ code, description })),
+    revenueAccounts: revenueRows.sort((a, b) => a.code.localeCompare(b.code)),
+    cash: Boolean(flags?.cash),
+    stock: Boolean(flags?.stock),
   };
 }
 
@@ -465,6 +494,7 @@ export async function getOverview(merchantId, provider = "economic", actorUserId
     // The other system while it is connected: the portal then offers this one only after a disconnect.
     otherProvider: row && row.provider !== provider && LIVE.includes(row.status) ? row.provider : null,
     mapping: connection?.mapping ?? null,
+    settings: connection ? settingsOf(connection) : null,
     needed,
     // Dinero: the login opened several companies and this person has not chosen one yet.
     ...(provider === "dinero" ? { organizations } : {}),
@@ -485,38 +515,65 @@ function economicMappingErrors(mapping, options) {
   const codes = new Map(options.vatCodes.map((v) => [v.vatCode, v.rateBps]));
   const errors = [];
   const checkAccount = (number, field) => {
-    if (!accounts.has(number)) errors.push(`${field}: Account ${number} cannot be used in e-conomic.`);
+    if (number != null && !accounts.has(number)) errors.push(`${field}: Account ${number} cannot be used in e-conomic.`);
+  };
+  /** Sales, discounts and refunds per VAT rate: the VAT code decides how much VAT e-conomic takes out, so its rate must match. */
+  const checkRates = (byRate, field) => {
+    for (const [rate, target] of Object.entries(byRate || {})) {
+      checkAccount(target.accountNumber, `${field}.${rate}`);
+      if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
+        errors.push(`${field}.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+      }
+    }
   };
   if (!options.journals.some((j) => j.journalNumber === mapping.journalNumber)) errors.push("journalNumber: Choose a journal from e-conomic.");
-  for (const [rate, target] of Object.entries(mapping.vat)) {
-    checkAccount(target.accountNumber, `vat.${rate}`);
-    // The VAT code decides how much VAT e-conomic takes out of the sale, so it must have the same rate.
-    if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
-      errors.push(`vat.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
-    }
-  }
+  checkRates(mapping.vat, "vat");
+  for (const [code, byRate] of Object.entries(mapping.revenueAccounts || {})) checkRates(byRate, `revenueAccounts.${code}`);
+  checkRates(mapping.discounts, "discounts");
+  checkRates(mapping.refunds, "refunds");
   for (const [code, number] of Object.entries(mapping.payments)) checkAccount(number, `payments.${code}`);
-  if (mapping.roundingAccount) checkAccount(mapping.roundingAccount, "roundingAccount");
+  checkAccount(mapping.roundingAccount, "roundingAccount");
+  for (const [key, number] of Object.entries(mapping.cash || {})) checkAccount(number, `cash.${key}`);
+  checkAccount(mapping.vatAdjustment?.outputVatAccount, "vatAdjustment.outputVatAccount");
+  for (const [key, number] of Object.entries(mapping.inventory || {})) checkAccount(number, `inventory.${key}`);
   return errors;
 }
 
-/** Dinero: sales go to entry accounts; payments and rounding may also use deposit accounts (cash, bank). */
+/**
+ * Dinero: sales, discounts, refunds, cost of goods sold and stock adjustments go to entry accounts (the profit and loss
+ * side); payments, rounding, the cash drawer and the other balances may also use deposit accounts (cash, bank).
+ */
 function dineroMappingErrors(mapping, options) {
   const types = new Map(options.accounts.map((a) => [a.accountNumber, a.type]));
   const codes = new Map(options.vatCodes.map((v) => [v.vatCode, v.rateBps]));
   const errors = [];
   const checkAccount = (number, field, { entryOnly = false } = {}) => {
+    if (number == null) return;
     if (!types.has(number) || (entryOnly && types.get(number) !== "entry")) errors.push(`${field}: Account ${number} cannot be used in Dinero.`);
   };
-  for (const [rate, target] of Object.entries(mapping.vat)) {
-    checkAccount(target.accountNumber, `vat.${rate}`, { entryOnly: true });
-    // The VAT code decides how much VAT Dinero takes out of the sale, so it must have the same rate.
-    if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
-      errors.push(`vat.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+  /** The VAT code decides how much VAT Dinero takes out of the amount, so it must have the same rate. */
+  const checkRates = (byRate, field) => {
+    for (const [rate, target] of Object.entries(byRate || {})) {
+      checkAccount(target.accountNumber, `${field}.${rate}`, { entryOnly: true });
+      if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
+        errors.push(`${field}.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+      }
     }
-  }
+  };
+  checkRates(mapping.vat, "vat");
+  for (const [code, byRate] of Object.entries(mapping.revenueAccounts || {})) checkRates(byRate, `revenueAccounts.${code}`);
+  checkRates(mapping.discounts, "discounts");
+  checkRates(mapping.refunds, "refunds");
   for (const [code, number] of Object.entries(mapping.payments)) checkAccount(number, `payments.${code}`);
-  if (mapping.roundingAccount) checkAccount(mapping.roundingAccount, "roundingAccount");
+  checkAccount(mapping.roundingAccount, "roundingAccount");
+  for (const [key, number] of Object.entries(mapping.cash || {})) checkAccount(number, `cash.${key}`);
+  checkAccount(mapping.vatAdjustment?.outputVatAccount, "vatAdjustment.outputVatAccount");
+  const stock = mapping.inventory;
+  if (stock) {
+    checkAccount(stock.cogsAccount, "inventory.cogsAccount", { entryOnly: true });
+    checkAccount(stock.inventoryAccount, "inventory.inventoryAccount");
+    checkAccount(stock.adjustmentAccount, "inventory.adjustmentAccount", { entryOnly: true });
+  }
   return errors;
 }
 
@@ -553,6 +610,42 @@ export async function saveMapping(merchantId, provider, mapping, actorUserId) {
       action: before?.mapping ? "update" : "create",
       oldValues: before?.mapping ?? null,
       newValues: mapping,
+    });
+  });
+  return getOverview(merchantId, provider, actorUserId);
+}
+
+/**
+ * Automatic sending, booking mode and stock bookkeeping. Turning automatic sending (or stock) on starts from now:
+ * reports made before are sent by hand, so nothing already booked another way is sent again.
+ */
+export async function saveSettings(merchantId, provider, values, actorUserId) {
+  await db.transaction(async (tx) => {
+    const before = await loadConnection(merchantId, tx);
+    if (before?.provider !== provider || !LIVE.includes(before.status)) throw new ApiError(409, `Connect ${label(provider)} first.`);
+    const old = settingsOf(before);
+    const now = new Date().toISOString();
+    const settings = {
+      autoSend: values.autoSend,
+      autoSendFrom: values.autoSend ? (old.autoSend && old.autoSendFrom ? old.autoSendFrom : now) : null,
+      bookingMode: values.bookingMode,
+      inventory: values.inventory,
+      inventoryFrom: values.inventory ? (old.inventory && old.inventoryFrom ? old.inventoryFrom : now) : null,
+    };
+    const [saved] = await tx
+      .update(accountingConnections)
+      .set({ settings, updatedAt: new Date() })
+      .where(and(eq(accountingConnections.merchantId, merchantId), eq(accountingConnections.provider, provider), eq(accountingConnections.agreementNumber, before.agreementNumber)))
+      .returning();
+    if (!saved) throw new ApiError(409, "The connection was changed. Reload the page and try again.");
+    await recordConfigAudit(tx, {
+      merchantId,
+      actorUserId,
+      entityType: "accounting_settings",
+      entityId: PROVIDERS[provider].slug,
+      action: before.settings && Object.keys(before.settings).length ? "update" : "create",
+      oldValues: { autoSend: old.autoSend, bookingMode: old.bookingMode, inventory: old.inventory },
+      newValues: { autoSend: settings.autoSend, bookingMode: settings.bookingMode, inventory: settings.inventory },
     });
   });
   return getOverview(merchantId, provider, actorUserId);

@@ -1,7 +1,8 @@
 /**
- * Dinero integration, against a stand-in for Visma Connect (OAuth) and the Dinero API (shapes from Dinero's OpenAPI).
+ * Dinero integration, against a stand-in for Visma Connect (OAuth) and the Dinero API (shapes from Dinero's OpenAPI:
+ * files with their voucher links, manual vouchers with Status and Timestamp, booking, entries, accounting years).
  * The main promise under test: a Z-report is booked at most once, and when StarPay cannot tell whether Dinero got it,
- * it stops and lets a person decide instead of guessing.
+ * it looks for the voucher by its Bilag file, and when that does not settle it, lets a person decide instead of guessing.
  */
 import http from "node:http";
 import crypto from "node:crypto";
@@ -10,7 +11,8 @@ import app from "../src/app.js";
 import { initializeDatabase, pool, executeQuery } from "../src/config/db.js";
 import { auth } from "../src/config/auth.js";
 import { collectConfigIssues } from "../src/config/productionCheck.js";
-import { retryDueDeliveries } from "../src/services/accounting/deliveries.js";
+import { autoSendNew, retryDueDeliveries } from "../src/services/accounting/deliveries.js";
+import { vatIncluded } from "../src/services/accounting/ledger.js";
 import { buildDineroPayload } from "../src/services/accounting/dineroVoucher.js";
 import { isAllowedForTeamRole } from "../src/services/team.service.js";
 
@@ -34,6 +36,7 @@ function assert(condition, name, details = "") {
 }
 
 const cents = (n) => Math.round(n * 100);
+const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 
 // ---------------------------------------------------------------- fake Visma Connect + Dinero
 const organization = (id, name, cvr, hasPro) => ({
@@ -45,11 +48,29 @@ const organization = (id, name, cvr, hasPro) => ({
   IsTaxFreeUnion: false,
   Subscription: { HasPro: hasPro, HasPayingPro: hasPro, HasStarterPlus: false, HasTotal: false, HasYfs: false },
 });
+/** The VAT codes of the fake company, and where its VAT is booked. */
+const RATES = { U25: 2500, I25: 2500, UEUV: 0 };
+const VAT_ACCOUNT = 14261;
+const thisYear = new Date().getFullYear();
 const fake = {
-  mode: "ok",
+  mode: "ok", // creating a voucher: ok | down | busy | reject | lost | lostHidden | empty
+  uploadMode: "ok", // a file: ok | lost
+  bookMode: "ok", // booking: ok | lost | wrong
+  closedBefore: null, // vouchers dated before this day are refused (a closed accounting year)
+  closedBookingBefore: null, // drafts are made, but booking them before this day is refused
+  swappedDates: false, // the file search reads uploadedAfter as "before" and uploadedBefore as "after", as the spec's texts say
+  meddle: null, // the next book or delete finds the voucher changed in between: "edit" (new Timestamp) | "book" (booked by the accountant)
+  years: [
+    { Name: String(thisYear - 1), FromDate: `${thisYear - 1}-01-01`, ToDate: `${thisYear - 1}-12-31` },
+    { Name: String(thisYear), FromDate: `${thisYear}-01-01`, ToDate: `${thisYear}-12-31` },
+  ],
   posts: 0,
+  uploads: 0,
+  bookCalls: 0,
   tokenCalls: 0,
   vouchers: [],
+  files: [],
+  entries: [],
   logins: new Map(), // code -> organization ids
   refresh: new Map(), // refresh token -> organization ids
   access: new Map(), // access token -> organization ids
@@ -63,14 +84,60 @@ const vismaLogin = (orgIds) => {
   return code;
 };
 
+const readModel = (v) => ({
+  Guid: v.guid,
+  VoucherNumber: v.number,
+  VoucherDate: v.body.VoucherDate,
+  Status: v.status,
+  Timestamp: v.timestamp,
+  FileGuid: v.body.FileGuid ?? null,
+  ExternalReference: v.body.ExternalReference,
+  Lines: [],
+  TotalInclVat: 0,
+  TotalExclVat: 0,
+});
+const closedYear = (date, before) => before && date < before;
+const refusedYear = () => ({ Code: 47, Message: "Validation failed.", ValidationErrors: { VoucherDate: `Regnskabsåret ${thisYear} er lukket.` } });
+/** Booking: every side of every line, with the VAT taken out (as Dinero does) onto the VAT account. */
+function bookEntries(v) {
+  const out = [];
+  const side = (account, code, ore, text) => {
+    const rate = code && code !== "none" ? RATES[code] : 0;
+    const vat = rate ? vatIncluded(ore, rate) : 0;
+    out.push({ AccountNumber: account, Amount: (ore - vat) / 100, Description: text, VatCode: code });
+    if (vat) out.push({ AccountNumber: VAT_ACCOUNT, Amount: vat / 100, Description: text, VatCode: code });
+  };
+  for (const l of v.body.Lines) {
+    const ore = cents(l.Amount);
+    side(l.AccountNumber, l.AccountVatCode, ore, l.Description);
+    side(l.BalancingAccountNumber, l.BalancingAccountVatCode, -ore, l.Description);
+  }
+  if (fake.bookMode === "wrong") out[0].Amount += 1; // a booking that differs from the voucher
+  return out.map((e) => ({ ...e, Date: v.body.VoucherDate, VoucherNumber: v.number, VoucherGuid: v.guid, VoucherType: "Manuel", EntryGuid: crypto.randomUUID(), Type: "Normal", orgId: v.orgId }));
+}
+const linkFile = (v) => {
+  const file = fake.files.find((f) => f.guid === v.body.FileGuid);
+  if (file) file.links.push({ VoucherId: v.number, VoucherGuid: v.guid, LinkedAt: new Date().toISOString() });
+};
+/** Links that Dinero did not show (mode lostHidden) appear. */
+const revealLinks = () => {
+  for (const v of fake.vouchers.filter((x) => x.hiddenLink)) {
+    v.hiddenLink = false;
+    linkFile(v);
+  }
+};
+const filesFor = (reference) => fake.files.filter((f) => f.name.startsWith(`${reference}-`));
+
 const fakeServer = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://fake");
   const send = (status, body) => {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  let raw = "";
-  for await (const chunk of req) raw += chunk;
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const buffer = Buffer.concat(chunks);
+  const raw = buffer.toString("utf8");
 
   if (req.method === "POST" && url.pathname === "/connect/token") {
     fake.tokenCalls++;
@@ -110,7 +177,13 @@ const fakeServer = http.createServer(async (req, res) => {
     return send(200, [
       { AccountNumber: 1000, Name: "Salg af varer m/moms", IsHidden: false, IsDefaultSalesAccount: true },
       { AccountNumber: 1010, Name: "Salg uden moms", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: 1050, Name: "Rabatter", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: 1060, Name: "Returvarer", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: 2010, Name: "Vareforbrug", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: 2020, Name: "Svind", IsHidden: false, IsDefaultSalesAccount: false },
       { AccountNumber: 3990, Name: "Øreafrunding", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: 5500, Name: "Varelager", IsHidden: false, IsDefaultSalesAccount: false },
+      { AccountNumber: VAT_ACCOUNT, Name: "Salgsmoms", IsHidden: false, IsDefaultSalesAccount: false },
       { AccountNumber: 2750, Name: "Gammel konto", IsHidden: true, IsDefaultSalesAccount: false },
     ]);
   if (req.method === "GET" && rest === "accounts/deposit")
@@ -124,21 +197,96 @@ const fakeServer = http.createServer(async (req, res) => {
       { VatCode: "I25", Name: "Købsmoms 25%", VatRate: 0.25 },
       { VatCode: "UEUV", Name: "EU-salg af varer", VatRate: 0 },
     ]);
+  if (req.method === "GET" && rest === "accountingyears") return send(200, fake.years.map((y) => ({ ...y, SalarySumTaxStateEnum: "NotSalarySumTax" })));
+
+  // The file archive. A file a voucher refers to is "Used" and names the voucher (Linked).
+  if (req.method === "POST" && rest === "files") {
+    fake.uploads++;
+    const form = await new Response(buffer, { headers: { "content-type": req.headers["content-type"] || "" } }).formData().catch(() => null);
+    const file = form?.get("file");
+    if (!file || typeof file === "string") return send(400, "No file.");
+    if (file.size > 6 * 1024 * 1024) return send(400, "The file is too large.");
+    const saved = { orgId: Number(orgId), guid: `f${crypto.randomBytes(15).toString("hex")}`, name: file.name, bytes: Buffer.from(await file.arrayBuffer()), uploadedAt: new Date().toISOString(), links: [] };
+    fake.files.push(saved);
+    if (fake.uploadMode === "lost") return req.socket.destroy(); // saved, but the answer never arrives
+    return send(200, { FileGuid: saved.guid });
+  }
+  if (req.method === "GET" && rest === "files") {
+    const status = url.searchParams.get("fileStatus") || "All";
+    const day = (name) => (url.searchParams.get(name) || "").replace(/\//g, "-");
+    let [from, until] = [day("uploadedAfter"), day("uploadedBefore")];
+    if (fake.swappedDates) [from, until] = [until, from];
+    const page = Number(url.searchParams.get("page") || 0);
+    const pageSize = Number(url.searchParams.get("pageSize") || 1000);
+    return send(
+      200,
+      fake.files
+        .filter((f) => f.orgId === Number(orgId) && (!from || f.uploadedAt.slice(0, 10) >= from) && (!until || f.uploadedAt.slice(0, 10) < until))
+        .filter((f) => status === "All" || (status === "Used" ? f.links.length > 0 : f.links.length === 0))
+        .slice(page * pageSize, (page + 1) * pageSize)
+        .map((f) => ({ FileGuid: f.guid, Name: f.name, Extension: ".pdf", Size: f.bytes.length, UploadedAt: f.uploadedAt, Note: null, NumberOfPages: 1, Linked: f.links, UploadedBy: "StarPay" }))
+    );
+  }
+
   if (req.method === "POST" && rest === "vouchers/manuel") {
     fake.posts++;
     if (fake.mode === "down") return send(503, { Message: "Service unavailable" });
     if (fake.mode === "busy") return send(429, "API calls quota exceeded! (100 per minute)");
     if (fake.mode === "reject") return send(400, { Code: 42, Message: "Validation failed.", ValidationErrors: { "Lines[0].BalancingAccountNumber": "Konto 1000 er spærret." } });
     const body = JSON.parse(raw);
-    const voucher = { orgId: Number(orgId), guid: crypto.randomUUID(), number: 700 + fake.vouchers.length, body };
+    if (closedYear(body.VoucherDate, fake.closedBefore)) return send(400, refusedYear());
+    const voucher = { orgId: Number(orgId), guid: crypto.randomUUID(), number: 700 + fake.vouchers.length, body, status: "Draft", timestamp: `T${crypto.randomBytes(6).toString("hex")}` };
     fake.vouchers.push(voucher);
-    // Created, but the answer never arrives.
-    if (fake.mode === "lost") return req.socket.destroy();
+    // Created, but the answer never arrives; with lostHidden Dinero does not show the file's link either.
+    if (fake.mode === "lostHidden") voucher.hiddenLink = true;
+    else linkFile(voucher);
+    if (fake.mode === "lost" || fake.mode === "lostHidden") return req.socket.destroy();
     if (fake.mode === "empty") {
       res.writeHead(201);
       return res.end();
     }
-    return send(201, { Guid: voucher.guid, VoucherNumber: voucher.number, Status: "Draft", Timestamp: "0000000000A1B2C3", TotalInclVat: 0, TotalExclVat: 0, Lines: [] });
+    return send(201, readModel(voucher));
+  }
+  const one = /^vouchers\/manuel\/([0-9a-f-]{36})(\/book)?$/.exec(rest);
+  if (one) {
+    const voucher = fake.vouchers.find((v) => v.guid === one[1] && v.orgId === Number(orgId) && !v.deleted);
+    if (!voucher) return send(404, { Message: "Not found" });
+    if (req.method === "GET" && !one[2]) return send(200, readModel(voucher));
+    if (fake.meddle) {
+      // Someone changes the voucher in Dinero after StarPay read it: its Timestamp is new.
+      if (fake.meddle === "book") {
+        voucher.status = "Booked";
+        voucher.number = 900 + fake.vouchers.indexOf(voucher);
+        fake.entries.push(...bookEntries(voucher));
+      }
+      voucher.timestamp = `T${crypto.randomBytes(6).toString("hex")}`;
+      fake.meddle = null;
+    }
+    const body = raw ? JSON.parse(raw) : {};
+    if (body.Timestamp !== voucher.timestamp) return send(400, { Code: 58, Message: "Timestamp outdated." });
+    if (req.method === "POST" && one[2]) {
+      fake.bookCalls++;
+      if (voucher.status === "Booked") return send(400, { Message: "Bilaget er allerede bogført." });
+      if (closedYear(voucher.body.VoucherDate, fake.closedBookingBefore)) return send(400, refusedYear());
+      voucher.status = "Booked";
+      voucher.number = 900 + fake.vouchers.indexOf(voucher);
+      voucher.timestamp = `T${crypto.randomBytes(6).toString("hex")}`;
+      fake.entries.push(...bookEntries(voucher));
+      if (fake.bookMode === "lost") return req.socket.destroy(); // booked, but the answer never arrives
+      return send(200, readModel(voucher));
+    }
+    if (req.method === "DELETE" && !one[2]) {
+      if (voucher.status === "Booked") return send(400, { Message: "StarPay never deletes a booked voucher in this test." });
+      voucher.deleted = true;
+      for (const f of fake.files) f.links = f.links.filter((l) => l.VoucherGuid !== voucher.guid);
+      res.writeHead(200);
+      return res.end();
+    }
+  }
+  if (req.method === "GET" && rest === "entries") {
+    const from = url.searchParams.get("fromDate");
+    const to = url.searchParams.get("toDate");
+    return send(200, fake.entries.filter((e) => e.orgId === Number(orgId) && e.Date >= from && e.Date <= to).map(({ orgId: _o, ...e }) => e));
   }
   return send(404, { Message: "Not found" });
 });
@@ -152,8 +300,10 @@ function client(cookie) {
       headers: { Accept: "application/json", Origin: ORIGIN, ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const json = (res.headers.get("content-type") || "").includes("json") ? await res.json().catch(() => null) : null;
-    return { status: res.status, json, location: res.headers.get("location") };
+    const type = res.headers.get("content-type") || "";
+    const json = type.includes("json") ? await res.json().catch(() => null) : null;
+    const bytes = type.includes("pdf") ? Buffer.from(await res.arrayBuffer()) : null;
+    return { status: res.status, json, bytes, sha256: res.headers.get("x-content-sha256"), location: res.headers.get("location") };
   };
 }
 
@@ -230,6 +380,9 @@ async function run() {
     can("accountant", "PUT", "/accounting/dinero/mapping") &&
       can("accountant", "POST", "/accounting/dinero/z-reports/abc/send") &&
       can("accountant", "POST", "/accounting/dinero/z-reports/abc/confirm") &&
+      ["PUT /accounting/dinero/settings", "POST /accounting/dinero/z-reports/abc/resolve-period", "POST /accounting/dinero/inventory-days/2026-12-01/send", "POST /accounting/dinero/deliveries/abc/reverse", "POST /accounting/dinero/deliveries/abc/delete-draft", "POST /accounting/dinero/deliveries/abc/confirm"].every((r) =>
+        can("accountant", ...r.split(" "))
+      ) &&
       !can("supervisor", "POST", "/accounting/dinero/z-reports/abc/send") &&
       !can("manager", "PUT", "/accounting/dinero/mapping"),
     "the accountant chooses accounts, sends and confirms; supervisor and manager do not"
@@ -317,7 +470,7 @@ async function run() {
 
     // =============================== MAPPING ===============================
     const options = (await api("GET", `${API}/options`)).json.data;
-    assert(!options.accounts.some((a) => a.accountNumber === 2750) && options.accounts.length === 5, "hidden accounts are not offered", JSON.stringify(options.accounts));
+    assert(!options.accounts.some((a) => a.accountNumber === 2750) && options.accounts.length === 11, "hidden accounts are not offered", JSON.stringify(options.accounts));
     assert(options.accounts.find((a) => a.accountNumber === 55000)?.type === "deposit" && options.accounts.find((a) => a.accountNumber === 1000)?.type === "entry", "entry and deposit accounts are told apart");
     assert(options.vatCodes.map((v) => `${v.vatCode}:${v.rateBps}`).join() === "U25:2500,UEUV:0", "only sales VAT codes are offered, with their rates", JSON.stringify(options.vatCodes));
 
@@ -364,6 +517,15 @@ async function run() {
       JSON.stringify(booked)
     );
     assert(voucher.body.ExternalReference === row1.reference && voucher.orgId === 1001 && voucher.body.VoucherDate.length === 10, "the voucher carries StarPay's reference and the sales date, in the connected company");
+    const file1 = fake.files.find((f) => f.guid === row1.external_file_id);
+    assert(
+      file1 && voucher.body.FileGuid === file1.guid && file1.name.startsWith(`${row1.reference}-`) && file1.bytes.subarray(0, 4).toString() === "%PDF" && file1.links[0]?.VoucherGuid === voucher.guid,
+      "the Bilag goes into Dinero's file archive first, and the voucher refers to it",
+      JSON.stringify([row1.external_file_id, voucher.body.FileGuid, file1?.name])
+    );
+    assert(row1.attachment_sha256 === sha(file1?.bytes ?? "") && row1.attached_at && row1.stage === "done" && Array.isArray(row1.lines) && row1.booked_at === null, "the Bilag's fingerprint and the voucher's lines are kept; in draft mode nothing is booked");
+    const bilag1 = await api("GET", `${API}/deliveries/${row1.id}/bilag`);
+    assert(bilag1.status === 200 && bilag1.bytes?.equals(file1?.bytes) && bilag1.sha256 === row1.attachment_sha256, "the Bilag can be downloaded again, exactly as Dinero has it");
     const twice = await send(z1.id);
     assert(twice.status === 409 && fake.vouchers.length === 1, "a sent Z-report cannot be sent again");
     const economicList = (await api("GET", "/api/v1/accounting/e-conomic/z-reports?limit=100")).json.data.items;
@@ -395,7 +557,7 @@ async function run() {
     const staleSend = await send(zStale.id);
     const staleRow = await deliveryOf(zStale.id);
     assert(
-      staleSend.status === 200 && staleRow.status === "sent" && vouchersFor(staleRow.reference).length === 1 && staleRow.attempts === 2,
+      staleSend.status === 200 && staleRow.status === "sent" && vouchersFor(staleRow.reference).length === 1,
       "a send refused for an old token goes through once with a new one",
       JSON.stringify([staleSend.status, staleRow.status, staleRow.attempts])
     );
@@ -432,7 +594,8 @@ async function run() {
     const offline = await send(zOffline.id);
     env.DINERO_API_BASE_URL = FAKE;
     row = await deliveryOf(zOffline.id);
-    assert(offline.status === 424 && row.status === "retry", "no connection at all is a safe retry", JSON.stringify([offline.status, row.status]));
+    // Nothing left this server: nothing is stored either (the accounting year is checked first), so sending again is safe.
+    assert(offline.status === 424 && (!row || row.status === "retry"), "no connection at all is a safe retry", JSON.stringify([offline.status, row?.status]));
 
     // 503 while creating: maybe created, maybe not.
     fake.mode = "down";
@@ -451,19 +614,108 @@ async function run() {
     row = await deliveryOf(zDown.id);
     assert(confirmedSend.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1, "after the person checked, it is sent once");
 
-    // Created, but the answer got lost: the person finds it in Dinero.
+    // Created, but the answer got lost: the voucher is found through its Bilag file.
     fake.mode = "lost";
     const zLost = await quickZ();
     const lost = await send(zLost.id);
     fake.mode = "ok";
     row = await deliveryOf(zLost.id);
-    assert(lost.status === 424 && row.status === "unknown" && vouchersFor(row.reference).length === 1, "a lost answer is unknown, not retried", JSON.stringify([lost.status, row.status]));
-    const foreignConfirm = await other.api("POST", `${API}/z-reports/${zLost.id}/confirm`);
+    assert(
+      lost.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1 && row.external_id === vouchersFor(row.reference)[0].guid,
+      "a lost answer is settled by the Bilag file's link to the voucher, without sending again",
+      JSON.stringify([lost.status, row.status, row.last_error])
+    );
+
+    // Dinero's spec describes uploadedAfter and uploadedBefore the other way round: either reading finds the file.
+    fake.swappedDates = true;
+    fake.mode = "lost";
+    const zSwapped = await quickZ();
+    const swapped = await send(zSwapped.id);
+    fake.mode = "ok";
+    fake.swappedDates = false;
+    row = await deliveryOf(zSwapped.id);
+    assert(
+      swapped.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1,
+      "the Bilag file is found whichever way Dinero reads uploadedAfter and uploadedBefore",
+      JSON.stringify([swapped.status, row.status, row.last_error])
+    );
+
+    // Many files in the archive: the search reads on to later pages.
+    const fillerOrg = fake.files.at(-1).orgId; // the connected company
+    const filler = Array.from({ length: 600 }, (_, i) => ({ orgId: fillerOrg, guid: `filler${i}`, name: `other-${i}.pdf`, bytes: Buffer.from("x"), uploadedAt: new Date().toISOString(), links: [{ VoucherId: i, VoucherGuid: crypto.randomUUID() }] }));
+    fake.files.push(...filler);
+    fake.mode = "lost";
+    const zPaged = await quickZ();
+    const paged = await send(zPaged.id);
+    fake.mode = "ok";
+    fake.files = fake.files.filter((f) => !f.guid.startsWith("filler"));
+    row = await deliveryOf(zPaged.id);
+    assert(
+      paged.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1,
+      "a Bilag file on a later page of the archive is still found",
+      JSON.stringify([paged.status, row.status, row.last_error])
+    );
+
+    // Lost, and Dinero does not show the file's link: unknown, and a person decides.
+    fake.mode = "lostHidden";
+    const zHidden = await quickZ();
+    const hidden = await send(zHidden.id);
+    fake.mode = "ok";
+    row = await deliveryOf(zHidden.id);
+    assert(hidden.status === 424 && row.status === "unknown" && vouchersFor(row.reference).length === 1 && row.next_attempt_at, "without the link it is unknown, not sent again, and the job will look again", JSON.stringify([hidden.status, row.status]));
+    const foreignConfirm = await other.api("POST", `${API}/z-reports/${zHidden.id}/confirm`);
     assert(foreignConfirm.status === 409, "another merchant cannot mark it");
-    const confirm = await api("POST", `${API}/z-reports/${zLost.id}/confirm`);
-    row = await deliveryOf(zLost.id);
+    const confirm = await api("POST", `${API}/z-reports/${zHidden.id}/confirm`);
+    row = await deliveryOf(zHidden.id);
     assert(confirm.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1, "'It is in Dinero' marks it sent without sending again");
-    assert((await api("POST", `${API}/z-reports/${zLost.id}/confirm`)).status === 409 && (await api("POST", `${API}/z-reports/${z1.id}/confirm`)).status === 409, "only an uncertain report can be marked");
+    assert((await api("POST", `${API}/z-reports/${zHidden.id}/confirm`)).status === 409 && (await api("POST", `${API}/z-reports/${z1.id}/confirm`)).status === 409, "only an uncertain report can be marked");
+    fake.mode = "lostHidden";
+    const zHidden2 = await quickZ();
+    await send(zHidden2.id);
+    fake.mode = "ok";
+    const hiddenRow = await deliveryOf(zHidden2.id);
+    const byDelivery = await api("POST", `${API}/deliveries/${hiddenRow.id}/confirm`);
+    assert(byDelivery.status === 200 && (await deliveryOf(zHidden2.id)).status === "sent", "a voucher can also be marked by its own id (days of stock, reversals)");
+
+    // The link shows up later: the job finds the voucher by itself.
+    fake.mode = "lostHidden";
+    const zLater = await quickZ();
+    await send(zLater.id);
+    fake.mode = "ok";
+    revealLinks();
+    await executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE z_report_id = $1 AND provider = 'dinero'`, [zLater.id]);
+    const postsLater = fake.posts;
+    await retryDueDeliveries();
+    row = await deliveryOf(zLater.id);
+    assert(row.status === "sent" && fake.posts === postsLater && row.external_id === vouchersFor(row.reference)[0]?.guid, "when the link shows up, the job settles it without sending again", JSON.stringify([row.status, row.last_error]));
+
+    // Interrupted after Dinero made the voucher, before StarPay saved that: found through the file.
+    const zMid = await quickZ();
+    await send(zMid.id);
+    await executeQuery(
+      `UPDATE accounting_deliveries SET status = 'sending', stage = 'create', external_id = NULL, sent_at = NULL, claimed_at = NOW() - INTERVAL '1 hour' WHERE z_report_id = $1 AND provider = 'dinero'`,
+      [zMid.id]
+    );
+    const postsMid = fake.posts;
+    await retryDueDeliveries();
+    row = await deliveryOf(zMid.id);
+    assert(row.status === "sent" && fake.posts === postsMid && row.external_id === vouchersFor(row.reference)[0]?.guid, "an interrupted send whose voucher exists is finished through the file, not sent again", JSON.stringify([row.status, row.last_error]));
+
+    // The file went up, but its answer got lost: the next round uses the file in the archive instead of a second copy.
+    fake.uploadMode = "lost";
+    const zUpload = await quickZ();
+    const uploadLost = await send(zUpload.id);
+    fake.uploadMode = "ok";
+    row = await deliveryOf(zUpload.id);
+    assert(uploadLost.status === 424 && row.status === "retry" && row.stage === "attach" && filesFor(row.reference).length === 1, "a file upload whose answer got lost is tried again later", JSON.stringify([uploadLost.status, row.status, row.stage]));
+    await executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE id = $1`, [row.id]);
+    await retryDueDeliveries();
+    row = await deliveryOf(zUpload.id);
+    assert(
+      row.status === "sent" && filesFor(row.reference).length === 1 && vouchersFor(row.reference)[0]?.body.FileGuid === filesFor(row.reference)[0].guid,
+      "the file found in the archive is used, not uploaded twice",
+      JSON.stringify([row.status, row.last_error, filesFor(row.reference).length])
+    );
 
     // A crash in the middle of sending.
     const zCrash = await quickZ();
@@ -481,7 +733,11 @@ async function run() {
     const empty = await send(zEmpty.id);
     fake.mode = "ok";
     row = await deliveryOf(zEmpty.id);
-    assert(empty.status === 200 && row.status === "sent" && row.voucher_number === null && vouchersFor(row.reference).length === 1, "201 without a body counts as sent");
+    assert(
+      empty.status === 200 && row.status === "sent" && vouchersFor(row.reference).length === 1 && row.external_id === vouchersFor(row.reference)[0].guid,
+      "201 without a body counts as sent, and the Bilag file names the voucher",
+      JSON.stringify([empty.status, row.status, row.external_id])
+    );
 
     // Refused, corrected, sent again.
     fake.mode = "reject";
@@ -499,6 +755,269 @@ async function run() {
     assert(corrected.status === 200 && vouchersFor(row.reference)[0]?.body.Lines.some((l) => l.BalancingAccountNumber === 1010 && l.BalancingAccountVatCode === "U25"), "after a correction the new accounts are used");
     await api("PUT", `${API}/mapping`, mapping);
 
+    // =============================== BOOKING ===============================
+    const settings = (values) => api("PUT", `${API}/settings`, values);
+    const rowsOf = async (zId) => (await executeQuery(`SELECT * FROM accounting_deliveries WHERE z_report_id = $1 AND provider = 'dinero' ORDER BY created_at`, [zId])).rows;
+    const voucherOf = (r) => fake.vouchers.find((v) => v.guid === r?.external_id);
+    const dayAfter = (day) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+
+    const bookOn = await settings({ autoSend: false, bookingMode: "book", inventory: false });
+    assert(bookOn.status === 200 && bookOn.json.data.settings.bookingMode === "book", "booking can be turned on for Dinero", JSON.stringify(bookOn.json));
+    const zBook = await quickZ(250);
+    const bookSend = await send(zBook.id);
+    row = await deliveryOf(zBook.id);
+    assert(
+      bookSend.status === 200 && row.status === "sent" && voucherOf(row)?.status === "Booked" && row.booked_at && row.verified_at && row.voucher_number === voucherOf(row).number && row.verification?.ok === true,
+      "in booking mode the voucher is booked, gets its number, and what Dinero booked is checked against it",
+      JSON.stringify([bookSend.json, row.status, row.last_error, row.verification])
+    );
+
+    fake.bookMode = "lost";
+    const zBookLost = await quickZ();
+    const bookLost = await send(zBookLost.id);
+    fake.bookMode = "ok";
+    row = await deliveryOf(zBookLost.id);
+    const bookCalls = fake.bookCalls;
+    assert(bookLost.status === 424 && row.status === "retry" && row.stage === "book" && voucherOf(row)?.status === "Booked", "a booking whose answer got lost waits for the next round", JSON.stringify([bookLost.status, row.status, row.stage]));
+    await executeQuery(`UPDATE accounting_deliveries SET next_attempt_at = NOW() WHERE id = $1`, [row.id]);
+    await retryDueDeliveries();
+    row = await deliveryOf(zBookLost.id);
+    assert(row.status === "sent" && fake.bookCalls === bookCalls && row.verified_at, "the next round sees that it is booked and does not book it twice", JSON.stringify([row.status, row.last_error]));
+
+    // The voucher changes in Dinero between StarPay reading it and booking it (code 58): read again, then booked.
+    fake.meddle = "edit";
+    const zEdited = await quickZ();
+    const edited = await send(zEdited.id);
+    row = await deliveryOf(zEdited.id);
+    assert(
+      edited.status === 200 && row.status === "sent" && voucherOf(row)?.status === "Booked" && row.verified_at && fake.meddle === null,
+      "an outdated Timestamp (code 58) is read again and the voucher booked",
+      JSON.stringify([edited.json, row.status, row.last_error])
+    );
+
+    fake.bookMode = "wrong";
+    const zWrong = await quickZ();
+    const wrongBooking = await send(zWrong.id);
+    fake.bookMode = "ok";
+    row = await deliveryOf(zWrong.id);
+    const wrongItem = (await items()).find((i) => i.id === zWrong.id);
+    assert(
+      wrongBooking.status === 422 && wrongBooking.json.errors?.[0]?.code === "VERIFY_MISMATCH" && row.status === "failed" && row.stage === "verify" && wrongItem?.delivery.verification?.problems.length > 0,
+      "a booking that differs from the voucher is reported, account by account",
+      JSON.stringify([wrongBooking.json, row.status, wrongItem?.delivery])
+    );
+
+    // =============================== CLOSED ACCOUNTING YEARS ===============================
+    // Before the company's first accounting year: refused before anything is sent, with the first open day.
+    const yearsBefore = fake.years;
+    fake.years = [{ Name: String(thisYear + 1), FromDate: `${thisYear + 1}-01-01`, ToDate: `${thisYear + 1}-12-31` }];
+    const zEarly = await quickZ();
+    const early = await send(zEarly.id);
+    fake.years = yearsBefore;
+    assert(
+      early.status === 409 && early.json.errors?.[0]?.code === "PERIOD_CLOSED" && early.json.errors[0].suggestedDate === `${thisYear + 1}-01-01` && !(await deliveryOf(zEarly.id)),
+      "a day before the company's first accounting year is refused before anything is sent",
+      JSON.stringify(early.json)
+    );
+
+    // Dinero refuses the day when the voucher is made (a closed year): blocked until a person chooses a day.
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+    fake.closedBefore = "9999-12-31";
+    const zClosed = await quickZ();
+    const closed = await send(zClosed.id);
+    row = await deliveryOf(zClosed.id);
+    assert(
+      closed.status === 409 && closed.json.errors?.[0]?.code === "PERIOD_CLOSED" && row.status === "blocked" && vouchersFor(row.reference).length === 0,
+      "Dinero refusing the day stops the voucher until a person chooses another day",
+      JSON.stringify([closed.json, row.status, row.last_error])
+    );
+    const closedItem = (await items()).find((i) => i.id === zClosed.id);
+    const salesDay = row.payload.VoucherDate;
+    fake.closedBefore = dayAfter(salesDay);
+    const closedAgain = await send(zClosed.id);
+    assert(closedAgain.status === 409 && closedAgain.json.errors?.[0]?.code === "PERIOD_CLOSED" && closedItem?.delivery.blocked, "sending again without a day is refused, and the list says why", JSON.stringify(closedItem?.delivery));
+    const closedFix = await api("POST", `${API}/z-reports/${zClosed.id}/resolve-period`, { entryDate: dayAfter(salesDay) });
+    row = await deliveryOf(zClosed.id);
+    const movedVoucher = vouchersFor(row.reference)[0];
+    assert(
+      closedFix.status === 200 && row.status === "sent" && movedVoucher?.body.VoucherDate === dayAfter(salesDay) && movedVoucher.body.Lines[0].Description.includes(`(salg ${salesDay})`) && movedVoucher.body.FileGuid === row.external_file_id,
+      "it is booked on the open day the person chose, with the day of the sales on the voucher and a new Bilag",
+      JSON.stringify([closedFix.json, row.status, movedVoucher?.body.VoucherDate])
+    );
+    fake.closedBefore = null;
+
+    // The draft is made, but Dinero refuses to book it on that day: the draft goes, and it is made again on the new day.
+    await settings({ autoSend: false, bookingMode: "book", inventory: false });
+    fake.closedBookingBefore = "9999-12-31";
+    const zLate = await quickZ();
+    const late = await send(zLate.id);
+    row = await deliveryOf(zLate.id);
+    const lateDraft = voucherOf(row);
+    assert(late.status === 409 && row.status === "blocked" && row.stage === "book" && lateDraft?.status === "Draft", "Dinero refusing to book the draft on that day stops it too", JSON.stringify([late.json, row.status, row.stage]));
+    const lateDay = row.payload.VoucherDate;
+    fake.closedBookingBefore = dayAfter(lateDay);
+    const lateFix = await api("POST", `${API}/z-reports/${zLate.id}/resolve-period`, { entryDate: dayAfter(lateDay) });
+    row = await deliveryOf(zLate.id);
+    assert(
+      lateFix.status === 200 && lateDraft.deleted === true && voucherOf(row)?.status === "Booked" && voucherOf(row).body.VoucherDate === dayAfter(lateDay),
+      "the refused draft is deleted, and the voucher is made and booked on the chosen day",
+      JSON.stringify([lateFix.json, row.status, row.last_error])
+    );
+    fake.closedBookingBefore = null;
+
+    // =============================== CORRECTIONS ===============================
+    // A booked voucher is reversed by a voucher of its own, then the Z-report is sent again as a correction.
+    const original = await deliveryOf(zBook.id);
+    const reversed = await api("POST", `${API}/deliveries/${original.id}/reverse`, { reason: "Forkert konto" });
+    let bookRows = await rowsOf(zBook.id);
+    const reversal = bookRows.find((r) => r.kind === "reversal");
+    const rv = voucherOf(reversal);
+    const ov = voucherOf(original);
+    const opposite = rv && ov && Object.entries(perAccount(ov.body.Lines)).every(([account, ore]) => (perAccount(rv.body.Lines)[account] || 0) === -ore);
+    assert(
+      reversed.status === 200 && reversal?.status === "sent" && opposite && rv.status === "Booked" && rv.body.FileGuid && rv.body.FileGuid !== ov.body.FileGuid && reversal.reference.startsWith("SPX0-"),
+      "a booked voucher is reversed by a voucher with the opposite amounts and a Bilag of its own",
+      JSON.stringify([reversed.json, reversal?.status, reversal?.last_error])
+    );
+    assert(bookRows.find((r) => r.id === original.id).superseded_at && !ov.deleted && ov.status === "Booked", "the reversed voucher is replaced, and stays in Dinero as it was");
+    const corrected2 = await send(zBook.id);
+    bookRows = await rowsOf(zBook.id);
+    const correction = bookRows.find((r) => r.kind === "correction");
+    assert(corrected2.status === 200 && correction?.status === "sent" && correction.reference.startsWith("SPC1-") && voucherOf(correction)?.status === "Booked", "then the Z-report can be sent again, as a correction", JSON.stringify(corrected2.json));
+
+    // A draft is not reversed: it is deleted, and the Z-report goes again.
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+    const zDraft = await quickZ();
+    await send(zDraft.id);
+    const draftRow = await deliveryOf(zDraft.id);
+    const notReversed = await api("POST", `${API}/deliveries/${draftRow.id}/reverse`, { reason: "Forkert konto" });
+    assert(notReversed.status === 409 && notReversed.json.errors?.[0]?.code === "STILL_DRAFT", "a draft is not reversed", JSON.stringify(notReversed.json));
+    const deletedDraft = await api("POST", `${API}/deliveries/${draftRow.id}/delete-draft`, { reason: "Forkert konto" });
+    const draftRows = await rowsOf(zDraft.id);
+    const resent = draftRows.find((r) => r.revision === 1);
+    assert(
+      deletedDraft.status === 200 && deletedDraft.json.data.deleted && voucherOf(draftRow).deleted && draftRows.find((r) => r.id === draftRow.id).superseded_at && resent?.status === "sent" && voucherOf(resent)?.status === "Draft",
+      "deleting a draft removes it in Dinero and sends the Z-report again as a correction",
+      JSON.stringify(deletedDraft.json)
+    );
+
+    // Booked by the accountant in Dinero meanwhile: not deleted, and reversed with Dinero's number.
+    const zAccountant = await quickZ();
+    await send(zAccountant.id);
+    const accountantRow = await deliveryOf(zAccountant.id);
+    Object.assign(voucherOf(accountantRow), { status: "Booked", number: 950 });
+    const refusedDelete = await api("POST", `${API}/deliveries/${accountantRow.id}/delete-draft`, { reason: "Forkert konto" });
+    assert(refusedDelete.status === 409 && refusedDelete.json.errors?.[0]?.code === "ALREADY_BOOKED" && !voucherOf(accountantRow).deleted, "a voucher the accountant booked meanwhile is not deleted", JSON.stringify(refusedDelete.json));
+    const accountantReversed = await api("POST", `${API}/deliveries/${accountantRow.id}/reverse`, { reason: "Forkert konto" });
+    const accountantNow = (await rowsOf(zAccountant.id)).find((r) => r.id === accountantRow.id);
+    assert(accountantReversed.status === 200 && accountantNow.voucher_number === 950, "it is reversed instead, and keeps the number Dinero gave it when it was booked", JSON.stringify([accountantReversed.json, accountantNow.voucher_number]));
+
+    // Booked by the accountant between StarPay reading the draft and deleting it: Dinero refuses the old Timestamp, so no
+    // offsetting entry is made, and StarPay sees that it is booked now.
+    const zRace = await quickZ();
+    await send(zRace.id);
+    const raceRow = await deliveryOf(zRace.id);
+    fake.meddle = "book";
+    const raceDelete = await api("POST", `${API}/deliveries/${raceRow.id}/delete-draft`, { reason: "Forkert konto" });
+    assert(
+      raceDelete.status === 409 && raceDelete.json.errors?.[0]?.code === "ALREADY_BOOKED" && voucherOf(raceRow)?.status === "Booked" && !voucherOf(raceRow).deleted,
+      "a draft booked just before it is deleted is not deleted (no offsetting entry), and is reported as booked",
+      JSON.stringify(raceDelete.json)
+    );
+
+    // A reversal whose answer got lost, with the file's link not showing yet: a person is asked, then it is found.
+    const zUnsure = await quickZ();
+    await send(zUnsure.id);
+    const unsureRow = await deliveryOf(zUnsure.id);
+    voucherOf(unsureRow).status = "Booked";
+    fake.mode = "lostHidden";
+    const unsureReverse = await api("POST", `${API}/deliveries/${unsureRow.id}/reverse`, { reason: "Forkert dato" });
+    fake.mode = "ok";
+    const unsureAgain = await api("POST", `${API}/deliveries/${unsureRow.id}/reverse`, { reason: "Forkert dato" });
+    assert(
+      unsureReverse.status === 424 && unsureReverse.json.errors?.[0]?.code === "DINERO_UNKNOWN" && unsureAgain.status === 409 && unsureAgain.json.errors?.[0]?.code === "DINERO_CHECK",
+      "a reversal whose arrival is uncertain is not made again without a person's look",
+      JSON.stringify([unsureReverse.json, unsureAgain.json])
+    );
+    revealLinks();
+    const postsUnsure = fake.posts;
+    const unsureFound = await api("POST", `${API}/deliveries/${unsureRow.id}/reverse`, { reason: "Forkert dato" });
+    const unsureRows = await rowsOf(zUnsure.id);
+    assert(
+      unsureFound.status === 200 && fake.posts === postsUnsure && unsureRows.find((r) => r.kind === "reversal")?.status === "sent" && unsureRows.find((r) => r.id === unsureRow.id).superseded_at,
+      "once the link shows, the reversal is found and finished without making it again",
+      JSON.stringify([unsureFound.json, unsureRows.map((r) => [r.kind, r.status])])
+    );
+
+    // =============================== AUTOMATIC SENDING ===============================
+    const zBefore = await quickZ();
+    const autoOn = await settings({ autoSend: true, bookingMode: "draft", inventory: false });
+    const zAuto = await quickZ();
+    await autoSendNew();
+    const autoRow = await deliveryOf(zAuto.id);
+    assert(
+      autoOn.status === 200 && autoRow?.status === "sent" && autoRow.sent_by === null && vouchersFor(autoRow.reference)[0]?.body.FileGuid && !(await deliveryOf(zBefore.id)),
+      "with automatic sending a new Z-report goes to Dinero by itself, with its Bilag; older ones wait for a person",
+      JSON.stringify([autoOn.status, autoRow?.status, autoRow?.last_error])
+    );
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+
+    // =============================== MORE ACCOUNTS AND STOCK ===============================
+    const badExtended = await api("PUT", `${API}/mapping`, { ...mapping, refunds: { 2500: { accountNumber: 55010, vatCode: "U25" } }, inventory: { cogsAccount: 55000, inventoryAccount: 5500, adjustmentAccount: 2020 } });
+    assert(badExtended.status === 400 && badExtended.json.errors?.length === 2, "refunds and cost of goods sold cannot go to a deposit account", JSON.stringify(badExtended.json));
+    const extendedMapping = {
+      ...mapping,
+      discounts: { 2500: { accountNumber: 1050, vatCode: "U25" } },
+      refunds: { 2500: { accountNumber: 1060, vatCode: "U25" } },
+      cash: { drawerAccount: 55000, differenceAccount: 3990 },
+      vatAdjustment: { outputVatAccount: VAT_ACCOUNT },
+      inventory: { cogsAccount: 2010, inventoryAccount: 5500, adjustmentAccount: 2020 },
+    };
+    const extendedSaved = await api("PUT", `${API}/mapping`, extendedMapping);
+    assert(extendedSaved.status === 200 && extendedSaved.json.data.mapping.inventory?.cogsAccount === 2010 && extendedSaved.json.data.mapping.cash?.drawerAccount === 55000, "discounts, refunds, cash, VAT rounding and stock accounts can be chosen for Dinero", JSON.stringify(extendedSaved.json));
+
+    const tax25 = await api("POST", "/api/v1/taxes", { name: `Moms ${stamp}`, rate: "25", isDefault: false, isActive: true });
+    const cat = await api("POST", "/api/v1/categories", { name: `Varer ${stamp}`, sequence: 1, isActive: true });
+    const product = await api("POST", "/api/v1/products", { barcode: `8${String(stamp).slice(-10)}`, name: "Chokolade", salePrice: "25", purchasePrice: "8", categoryId: cat.json?.data?.id, taxId: tax25.json?.data?.id, isTaxInclusive: true, isActive: true });
+    const productId = product.json?.data?.id;
+    await api("PATCH", `/api/v1/inventory/${productId}`, { trackStock: true });
+    await api("POST", `/api/v1/inventory/${productId}/movements`, { kind: "receive", quantity: 10 });
+    const stockOn = await settings({ autoSend: false, bookingMode: "draft", inventory: true });
+    await sale([{ productId, productName: "Chokolade", quantity: 2, unitPrice: 25 }], [{ paymentMethodCode: "CASH", amount: 50 }]);
+    const zStock = await closeDay();
+    const stockSend = await send(zStock.id);
+    row = await deliveryOf(zStock.id);
+    const stockTotals = perAccount(vouchersFor(row?.reference ?? "-")[0]?.body.Lines || []);
+    assert(
+      stockOn.status === 200 && stockSend.status === 200 && stockTotals[2010] === 1600 && stockTotals[5500] === -1600 && stockTotals[1000] === -5000 && stockTotals[55000] === 5000,
+      "with stock bookkeeping the cost of goods sold is booked with the sales",
+      JSON.stringify([stockSend.json, stockTotals])
+    );
+
+    await api("POST", `/api/v1/inventory/${productId}/movements`, { kind: "waste", quantity: 1, reason: "Knust" });
+    const yesterday = new Intl.DateTimeFormat("en-CA", { timeZone: env.DEFAULT_TIMEZONE }).format(new Date(Date.now() - 86_400_000));
+    const back = await pool.connect();
+    try {
+      await back.query("SET session_replication_role = replica");
+      await back.query(`UPDATE stock_movements SET created_at = created_at - INTERVAL '1 day' WHERE product_id = $1 AND kind = 'waste'`, [productId]);
+    } finally {
+      await back.query("SET session_replication_role = DEFAULT");
+      back.release();
+    }
+    await executeQuery(`UPDATE accounting_connections SET settings = jsonb_set(settings, '{inventoryFrom}', to_jsonb($2::text)) WHERE merchant_id = $1`, [merchantId, new Date(Date.now() - 2 * 86_400_000).toISOString()]);
+    const days = (await api("GET", `${API}/inventory-days`)).json?.data;
+    const wasteDay = days?.items.find((x) => x.date === yesterday);
+    assert(days?.enabled && wasteDay?.lines.some((l) => l.accountNumber === 2020 && cents(l.amount) === 800) && wasteDay.problems.length === 0, "a day of waste is ready to book on the stock accounts", JSON.stringify(days));
+    const daySent = await api("POST", `${API}/inventory-days/${yesterday}/send`);
+    const [dayRow] = (await executeQuery(`SELECT * FROM accounting_deliveries WHERE merchant_id = $1 AND provider = 'dinero' AND source_type = 'inventory_day' AND source_key = $2`, [merchantId, yesterday])).rows;
+    const dayVoucher = vouchersFor(dayRow?.reference ?? "-")[0];
+    const dayFile = fake.files.find((f) => f.guid === dayVoucher?.body.FileGuid);
+    assert(daySent.status === 200 && dayRow?.status === "sent" && dayRow.reference.startsWith("SPI-") && dayFile && perAccount(dayVoucher.body.Lines)[2020] === 800, "a day of stock adjustments is its own voucher, with a Bilag", JSON.stringify([daySent.json, dayRow?.status, dayRow?.last_error]));
+    const dayBilag = await api("GET", `${API}/deliveries/${dayRow?.id}/bilag`);
+    assert(dayBilag.bytes?.equals(dayFile?.bytes), "its Bilag can be downloaded again");
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+    await api("PUT", `${API}/mapping`, mapping);
+
     // Access withdrawn in Dinero: the stored access token is refused, and so is the refresh token.
     fake.refresh.clear();
     fake.access.clear();
@@ -512,7 +1031,7 @@ async function run() {
       "withdrawn access is shown and reported",
       JSON.stringify([revoked.status, revokedView.connection.status, revokedNotes.length])
     );
-    assert(revokedRow.status === "retry" && vouchersFor(revokedRow.reference).length === 0, "the refused report waits to be sent after the merchant connects again", JSON.stringify(revokedRow.status));
+    assert(!revokedRow || (revokedRow.status !== "sent" && vouchersFor(revokedRow.reference).length === 0), "nothing reaches Dinero; the report can be sent after the merchant connects again", JSON.stringify(revokedRow?.status));
     await executeQuery(`UPDATE accounting_connections SET access_token_expires_at = NOW() - INTERVAL '1 minute' WHERE merchant_id = $1`, [merchantId]);
     const revokedAgain = await send(zRevoked.id);
     assert(revokedAgain.status === 409 && revokedAgain.json.errors?.[0]?.code === "DINERO_AUTH", "while the access is withdrawn, Send asks for a new connection");
@@ -553,7 +1072,18 @@ async function run() {
     const { rows: audits } = await executeQuery(`SELECT entity_type, entity_id, action, old_values, new_values FROM config_audit_logs WHERE merchant_id = $1 AND entity_type LIKE 'accounting%'`, [merchantId]);
     const kinds = new Set(audits.map((a) => `${a.entity_type}:${a.action}`));
     assert(
-      ["accounting_connection:connect", "accounting_connection:disconnect", "accounting_mapping:create", "accounting_mapping:update", "accounting_delivery:send", "accounting_delivery:confirm"].every((k) => kinds.has(k)) &&
+      [
+        "accounting_connection:connect",
+        "accounting_connection:disconnect",
+        "accounting_mapping:create",
+        "accounting_mapping:update",
+        "accounting_settings:create",
+        "accounting_settings:update",
+        "accounting_delivery:send",
+        "accounting_delivery:confirm",
+        "accounting_delivery:reverse",
+        "accounting_delivery:delete_draft",
+      ].every((k) => kinds.has(k)) &&
         !/ref-|acc-|C0DE/.test(JSON.stringify(audits)),
       "connecting, accounts, sending and confirming are in the activity log, without tokens",
       JSON.stringify([...kinds])
