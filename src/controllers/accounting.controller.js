@@ -14,6 +14,7 @@ import {
 } from "../services/accounting/connection.js";
 import {
   bilagFor,
+  confirmDelivery,
   confirmSent,
   deleteDraftAndResend,
   listInventoryDaysForAccounting,
@@ -49,10 +50,11 @@ export const handleSend = handle(async (req) => [
   `Z-report sent to ${label(req)}`,
 ]);
 export const handleConfirmSent = handle(async (req) => [await confirmSent(req.user.id, "dinero", req.validated.params.id, actor(req)), "Z-report marked as sent"]);
+export const handleConfirmDelivery = handle(async (req) => [await confirmDelivery(req.user.id, "dinero", req.validated.params.id, actor(req)), "Voucher marked as sent"]);
 export const handleSaveSettings = handle(async (req) => [await saveSettings(req.user.id, provider(req), req.validated.body, actor(req)), "Settings saved"]);
 export const handleListInventoryDays = handle(async (req) => [await listInventoryDaysForAccounting(req.user.id, provider(req)), "Stock adjustments"]);
 export const handleSendInventoryDay = handle(async (req) => [
-  await sendInventoryDay(req.user.id, provider(req), req.validated.params.date, actor(req)),
+  await sendInventoryDay(req.user.id, provider(req), req.validated.params.date, actor(req), { confirmUnknown: req.validated.body?.confirmUnknown === true }),
   `Stock adjustments sent to ${label(req)}`,
 ]);
 export const handleResolvePeriod = handle(async (req) => [
@@ -64,7 +66,9 @@ export const handleResolveDayPeriod = handle(async (req) => [
   `Stock adjustments sent to ${label(req)}`,
 ]);
 export const handleReverse = handle(async (req) => [
-  await reverseDelivery(req.user.id, provider(req), req.validated.params.id, actor(req), req.validated.body.reason),
+  await reverseDelivery(req.user.id, provider(req), req.validated.params.id, actor(req), req.validated.body.reason, {
+    confirmUnknown: req.validated.body.confirmUnknown === true,
+  }),
   `Voucher reversed in ${label(req)}`,
 ]);
 export const handleDeleteDraft = handle(async (req) => [

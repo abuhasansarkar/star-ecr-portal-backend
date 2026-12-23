@@ -1,20 +1,22 @@
 /**
- * Sends vouchers to the merchant's bookkeeping: e-conomic (a finance voucher in a journal, with its Bilag, booked or
- * left as a draft) or Dinero (a draft manual voucher, "finansbilag").
+ * Sends vouchers to the merchant's bookkeeping: e-conomic (a finance voucher in a journal) or Dinero (a manual voucher,
+ * "finansbilag"), each with its Bilag, booked or left as a draft for the accountant.
  *
  * A voucher must never be booked twice, although the answer to a request can get lost. Therefore:
  * - accounting_deliveries has one row per source (Z-report or stock day), set of books, kind and revision, and only one
  *   voucher in force per source; the row is claimed before anything is sent;
- * - e-conomic goes step by step (create, attach, book, verify; see providers/economic.js) and saves after each step, so
- *   a retry carries on where it stopped. The exact request and its Idempotency-Key are stored, and before a voucher is
- *   created again it is looked up in e-conomic by its reference text;
- * - Dinero has no idempotency key and its drafts cannot be searched. An attempt that may have created the voucher
- *   ("unknown") is therefore never repeated by itself: a person looks in Dinero, then marks the report as sent
- *   (confirmSent) or sends it again (sendZReport with confirmUnknown). Only failures where nothing can have been
- *   created (no connection, 429) are retried automatically.
+ * - the voucher goes step by step (providers/economic.js, providers/dinero.js) and is saved after each step, so a retry
+ *   carries on where it stopped, and every step first checks whether its work is done already;
+ * - e-conomic: the exact request and its Idempotency-Key are stored, and before a voucher is created again it is looked
+ *   up in e-conomic by its reference text;
+ * - Dinero has no idempotency key and its drafts cannot be searched, but the Bilag file goes up first and the file
+ *   archive names the voucher a file is linked to. A create whose outcome is unknown is looked up that way. When the
+ *   voucher is not found it is "unknown" and is never created again by itself: the job looks again a few times, and a
+ *   person looks in Dinero, then marks it as sent (confirmSent) or sends it again (confirmUnknown). Only failures where
+ *   nothing can have been created (no connection, 429) are retried automatically.
  *
- * Corrections: a booked e-conomic voucher is reversed by a new voucher with the opposite lines; a draft is deleted.
- * Either way the old voucher is then "superseded" and the source can be sent again as a correction (next revision).
+ * Corrections: a booked voucher is reversed by a new voucher with the opposite lines; a draft is deleted. Either way the
+ * old voucher is then "superseded" and the source can be sent again as a correction (next revision).
  */
 import crypto from "node:crypto";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -26,11 +28,11 @@ import { localDateString } from "../../utils/localDate.js";
 import { errorFields, log } from "../../utils/logger.js";
 import { createNotification } from "../notification.service.js";
 import { ACCOUNTING_PAGE, PROVIDERS, isConfigured, loadConnection, recheckRevoked, settingsOf, toApiError, withConnection } from "./connection.js";
-import { createManualVoucher } from "./dineroClient.js";
-import { buildDineroPayload } from "./dineroVoucher.js";
+import { buildDineroPayload, dineroSystemVat } from "./dineroVoucher.js";
 import { ProviderError } from "./errors.js";
 import { listInventoryDays, loadInventoryDayFacts, loadZReportFacts } from "./facts.js";
 import { buildLedger, reverseLines } from "./ledger.js";
+import * as dinero from "./providers/dinero.js";
 import * as economic from "./providers/economic.js";
 import {
   inventorySource,
@@ -48,7 +50,7 @@ import {
   sourceWhere,
   withStockFor,
 } from "./sources.js";
-import { buildLines, buildPayload } from "./voucher.js";
+import { buildPayload } from "./voucher.js";
 
 /** A claim older than this was left by a crashed request (the longest attempt takes well under this). */
 const CLAIM_TTL_MS = 5 * 60_000;
@@ -60,12 +62,17 @@ const AUTO_SEND_BATCH = 20;
 
 const d = accountingDeliveries;
 const label = (provider) => PROVIDERS[provider].label;
+const ADAPTERS = { economic, dinero };
+const adapterOf = (provider) => ADAPTERS[provider];
 const staleClaim = () => new Date(Date.now() - CLAIM_TTL_MS);
 const alreadySending = () => new ApiError(409, "This Z-report is already being sent.");
 /** The voucher in force for a source: not a reversal, not replaced by a later one. */
 const inForce = and(sql`${d.kind} <> 'reversal'`, isNull(d.supersededAt));
 /** A request was built and stored (rows that failed before that hold only the reason). */
 const prepared = (delivery) => Boolean(delivery?.payload?.entries || delivery?.payload?.Lines);
+
+/** The voucher lines of a source. Dinero has no journals, and takes the VAT out of every line it gets (dineroVoucher.js). */
+const ledgerFor = (provider, facts, mapping) => buildLedger(facts, mapping, provider === "dinero" ? { requireJournal: false, systemVat: dineroSystemVat } : {});
 
 /**
  * Accounting date per report: the local day of its last sale. A Z-report is often made the next morning,
@@ -87,12 +94,23 @@ async function salePeriods(reports) {
 
 // ---------------------------------------------------------------- what the portal shows
 
+/** The voucher exists in the bookkeeping system: the delivery is past its create step. */
+function pastCreate(x) {
+  if (x.stage === "done") return true;
+  const steps = adapterOf(x.provider).STAGES.book;
+  return steps.indexOf(x.stage) > steps.indexOf("create");
+}
+
 function serializeDelivery(x) {
   if (!x) return null;
   return {
     id: x.id,
     status: x.status,
     stage: x.stage,
+    // Past the step that makes the voucher (Dinero may number a draft only when it is booked).
+    created: pastCreate(x),
+    // Sent, in force, and StarPay knows the voucher, so it can be reversed or its draft deleted.
+    correctable: x.status === "sent" && x.kind !== "reversal" && !x.supersededAt && adapterOf(x.provider).hasVoucher(x),
     bookingMode: x.bookingMode,
     kind: x.kind,
     revision: x.revision,
@@ -105,11 +123,12 @@ function serializeDelivery(x) {
     entryDate: x.entryDate,
     originalDate: x.originalDate,
     attachedAt: x.attachedAt,
-    // Booked by the accountant before StarPay could attach the Bilag: it has to be attached in e-conomic by hand.
-    bilagMissing: x.provider === "economic" && x.status === "sent" && Array.isArray(x.lines) && !x.attachedAt,
+    // Booked by the accountant before StarPay could attach the Bilag (e-conomic attaches to drafts only), or marked as
+    // sent by a person: the Bilag has to be attached by hand.
+    bilagMissing: x.status === "sent" && Array.isArray(x.lines) && !x.attachedAt,
     bookedAt: x.bookedAt,
     verifiedAt: x.verifiedAt,
-    // Closed period: why, and the first open day e-conomic offers.
+    // Closed period: why, and the first open day the bookkeeping system offers (when it says).
     blocked: x.status === "blocked" ? x.payload?.blocked ?? {} : null,
     verification: x.verification && !x.verification.ok ? { problems: x.verification.problems, rows: x.verification.rows } : null,
   };
@@ -161,14 +180,12 @@ export async function listZReportsForAccounting(merchantId, provider, { page = 1
           .where(and(inArray(d.zReportId, ids), eq(d.provider, provider), eq(d.agreementNumber, connection?.agreementNumber ?? -1)))
       : [],
     salePeriods(reports),
-    provider === "economic"
-      ? loadZReportFacts(reports, { registerNames: new Map(rows.map((r) => [r.z.id, r.registerName])), withStock: withStockFor(connection) })
-      : null,
+    loadZReportFacts(reports, { registerNames: new Map(rows.map((r) => [r.z.id, r.registerName])), withStock: withStockFor(connection) }),
   ]);
   return {
     items: rows.map(({ z, registerName }) => {
       const { current, history } = groupDeliveries(deliveries.filter((x) => x.zReportId === z.id));
-      const preview = facts ? buildLedger(facts.get(z.id), connection?.mapping) : buildLines(z, connection?.mapping, { requireJournal: false });
+      const preview = ledgerFor(provider, facts.get(z.id), connection?.mapping);
       const period = periods.get(z.id);
       return {
         id: z.id,
@@ -179,7 +196,7 @@ export async function listZReportsForAccounting(merchantId, provider, { page = 1
         date: period.date,
         total: (Number(z.grossOre) + Number(z.roundingOre)) / 100,
         // What was sent, once sent; until then what would be sent with today's accounts.
-        lines: previewLines(current && prepared(current) && provider === "economic" ? linesOf(current) : preview.lines),
+        lines: previewLines(current && prepared(current) ? linesOf(current) : preview.lines),
         problems: preview.problems,
         checks: preview.checks ?? null,
         delivery: serializeDelivery(current),
@@ -206,7 +223,7 @@ export async function listInventoryDaysForAccounting(merchantId, provider) {
   const items = [];
   for (const day of days) {
     const facts = await loadInventoryDayFacts(merchantId, day);
-    const preview = buildLedger(facts, connection.mapping);
+    const preview = ledgerFor(provider, facts, connection.mapping);
     const { current, history } = groupDeliveries(deliveries.filter((x) => x.sourceKey === day));
     items.push({
       date: day,
@@ -273,25 +290,40 @@ async function markSent(delivery, values = {}) {
       reference: sent.reference,
       ...(sent.journalNumber ? { journalNumber: sent.journalNumber } : {}),
       voucherNumber: sent.voucherNumber,
-      ...(sent.provider === "economic"
-        ? { kind: sent.kind, bookingMode: sent.bookingMode, booked: Boolean(sent.bookedAt), bilagAttached: Boolean(sent.attachedAt), automatic: !sent.sentBy }
-        : {}),
+      kind: sent.kind,
+      bookingMode: sent.bookingMode,
+      booked: Boolean(sent.bookedAt),
+      bilagAttached: Boolean(sent.attachedAt),
+      automatic: !sent.sentBy,
     },
   }).catch((error) => log("error", `Could not log a voucher sent to ${label(sent.provider)}`, { delivery: sent.id, ...errorFields(error) }));
   return sent;
 }
 
+const INTERRUPTED = "The sending was interrupted, so StarPay cannot tell whether the voucher was created.";
+const messageOf = (error) => (error instanceof ProviderError || error instanceof ApiError ? error.message : "Unexpected error.");
+
+/**
+ * Dinero: the voucher may exist and was not found. The job looks for it again a few times (by its Bilag file, when it
+ * has one), but never creates it again: after that a person decides.
+ */
+function markUnknown(delivery, lastError = delivery.lastError || INTERRUPTED) {
+  const lookAgain = Boolean(delivery.externalFileId) && delivery.attempts < MAX_AUTOMATIC_ATTEMPTS;
+  return settle(delivery, { status: "unknown", lastError, nextAttemptAt: lookAgain ? new Date(Date.now() + delivery.attempts * 5 * 60_000) : null });
+}
+
 /**
  * "retry" when it may work later, "failed" when someone has to act, "unknown" (Dinero) when the voucher may exist.
  * e-conomic: an unknown outcome is "retry", because the next attempt looks the voucher up (or checks the step) first.
- * Dinero: a refused token (401) means nothing was created, so it is "retry" too: with a new token, or, when the
- * connection is broken, after the merchant connects again (the job only sends over active connections).
+ * Dinero: an error of StarPay's own while creating may have come after Dinero made the voucher, so it is "unknown".
+ * A refused token (401) means nothing was created, so it is "retry": with a new token, or, when the connection is
+ * broken, after the merchant connects again (the job only sends over active connections).
  */
 async function markNotSent(delivery, error) {
   const known = error instanceof ProviderError;
-  const kind = known ? error.kind : delivery.provider === "dinero" ? "unknown" : "temporary";
-  const lastError = known || error instanceof ApiError ? error.message : "Unexpected error.";
-  if (kind === "unknown") return settle(delivery, { status: "unknown", nextAttemptAt: null, lastError });
+  const kind = known ? error.kind : delivery.provider === "dinero" && delivery.stage === "create" ? "unknown" : "temporary";
+  const lastError = messageOf(error);
+  if (kind === "unknown") return markUnknown(delivery, lastError);
   const nothingCreated = kind === "temporary" || (kind === "auth" && delivery.provider === "dinero");
   const again = nothingCreated && delivery.attempts < MAX_AUTOMATIC_ATTEMPTS;
   return settle(delivery, {
@@ -302,11 +334,12 @@ async function markNotSent(delivery, error) {
   });
 }
 
-// ---------------------------------------------------------------- e-conomic
+// ---------------------------------------------------------------- the steps
 
 /** Moves to the next step of the delivery's booking mode, or finishes. */
 async function advance(delivery, values) {
-  const stages = economic.STAGES[delivery.bookingMode] ?? economic.STAGES.draft;
+  const { STAGES } = adapterOf(delivery.provider);
+  const stages = STAGES[delivery.bookingMode] ?? STAGES.draft;
   const next = stages[stages.indexOf(delivery.stage) + 1] ?? "done";
   if (next === "done") {
     const sent = await markSent(delivery, { voucherNumber: delivery.voucherNumber, externalId: delivery.externalId, ...values });
@@ -353,8 +386,90 @@ async function attemptEconomic(token, delivery, { lookup = false, rebuilt = null
   }
 }
 
+const dineroCheck = (delivery) =>
+  new ApiError(
+    409,
+    `StarPay cannot tell whether an earlier attempt reached Dinero. Look for ${delivery.zReportId && delivery.kind !== "reversal" ? "the Z-report" : "the voucher"} in Dinero first.`,
+    [{ code: "DINERO_CHECK" }]
+  );
+
+/**
+ * Dinero: carries a claimed delivery on from the step where it stands. `mayCreate` false: an earlier attempt may have
+ * created the voucher, so it is only looked for (by its Bilag file) and, when not found, left "unknown". `lookup`: look
+ * first anyway (a retry). `rebuilt` is a new request, made after something was corrected: it starts again with a new
+ * Bilag.
+ */
+async function attemptDinero(token, delivery, { lookup = false, mayCreate = true, rebuilt = null } = {}) {
+  let current = delivery;
+  try {
+    if (rebuilt) {
+      current = await saveHeld(current, {
+        ...rebuilt,
+        stage: dinero.FIRST_STAGE,
+        externalFileId: null,
+        attachedAt: null,
+        attachmentSha256: null,
+        externalId: null,
+        voucherNumber: null,
+        verification: null,
+      });
+    }
+    if (current.stage === "done") {
+      // Not sent, yet past the last step: a row from before the steps. Without a Bilag file it cannot be looked up.
+      current = await saveHeld(current, { stage: "create" });
+    }
+    if (current.stage === "attach") {
+      const attachment = await dinero.attach(token, current, { bilag: () => renderDeliveryBilag(current) });
+      current = await advance(current, attachment);
+    }
+    if (current.stage === "create") {
+      let made = null;
+      if (!mayCreate) {
+        made = await dinero.lookup(token, current);
+        if (!made) {
+          await markUnknown(current);
+          throw dineroCheck(current);
+        }
+      } else if (lookup) {
+        // Known not to exist (or a person said so): a look first costs little, and a failed look changes nothing.
+        made = await dinero.lookup(token, current).catch(() => null);
+      }
+      if (!made) {
+        try {
+          made = await dinero.create(token, current);
+        } catch (error) {
+          if (!(error instanceof ProviderError) || error.kind !== "unknown") throw error;
+          // The answer got lost: the Bilag file tells whether the voucher was made.
+          made = await dinero.lookup(token, current).catch(() => null);
+          if (!made) throw error;
+        }
+        // Made, but the answer did not say which voucher (201 without a body): the file does.
+        if (!made.guid) made = (await dinero.lookup(token, current).catch(() => null)) ?? made;
+      }
+      current = await advance(current, { externalId: made.guid, voucherNumber: made.voucherNumber, ...(made.booked ? { bookedAt: new Date() } : {}) });
+    }
+    while (current.stage !== "done") {
+      const done = await dinero[current.stage](token, current);
+      current = await advance(current, done);
+    }
+    return current;
+  } catch (error) {
+    if (error instanceof ApiError && error.errors?.[0]?.code === "DINERO_CHECK") throw error; // settled already
+    if (error instanceof ProviderError && error.code === "PERIOD_CLOSED") {
+      // Dinero refused the day (a closed accounting year): a person chooses another day; the voucher is made again.
+      const blocked = { reason: "year_closed", date: current.entryDate, suggestedDate: null };
+      await settle(current, { status: "blocked", nextAttemptAt: null, lastError: error.message, payload: { ...current.payload, blocked } });
+      throw periodClosed(current.entryDate, blocked, "dinero");
+    }
+    // Still not known whether the voucher exists: it stays "unknown", whatever went wrong while looking.
+    if (current.stage === "create" && !mayCreate) await markUnknown(current);
+    else await markNotSent(current, error);
+    throw error;
+  }
+}
+
 /** Why a source cannot be sent, as the portal shows it. Problems go along for the details. */
-function assertPreparable(problems, source) {
+function assertPreparable(problems, source, provider) {
   if (!problems.length) return;
   const has = (code) => problems.some((p) => p.code === code);
   const z = source.type === "z_report";
@@ -362,9 +477,9 @@ function assertPreparable(problems, source) {
   if (has("facts_mismatch")) throw new ApiError(409, "The receipts on this Z-report do not add up to its totals, so it was not sent. Contact StarPay support.", problems);
   if (has("unbalanced")) throw new ApiError(409, "Sales and payments on this Z-report do not add up, so it was not sent. Contact StarPay support.", problems);
   if (has("vat_difference") && problems.every((p) => p.code === "vat_difference")) {
-    throw new ApiError(409, "The VAT e-conomic would calculate differs from the VAT on the receipts by a few øre. Choose an account for VAT rounding differences first.", problems);
+    throw new ApiError(409, `The VAT ${label(provider)} would calculate differs from the VAT on the receipts by a few øre. Choose an account for VAT rounding differences first.`, problems);
   }
-  throw new ApiError(409, `Choose e-conomic accounts for everything on ${z ? "this Z-report" : "this day"} first.`, problems);
+  throw new ApiError(409, `Choose ${label(provider)} accounts for everything on ${z ? "this Z-report" : "this day"} first.`, problems);
 }
 
 const CLOSED = {
@@ -372,8 +487,8 @@ const CLOSED = {
   year_closed: "has closed the accounting year of",
   period_barred: "has locked the accounting period of",
 };
-const periodClosed = (date, period) =>
-  new ApiError(409, `e-conomic ${CLOSED[period.reason] ?? CLOSED.no_year} ${date}. Choose an open date to book it on.`, [
+const periodClosed = (date, period, provider) =>
+  new ApiError(409, `${label(provider)} ${CLOSED[period.reason] ?? CLOSED.no_year} ${date}. Choose an open date to book it on.`, [
     { code: "PERIOD_CLOSED", reason: period.reason, date, suggestedDate: period.suggestedDate ?? null },
   ]);
 
@@ -381,32 +496,35 @@ const periodClosed = (date, period) =>
  * Builds the request for a source, or explains what has to be fixed first. Nothing is stored or sent.
  * `lines` (a reversal) replaces the lines from the facts; `entryDate` books on another day than the sales (closed period).
  */
-async function prepareEconomic(token, connection, source, { kind = "original", revision = 0, entryDate = null, lines = null, originalDate = null } = {}) {
+async function prepareVoucher(provider, token, connection, source, { kind = "original", revision = 0, entryDate = null, lines = null, originalDate = null } = {}) {
   let voucherLines = lines;
   let salesDate = originalDate;
   if (!voucherLines) {
     const facts = await loadFacts(source, connection);
-    const ledger = buildLedger(facts, connection.mapping);
-    assertPreparable(ledger.problems, source);
+    const ledger = ledgerFor(provider, facts, connection.mapping);
+    assertPreparable(ledger.problems, source, provider);
     voucherLines = ledger.lines;
     salesDate = originalDateOf(facts);
   }
-  const journalNumber = connection.mapping?.journalNumber;
-  if (!journalNumber) throw new ApiError(409, "Choose an e-conomic journal first.", [{ code: "journal" }]);
+  const journalNumber = provider === "economic" ? connection.mapping?.journalNumber : null;
+  if (provider === "economic" && !journalNumber) throw new ApiError(409, "Choose an e-conomic journal first.", [{ code: "journal" }]);
   const date = entryDate ?? salesDate;
   if (entryDate && entryDate < salesDate) throw new ApiError(400, `Choose a date on or after ${salesDate}, the day of the sales.`);
-  const period = await economic.periodCheck(token, date);
-  if (!period.open) throw periodClosed(date, period);
+  const period = await adapterOf(provider).periodCheck(token, date, connection);
+  if (!period.open) throw periodClosed(date, period, provider);
   const reference = referenceFor(source, kind, revision);
   const voucherLabel = `${labelFor(source)}${date !== salesDate ? ` (salg ${salesDate})` : ""}`;
   return {
     journalNumber,
     reference,
     lines: voucherLines,
-    accountingYear: period.year,
+    accountingYear: period.year ?? null,
     entryDate: date,
     originalDate: date !== salesDate ? salesDate : null,
-    payload: buildPayload({ lines: voucherLines, date, year: period.year, journalNumber, label: voucherLabel, reference }),
+    payload:
+      provider === "economic"
+        ? buildPayload({ lines: voucherLines, date, year: period.year, journalNumber, label: voucherLabel, reference })
+        : buildDineroPayload({ lines: voucherLines, date, label: voucherLabel, reference }),
   };
 }
 
@@ -428,29 +546,56 @@ const currentDelivery = async (merchantId, provider, agreementNumber, source) =>
   )[0] ?? null;
 
 /**
- * e-conomic: sends a source now, or carries an earlier attempt on. `entryDate`: book on this (open) day because the
- * day of the sales is in a closed period.
+ * Sends a source now, or carries an earlier attempt on. `entryDate`: book on this (open) day because the day of the
+ * sales is in a closed period. Dinero, `confirmUnknown`: a person has looked in Dinero and an earlier attempt whose
+ * outcome is unknown is not there, so the voucher may be created.
  */
-async function sendSource(merchantId, provider, source, actorUserId, { entryDate = null } = {}) {
+async function sendSource(merchantId, provider, source, actorUserId, { entryDate = null, confirmUnknown = false } = {}) {
+  const adapter = adapterOf(provider);
   return withConnection(merchantId, provider, async (token, connection) => {
     const existing = await currentDelivery(merchantId, provider, connection.agreementNumber, source);
     const name = source.type === "z_report" ? "This Z-report" : "This day";
     if (existing?.status === "sent") throw new ApiError(409, `${name} has already been sent to ${label(provider)}.`);
     if (existing?.status === "sending" && existing.claimedAt > staleClaim()) throw alreadySending();
-    const rebuildable = !existing || !prepared(existing) || (existing.stage === "create" && existing.status === "failed");
+    // Dinero: an earlier attempt may have created the voucher.
+    const uncertain = provider === "dinero" && ["unknown", "sending"].includes(existing?.status) && ["create", "done"].includes(existing.stage);
+    // Sent before StarPay kept the lines (and the Bilag): built again when it is known that nothing exists in Dinero.
+    const legacy = provider === "dinero" && existing && prepared(existing) && !Array.isArray(existing.lines) && (!uncertain || confirmUnknown);
+    const rebuildable =
+      !existing || !prepared(existing) || existing.status === "blocked" || legacy || (existing.status === "failed" && adapter.BEFORE_CREATE.includes(existing.stage));
     if (existing?.status === "blocked" && !entryDate) {
-      throw new ApiError(409, "The period of these sales is closed in e-conomic. Choose an open date to book it on.", [{ code: "PERIOD_CLOSED", ...(existing.payload?.blocked || {}) }]);
+      throw new ApiError(409, `The period of these sales is closed in ${label(provider)}. Choose an open date to book it on.`, [
+        { code: "PERIOD_CLOSED", ...(existing.payload?.blocked || {}) },
+      ]);
     }
-    if (entryDate && !rebuildable) throw new ApiError(409, `${name} is already on its way to e-conomic.`);
+    if (entryDate && !rebuildable) throw new ApiError(409, `${name} is already on its way to ${label(provider)}.`);
 
     const settings = settingsOf(connection);
     const revision = existing ? existing.revision : await nextRevision(merchantId, provider, connection.agreementNumber, source);
     const kind = existing ? existing.kind : revision > 0 ? "correction" : "original";
     // Outcome unknown, or a later step failed: carry on with exactly the same voucher. Nothing created yet: build it again.
-    const request = rebuildable ? await prepareEconomic(token, connection, source, { kind, revision, entryDate }) : null;
+    const request = rebuildable ? await prepareVoucher(provider, token, connection, source, { kind, revision, entryDate }) : null;
     if (existing) {
       const claimed = await claimAgain(existing, actorUserId ?? existing.sentBy);
       if (!claimed) throw alreadySending();
+      if (provider === "dinero") {
+        if (request && existing.status === "blocked" && existing.externalId) {
+          // Dinero made the draft, then refused to book it on that day: the draft goes, and the voucher is made again.
+          const deleted = await dinero.deleteDraft(token, claimed).catch(async (error) => {
+            await settle(claimed, { status: "blocked" });
+            throw error;
+          });
+          if (!deleted) {
+            await settle(claimed, { status: "blocked" });
+            throw new ApiError(409, "The voucher has been booked in Dinero meanwhile. Reverse it instead.", [{ code: "ALREADY_BOOKED" }]);
+          }
+        }
+        return attemptDinero(token, claimed, {
+          lookup: prepared(existing),
+          mayCreate: !uncertain || confirmUnknown,
+          rebuilt: request ? { ...request, bookingMode: settings.bookingMode } : null,
+        });
+      }
       let current = claimed;
       if (request) current = await saveHeld(current, { stage: "create", bookingMode: settings.bookingMode });
       // A refused booking is remembered by e-conomic under its key for an hour: trying again needs a new key.
@@ -467,7 +612,7 @@ async function sendSource(merchantId, provider, source, actorUserId, { entryDate
         kind,
         revision,
         status: "sending",
-        stage: "create",
+        stage: adapter.FIRST_STAGE,
         bookingMode: settings.bookingMode,
         ...request,
         idempotencyKey: crypto.randomUUID(),
@@ -477,81 +622,13 @@ async function sendSource(merchantId, provider, source, actorUserId, { entryDate
       .onConflictDoNothing()
       .returning();
     if (!created) throw alreadySending();
-    return attemptEconomic(token, created);
+    return provider === "dinero" ? attemptDinero(token, created) : attemptEconomic(token, created);
   }).catch((error) => {
     throw toApiError(error, provider);
   });
 }
 
 const result = (x) => ({ status: x.status, stage: x.stage, voucherNumber: x.voucherNumber, journalNumber: x.journalNumber, bookedAt: x.bookedAt ?? null });
-
-// ---------------------------------------------------------------- Dinero (unchanged until plan 2)
-
-/**
- * Dinero: one attempt for a claimed delivery. It is only ever called when no earlier attempt can have created the
- * voucher, or after a person has checked Dinero. A crash after the create leaves the claim behind, and the job
- * turns that into "unknown" rather than trying again.
- */
-async function attemptDinero(token, delivery, { rebuilt = null } = {}) {
-  let current = delivery;
-  if (rebuilt) {
-    const [updated] = await db.update(d).set(rebuilt).where(heldBy(delivery)).returning();
-    if (!updated) throw alreadySending();
-    current = updated;
-  }
-  let created;
-  try {
-    created = await createManualVoucher(token, current.agreementNumber, current.payload);
-  } catch (error) {
-    await markNotSent(current, error);
-    throw error;
-  }
-  return markSent(current, { voucherNumber: created.voucherNumber, externalId: created.guid });
-}
-
-const attempt = (token, delivery, options) => (delivery.provider === "dinero" ? attemptDinero(token, delivery, options) : attemptEconomic(token, delivery, options));
-
-/** Dinero: builds the request for a report, or explains what has to be fixed first. Nothing is stored or sent. */
-async function prepareDinero(source, connection) {
-  const { lines, problems } = buildLines(source.zReport, connection.mapping, { requireJournal: false });
-  if (problems.some((p) => p.code === "empty")) throw new ApiError(409, "This Z-report has no sales to book.");
-  if (problems.some((p) => p.code === "unbalanced")) {
-    throw new ApiError(409, "Sales and payments on this Z-report do not add up, so it was not sent. Contact StarPay support.");
-  }
-  if (problems.length) throw new ApiError(409, `Choose ${label("dinero")} accounts for everything on this Z-report first.`, problems);
-  const { date } = (await salePeriods([source.zReport])).get(source.zReport.id);
-  const reference = referenceFor(source);
-  return { journalNumber: null, reference, payload: buildDineroPayload({ lines, date, label: labelFor(source), reference }) };
-}
-
-async function sendDinero(merchantId, source, actorUserId, { confirmUnknown }) {
-  const provider = "dinero";
-  const sent = await withConnection(merchantId, provider, async (token, connection) => {
-    const existing = await currentDelivery(merchantId, provider, connection.agreementNumber, source);
-    if (existing?.status === "sent") throw new ApiError(409, `This Z-report has already been sent to ${label(provider)}.`);
-    if (existing?.status === "sending" && existing.claimedAt > staleClaim()) throw alreadySending();
-    if (["unknown", "sending"].includes(existing?.status) && !confirmUnknown) {
-      throw new ApiError(409, "StarPay cannot tell whether an earlier attempt reached Dinero. Look for the Z-report in Dinero first.", [{ code: "DINERO_CHECK" }]);
-    }
-    // Build it again with the current choices.
-    const request = await prepareDinero(source, connection);
-    if (existing) {
-      const claimed = await claimAgain(existing, actorUserId);
-      if (!claimed) throw alreadySending();
-      return attemptDinero(token, claimed, { rebuilt: request });
-    }
-    const [created] = await db
-      .insert(d)
-      .values({ merchantId, provider, agreementNumber: connection.agreementNumber, ...sourceColumns(source), status: "sending", stage: "create", ...request, idempotencyKey: crypto.randomUUID(), sentBy: actorUserId })
-      .onConflictDoNothing()
-      .returning();
-    if (!created) throw alreadySending();
-    return attemptDinero(token, created);
-  }).catch((error) => {
-    throw toApiError(error, provider);
-  });
-  return result(sent);
-}
 
 // ---------------------------------------------------------------- what people do
 
@@ -561,25 +638,18 @@ async function sendDinero(merchantId, source, actorUserId, { confirmUnknown }) {
  */
 export async function sendZReport(merchantId, provider, zReportId, actorUserId, { confirmUnknown = false } = {}) {
   const source = await loadZSource(merchantId, zReportId);
-  if (provider === "dinero") return sendDinero(merchantId, source, actorUserId, { confirmUnknown });
-  return result(await sendSource(merchantId, provider, source, actorUserId));
+  return result(await sendSource(merchantId, provider, source, actorUserId, { confirmUnknown }));
 }
 
 /** Sends one day of stock adjustments now. */
-export async function sendInventoryDay(merchantId, provider, day, actorUserId) {
-  assertEconomic(provider);
-  return result(await sendSource(merchantId, provider, inventorySource(merchantId, day), actorUserId));
+export async function sendInventoryDay(merchantId, provider, day, actorUserId, { confirmUnknown = false } = {}) {
+  return result(await sendSource(merchantId, provider, inventorySource(merchantId, day), actorUserId, { confirmUnknown }));
 }
 
 /** Books a source whose sales date is in a closed period on another, open day. */
 export async function resolveClosedPeriod(merchantId, provider, { zReportId = null, day = null }, actorUserId, entryDate) {
-  assertEconomic(provider);
   const source = zReportId ? await loadZSource(merchantId, zReportId) : inventorySource(merchantId, day);
   return result(await sendSource(merchantId, provider, source, actorUserId, { entryDate }));
-}
-
-function assertEconomic(provider) {
-  if (provider !== "economic") throw new ApiError(404, "Not available for this bookkeeping system yet.");
 }
 
 /** A delivery of this merchant in these books, for a correction. */
@@ -592,11 +662,13 @@ async function deliveryFor(merchantId, provider, deliveryId, connection) {
 
 /**
  * Cancels a booked voucher with a reversal: a new voucher with the same accounts and VAT codes and opposite amounts, on
- * the original date when its period is still open, otherwise on the first open day. When the reversal is done, the
- * source can be sent again as a correction.
+ * the original date when its period is still open, otherwise on the first open day, with a Bilag of its own. When the
+ * reversal is done, the source can be sent again as a correction. (Dinero could offset a booked voucher by itself when
+ * it is deleted; StarPay does not use that, so the date and the Bilag of the reversal are its own.)
+ * Dinero, `confirmUnknown`: as for sending, when an earlier reversal may have arrived.
  */
-export async function reverseDelivery(merchantId, provider, deliveryId, actorUserId, reason) {
-  assertEconomic(provider);
+export async function reverseDelivery(merchantId, provider, deliveryId, actorUserId, reason, { confirmUnknown = false } = {}) {
+  const adapter = adapterOf(provider);
   const reversal = await withConnection(merchantId, provider, async (token, connection) => {
     const original = await deliveryFor(merchantId, provider, deliveryId, connection);
     if (original.kind === "reversal") throw new ApiError(409, "A reversal cannot be reversed.");
@@ -606,22 +678,32 @@ export async function reverseDelivery(merchantId, provider, deliveryId, actorUse
     if (earlier) {
       // An earlier reversal did not finish: carry it on.
       if (earlier.status === "sent") throw new ApiError(409, "This voucher has been reversed already.");
+      if (earlier.status === "sending" && earlier.claimedAt > staleClaim()) throw alreadySending();
       const claimed = await claimAgain(earlier, actorUserId);
       if (!claimed) throw alreadySending();
+      if (provider === "dinero") {
+        const uncertain = ["unknown", "sending"].includes(earlier.status) && earlier.stage === "create";
+        return attemptDinero(token, claimed, { lookup: true, mayCreate: !uncertain || confirmUnknown });
+      }
       return attemptEconomic(token, claimed, { lookup: prepared(earlier) && claimed.stage === "create" });
     }
-    const { state } = await economic.bookingState(token, original);
+    const { state, voucherNumber } = await adapter.bookingState(token, original);
     if (state === "draft") {
-      throw new ApiError(409, "This voucher is still a draft in e-conomic. Delete the draft and send it again instead of reversing it.", [{ code: "STILL_DRAFT" }]);
+      throw new ApiError(409, `This voucher is still a draft in ${label(provider)}. Delete the draft and send it again instead of reversing it.`, [{ code: "STILL_DRAFT" }]);
     }
-    if (state === "missing") throw new ApiError(409, "StarPay cannot find this voucher in e-conomic.", [{ code: "NOT_FOUND" }]);
+    if (state === "missing") throw new ApiError(409, `StarPay cannot find this voucher in ${label(provider)}.`, [{ code: "NOT_FOUND" }]);
+    // Dinero numbers a voucher when it is booked, which the accountant may have done after StarPay sent it.
+    if (voucherNumber && voucherNumber !== original.voucherNumber) {
+      await db.update(d).set({ voucherNumber }).where(eq(d.id, original.id));
+      original.voucherNumber = voucherNumber;
+    }
 
     const source = await sourceOfDelivery(original);
-    const originalDate = original.entryDate ?? original.payload?.entries?.financeVouchers?.[0]?.date;
-    const period = await economic.periodCheck(token, originalDate);
+    const originalDate = original.entryDate ?? original.payload?.entries?.financeVouchers?.[0]?.date ?? original.payload?.VoucherDate;
+    const period = await adapter.periodCheck(token, originalDate, connection);
     const entryDate = period.open ? originalDate : period.suggestedDate;
-    if (!entryDate) throw periodClosed(originalDate, period);
-    const request = await prepareEconomic(token, connection, source, {
+    if (!entryDate) throw periodClosed(originalDate, period, provider);
+    const request = await prepareVoucher(provider, token, connection, source, {
       kind: "reversal",
       revision: original.revision,
       entryDate,
@@ -640,7 +722,7 @@ export async function reverseDelivery(merchantId, provider, deliveryId, actorUse
         reversesDeliveryId: original.id,
         correctionReason: reason,
         status: "sending",
-        stage: "create",
+        stage: adapter.FIRST_STAGE,
         bookingMode: settingsOf(connection).bookingMode,
         ...request,
         idempotencyKey: crypto.randomUUID(),
@@ -658,7 +740,7 @@ export async function reverseDelivery(merchantId, provider, deliveryId, actorUse
       action: "reverse",
       newValues: { provider: label(provider), reference: original.reference, voucherNumber: original.voucherNumber, reason },
     });
-    return attemptEconomic(token, created);
+    return provider === "dinero" ? attemptDinero(token, created) : attemptEconomic(token, created);
   }).catch((error) => {
     throw toApiError(error, provider);
   });
@@ -666,19 +748,19 @@ export async function reverseDelivery(merchantId, provider, deliveryId, actorUse
 }
 
 /**
- * A voucher that is still a draft in e-conomic: deletes the draft, then sends the source again with today's accounts
- * (as a correction). Refused when the accountant booked it meanwhile: then it has to be reversed.
+ * A voucher that is still a draft in the bookkeeping system: deletes the draft, then sends the source again with
+ * today's accounts (as a correction). Refused when the accountant booked it meanwhile: then it has to be reversed.
  */
 export async function deleteDraftAndResend(merchantId, provider, deliveryId, actorUserId, reason) {
-  assertEconomic(provider);
+  const adapter = adapterOf(provider);
   const source = await withConnection(merchantId, provider, async (token, connection) => {
     const original = await deliveryFor(merchantId, provider, deliveryId, connection);
     if (original.kind === "reversal" || original.supersededAt) throw new ApiError(409, "This voucher cannot be deleted from StarPay.");
-    if (!["sent", "failed"].includes(original.status) || !Number.isInteger(original.voucherNumber)) {
-      throw new ApiError(409, "There is no draft in e-conomic to delete for this voucher.");
+    if (!["sent", "failed"].includes(original.status) || !adapter.hasVoucher(original)) {
+      throw new ApiError(409, `There is no draft in ${label(provider)} to delete for this voucher.`);
     }
-    if (!(await economic.deleteDraft(token, original))) {
-      throw new ApiError(409, "The voucher has been booked in e-conomic meanwhile. Reverse it instead.", [{ code: "ALREADY_BOOKED" }]);
+    if (!(await adapter.deleteDraft(token, original))) {
+      throw new ApiError(409, `The voucher has been booked in ${label(provider)} meanwhile. Reverse it instead.`, [{ code: "ALREADY_BOOKED" }]);
     }
     const [gone] = await db
       .update(d)
@@ -708,10 +790,10 @@ export async function deleteDraftAndResend(merchantId, provider, deliveryId, act
 }
 
 /**
- * Dinero: a person found the voucher of an uncertain delivery in Dinero, so the report counts as sent.
- * Nothing is sent to Dinero.
+ * Dinero: a person found the voucher of an uncertain delivery in Dinero, so it counts as sent (a reversal then replaces
+ * the voucher it reverses). Nothing is sent to Dinero.
  */
-export async function confirmSent(merchantId, provider, zReportId, actorUserId) {
+async function confirmUncertain(merchantId, provider, actorUserId, which, refusal) {
   const connection = await loadConnection(merchantId);
   if (connection?.provider !== provider) throw new ApiError(409, `Connect ${label(provider)} first.`);
   const [confirmed] = await db
@@ -720,29 +802,38 @@ export async function confirmSent(merchantId, provider, zReportId, actorUserId) 
     .where(
       and(
         eq(d.merchantId, merchantId),
-        eq(d.zReportId, zReportId),
         eq(d.provider, provider),
         eq(d.agreementNumber, connection.agreementNumber),
-        inForce,
+        which,
         sql`(${d.status} = 'unknown' OR (${d.status} = 'sending' AND ${d.claimedAt} < ${staleClaim()}))`
       )
     )
     .returning();
-  if (!confirmed) throw new ApiError(409, "Only a Z-report whose arrival in Dinero is uncertain can be marked as sent.");
+  if (!confirmed) throw new ApiError(409, refusal);
+  if (confirmed.kind === "reversal") {
+    await db.update(d).set({ supersededAt: new Date() }).where(and(eq(d.id, confirmed.reversesDeliveryId), isNull(d.supersededAt)));
+  }
   await recordConfigAudit(db, {
     merchantId,
     actorUserId,
     entityType: "accounting_delivery",
-    entityId: zReportId,
+    entityId: auditEntity(confirmed),
     action: "confirm",
     newValues: { provider: label(provider), reference: confirmed.reference },
   });
   return { status: confirmed.status, voucherNumber: confirmed.voucherNumber, journalNumber: confirmed.journalNumber };
 }
 
+/** The Z-report's voucher in force. */
+export const confirmSent = (merchantId, provider, zReportId, actorUserId) =>
+  confirmUncertain(merchantId, provider, actorUserId, and(eq(d.zReportId, zReportId), inForce), "Only a Z-report whose arrival in Dinero is uncertain can be marked as sent.");
+
+/** Any delivery: a day of stock adjustments, or a reversal. */
+export const confirmDelivery = (merchantId, provider, deliveryId, actorUserId) =>
+  confirmUncertain(merchantId, provider, actorUserId, eq(d.id, deliveryId), "Only a voucher whose arrival in Dinero is uncertain can be marked as sent.");
+
 /** The Bilag of a source (as attached, or a preview of today's lines) or of one delivery. */
 export async function bilagFor(merchantId, provider, { zReportId = null, day = null, deliveryId = null }) {
-  assertEconomic(provider);
   const connection = await loadConnection(merchantId);
   if (deliveryId) {
     const [row] = await db.select().from(d).where(and(eq(d.id, deliveryId), eq(d.merchantId, merchantId), eq(d.provider, provider))).limit(1);
@@ -753,7 +844,7 @@ export async function bilagFor(merchantId, provider, { zReportId = null, day = n
   const current = connection?.provider === provider ? await currentDelivery(merchantId, provider, connection.agreementNumber, source) : null;
   if (current && prepared(current)) return { ...(await renderDeliveryBilag(current)), filename: `${current.reference}.pdf` };
   const facts = await loadFacts(source, connection?.provider === provider ? connection : null);
-  const { lines } = buildLedger(facts, connection?.provider === provider ? connection.mapping : null);
+  const { lines } = ledgerFor(provider, facts, connection?.provider === provider ? connection.mapping : null);
   return { ...(await renderPreviewBilag(source, connection, lines, facts)), filename: `${referenceFor(source)}-preview.pdf` };
 }
 
@@ -774,7 +865,7 @@ async function notifyNotSent(delivery, title, attempts, status) {
         ? `${title} was not booked: the period is closed in ${where}`
         : `${title} was not sent to ${where}`,
     body: unknown
-      ? "Open Taxes & accounts. Look for the Z-report in Dinero, then mark it as sent or send it again."
+      ? `Open Taxes & accounts. Look for ${delivery.zReportId && delivery.kind !== "reversal" ? "the Z-report" : "the voucher"} in Dinero, then mark it as sent or send it again.`
       : blocked
         ? "Open Taxes & accounts and choose an open date to book it on."
         : needsAccounts
@@ -795,7 +886,16 @@ async function notifyNotSent(delivery, title, attempts, status) {
 
 const titleOf = (delivery, zNumber) => (delivery.zReportId ? `Z-report ${zNumber}` : `Stock adjustments of ${delivery.sourceKey}`);
 
-/** Background job: finishes vouchers someone (or the automatic sending) started. */
+/**
+ * Dinero: an interrupted attempt can carry on by itself unless it stopped while creating the voucher with no Bilag file
+ * to look it up by (or before the steps existed).
+ */
+const resumable = (delivery) => delivery.stage !== "done" && (delivery.stage !== "create" || Boolean(delivery.externalFileId));
+
+/**
+ * Background job: finishes vouchers someone (or the automatic sending) started, and looks again for Dinero vouchers
+ * whose outcome is unknown.
+ */
 export async function retryDueDeliveries() {
   const summary = { checked: 0, sent: 0, failed: 0 };
   const providers = Object.keys(PROVIDERS).filter(isConfigured);
@@ -817,7 +917,9 @@ export async function retryDueDeliveries() {
     .where(
       and(
         inArray(d.provider, providers),
-        sql`((${d.status} = 'retry' AND ${d.nextAttemptAt} <= NOW()) OR (${d.status} = 'sending' AND ${d.claimedAt} < ${staleClaim()}))`
+        sql`((${d.status} = 'retry' AND ${d.nextAttemptAt} <= NOW())
+          OR (${d.status} = 'sending' AND ${d.claimedAt} < ${staleClaim()})
+          OR (${d.status} = 'unknown' AND ${d.externalFileId} IS NOT NULL AND ${d.nextAttemptAt} <= NOW()))`
       )
     )
     .orderBy(d.claimedAt)
@@ -828,11 +930,11 @@ export async function retryDueDeliveries() {
     // No answer at all: the rest would only wait for the same timeout and hold up the other jobs.
     if (unreachable.has(delivery.provider)) continue;
     summary.checked++;
-    if (delivery.provider === "dinero" && delivery.status === "sending") {
-      // Interrupted half-way: the voucher may exist, and Dinero cannot be searched, so a person has to look.
+    if (delivery.provider === "dinero" && delivery.status === "sending" && !resumable(delivery)) {
+      // Interrupted while creating, with nothing to look the voucher up by: it may exist, so a person has to look.
       const [unsure] = await db
         .update(d)
-        .set({ status: "unknown", nextAttemptAt: null, lastError: "The sending was interrupted, so StarPay cannot tell whether the voucher was created." })
+        .set({ status: "unknown", nextAttemptAt: null, lastError: INTERRUPTED })
         .where(and(eq(d.id, delivery.id), eq(d.status, "sending"), eq(d.attempts, delivery.attempts), sql`${d.claimedAt} < ${staleClaim()}`))
         .returning();
       if (unsure) {
@@ -846,14 +948,21 @@ export async function retryDueDeliveries() {
         if (connection.agreementNumber !== delivery.agreementNumber) return;
         const claimed = await claimAgain(delivery);
         if (!claimed) return;
-        await attempt(token, claimed, { lookup: claimed.stage === "create" });
+        if (claimed.provider === "dinero") {
+          // Created only when it is known not to exist (a failure before Dinero could make it); otherwise looked for.
+          await attemptDinero(token, claimed, { lookup: true, mayCreate: delivery.stage !== "create" || delivery.status === "retry" });
+        } else {
+          await attemptEconomic(token, claimed, { lookup: claimed.stage === "create" });
+        }
         summary.sent++;
       });
     } catch (error) {
       summary.failed++;
       log("warn", `Sending a voucher to ${label(delivery.provider)} failed`, { merchantId: delivery.merchantId, delivery: delivery.id, error: error?.message });
       const [now] = await db.select({ status: d.status, attempts: d.attempts }).from(d).where(eq(d.id, delivery.id));
-      if (now?.status === "failed" || now?.status === "unknown") await notifyNotSent(delivery, titleOf(delivery, zNumber), now.attempts, now.status);
+      // Told once when it becomes unknown, not after every further look.
+      const tell = ["failed", "blocked"].includes(now?.status) || (now?.status === "unknown" && delivery.status !== "unknown");
+      if (tell) await notifyNotSent(delivery, titleOf(delivery, zNumber), now.attempts, now.status);
       if (error instanceof ProviderError && error.kind === "temporary" && !error.status) unreachable.add(delivery.provider);
     }
   }
@@ -895,7 +1004,7 @@ async function recordNotPrepared(merchantId, provider, source, error) {
         kind,
         revision,
         status,
-        stage: "create",
+        stage: adapterOf(provider).FIRST_STAGE,
         bookingMode: settingsOf(connection).bookingMode,
         reference: referenceFor(source, kind, revision),
         journalNumber: connection.mapping?.journalNumber ?? null,
@@ -911,8 +1020,8 @@ async function recordNotPrepared(merchantId, provider, source, error) {
   if (row) await notifyNotSent(row, sourceTitle(source), row.attempts, status);
 }
 
-/** Providers whose vouchers the background job sends by itself. Dinero joins in plan 2. */
-const AUTO_PROVIDERS = ["economic"];
+/** Providers whose vouchers the background job sends by itself. */
+const AUTO_PROVIDERS = ["economic", "dinero"];
 
 /**
  * Background job: sends new Z-reports (and, with stock bookkeeping, days of stock adjustments) of merchants who turned
@@ -931,7 +1040,7 @@ export async function autoSendNew() {
      AND c.mapping IS NOT NULL AND (c.settings->>'autoSend') = 'true' AND z.created_at >= (c.settings->>'autoSendFrom')::timestamptz
     LEFT JOIN accounting_deliveries d ON d.z_report_id = z.id AND d.provider = c.provider AND d.agreement_number = c.agreement_number
      AND d.kind <> 'reversal' AND d.superseded_at IS NULL
-    WHERE (d.id IS NULL OR (d.status = 'failed' AND d.stage = 'create' AND d.payload ? 'problems' AND d.claimed_at < c.updated_at))
+    WHERE (d.id IS NULL OR (d.status = 'failed' AND d.payload ? 'problems' AND d.claimed_at < c.updated_at))
       AND NOT EXISTS (SELECT 1 FROM accounting_deliveries x WHERE x.z_report_id = z.id AND x.provider = c.provider
                       AND x.agreement_number = c.agreement_number AND x.superseded_at IS NOT NULL)
     ORDER BY z.created_at
@@ -974,7 +1083,7 @@ export async function autoSendNew() {
       const row = connection?.provider === item.provider ? await currentDelivery(item.merchantId, item.provider, connection.agreementNumber, source) : null;
       if (row && prepared(row)) {
         // It got as far as a request: the retries (or a person) take it from here.
-        if (row.status === "failed" || row.status === "unknown") await notifyNotSent(row, sourceTitle(source), row.attempts, row.status);
+        if (["failed", "unknown", "blocked"].includes(row.status)) await notifyNotSent(row, sourceTitle(source), row.attempts, row.status);
         continue;
       }
       // Stopped before a request. Keep the reason, so the report does not come first in every run and hold up the

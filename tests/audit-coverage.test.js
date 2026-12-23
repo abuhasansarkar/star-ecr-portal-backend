@@ -105,6 +105,13 @@ const AUDITED = {
   "PUT /accounting/dinero/mapping": "accounting_mapping",
   "POST /accounting/dinero/z-reports/:id/send": "accounting_delivery",
   "POST /accounting/dinero/z-reports/:id/confirm": "accounting_delivery",
+  "PUT /accounting/dinero/settings": "accounting_settings",
+  "POST /accounting/dinero/z-reports/:id/resolve-period": "accounting_delivery",
+  "POST /accounting/dinero/inventory-days/:date/send": "accounting_delivery",
+  "POST /accounting/dinero/inventory-days/:date/resolve-period": "accounting_delivery",
+  "POST /accounting/dinero/deliveries/:id/reverse": "accounting_delivery",
+  "POST /accounting/dinero/deliveries/:id/delete-draft": "accounting_delivery",
+  "POST /accounting/dinero/deliveries/:id/confirm": "accounting_delivery",
 };
 
 /** Audited, but not called here: the reason, and where it is tested. */
@@ -126,6 +133,13 @@ const NOT_RUN_HERE = {
   "PUT /accounting/dinero/mapping": "needs a connected Dinero company (accounting-dinero.test.js)",
   "POST /accounting/dinero/z-reports/:id/send": "needs a connected Dinero company (accounting-dinero.test.js)",
   "POST /accounting/dinero/z-reports/:id/confirm": "needs a Z-report whose arrival in Dinero is uncertain (accounting-dinero.test.js)",
+  "PUT /accounting/dinero/settings": "needs a connected Dinero company (accounting-dinero.test.js)",
+  "POST /accounting/dinero/z-reports/:id/resolve-period": "needs a Z-report in an accounting year Dinero refuses (accounting-dinero.test.js)",
+  "POST /accounting/dinero/inventory-days/:date/send": "needs a connected Dinero company and stock adjustments (accounting-dinero.test.js)",
+  "POST /accounting/dinero/inventory-days/:date/resolve-period": "needs stock adjustments in an accounting year Dinero refuses (accounting-dinero.test.js)",
+  "POST /accounting/dinero/deliveries/:id/reverse": "needs a voucher booked in Dinero (accounting-dinero.test.js)",
+  "POST /accounting/dinero/deliveries/:id/delete-draft": "needs a draft voucher in Dinero (accounting-dinero.test.js)",
+  "POST /accounting/dinero/deliveries/:id/confirm": "needs a voucher whose arrival in Dinero is uncertain (accounting-dinero.test.js)",
 };
 
 /** Change endpoints that are deliberately not in the activity log, and why. */

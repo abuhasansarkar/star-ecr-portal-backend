@@ -3,13 +3,15 @@
  * a merchant gives StarPay access (OAuth 2.0, authorization code). Every failure is a DineroError (kinds: errors.js).
  *
  * Dinero has no idempotency key, and draft manual vouchers cannot be listed or searched. So for the one call that
- * creates something, a failure that may have happened after Dinero made the voucher is "unknown", never "temporary":
- * repeating it could book the Z-report twice.
+ * creates a voucher, a failure that may have happened after Dinero made it is "unknown", never "temporary": repeating
+ * it could book the Z-report twice. The Bilag file the voucher refers to can be found again, though: the file archive
+ * names the vouchers each file is linked to (providers/dinero.js uses that to settle an unknown outcome).
  */
 import { env } from "../../config/env.js";
 import { ProviderError } from "./errors.js";
 
 const TIMEOUT_MS = 15_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
 const SCOPES = "dineropublicapi:read dineropublicapi:write offline_access";
 const INT32_MAX = 2_147_483_647;
 
@@ -39,19 +41,24 @@ function errorText(body) {
   return [...new Set(found.filter((x) => typeof x === "string" && x.trim()))].join(" ").slice(0, 500);
 }
 
-async function call(accessToken, method, path, { body, creates = false } = {}) {
+/**
+ * One request. `form`: a multipart body (a file). `creates`: the call makes something that cannot be looked up by
+ * itself, so a lost answer is "unknown". `empty`: an answer without a body is fine (Dinero sends none for a delete).
+ */
+async function call(accessToken, method, path, { body, form, creates = false, empty = false } = {}) {
   let res;
   try {
     res = await fetch(`${env.DINERO_API_BASE_URL}${path}`, {
       method,
       redirect: "error", // never carry the token to another address
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(form ? UPLOAD_TIMEOUT_MS : TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: "application/json",
+        // A multipart body sets its own Content-Type, with the boundary.
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: form ?? (body === undefined ? undefined : JSON.stringify(body)),
     });
   } catch (error) {
     if (creates && !neverSent(error)) throw unknownOutcome();
@@ -66,7 +73,7 @@ async function call(accessToken, method, path, { body, creates = false } = {}) {
   }
   if (res.ok) {
     // A create that succeeded has happened, even when its answer is empty or unreadable (201 may have no body).
-    if (creates || (text && json !== null)) return json;
+    if (creates || empty || (text && json !== null)) return json;
     throw new DineroError("temporary", "Dinero sent an answer StarPay could not read.", res.status);
   }
   if (res.status === 401) throw new DineroError("auth", "Dinero no longer accepts this connection.", 401);
@@ -75,6 +82,8 @@ async function call(accessToken, method, path, { body, creates = false } = {}) {
     throw new DineroError("rejected", code === 90 ? "This Dinero company does not have Dinero Pro or Total." : errorText(json) || "Dinero refused access (403).", 403);
   }
   if (res.status === 429) throw new DineroError("temporary", "Dinero asked StarPay to slow down (429).", 429);
+  // Code 58: the voucher changed in Dinero after StarPay read it (its Timestamp is old). Reading it again fixes that.
+  if (Number(get(json, "Code") ?? get(json, "ErrorCode")) === 58) throw new DineroError("temporary", "The voucher changed in Dinero meanwhile. StarPay tries again.", res.status);
   if (res.status === 408 || res.status >= 500) {
     if (creates) throw unknownOutcome(res.status);
     throw new DineroError("temporary", `Dinero is busy or unavailable (${res.status}).`, res.status);
@@ -186,16 +195,126 @@ export async function getOptions(accessToken, organizationId) {
   };
 }
 
+/** Every VAT code of the company and its rate in basis points (sales and purchase codes alike). */
+export async function getVatRates(accessToken, organizationId) {
+  const rows = await call(accessToken, "GET", `/v1/${organizationId}/vatTypes`);
+  return new Map((Array.isArray(rows) ? rows : []).filter((v) => get(v, "VatCode")).map((v) => [String(get(v, "VatCode")), toBps(get(v, "VatRate"))]));
+}
+
 /**
  * Creates a draft manual voucher ("finansbilag", under Bilagsoversigt): nothing is booked until the accountant books it.
  * `guid` and `voucherNumber` may be null when Dinero's answer had no body.
  */
 export async function createManualVoucher(accessToken, organizationId, payload) {
   const created = await call(accessToken, "POST", `/v1/${organizationId}/vouchers/manuel`, { body: payload, creates: true });
-  const guid = get(created, "Guid");
-  const number = Number(get(created, "VoucherNumber"));
+  return readVoucher(created);
+}
+
+const voucherNumberOf = (value) => {
+  const number = Number(value);
+  return value != null && Number.isInteger(number) && number > 0 && number <= INT32_MAX ? number : null;
+};
+
+/** A manual voucher as Dinero describes it (ManuelVoucherReadModel). Status: "Draft", "Editing" or "Booked". */
+function readVoucher(v) {
+  const guid = get(v, "Guid");
+  const status = get(v, "Status");
+  const timestamp = get(v, "Timestamp");
   return {
     guid: typeof guid === "string" && guid ? guid.slice(0, 64) : null,
-    voucherNumber: Number.isInteger(number) && number > 0 && number <= INT32_MAX ? number : null,
+    voucherNumber: voucherNumberOf(get(v, "VoucherNumber")),
+    status: typeof status === "string" ? status : null,
+    timestamp: typeof timestamp === "string" && timestamp ? timestamp : null,
+    fileGuid: get(v, "FileGuid") || null,
+    externalReference: get(v, "ExternalReference") || null,
+    voucherDate: get(v, "VoucherDate") || null,
   };
+}
+
+const voucherPath = (organizationId, guid) => `/v1/${organizationId}/vouchers/manuel/${encodeURIComponent(guid)}`;
+
+/** One manual voucher, or null when Dinero has none with this guid (deleted, or never made). */
+export async function getManualVoucher(accessToken, organizationId, guid) {
+  try {
+    return readVoucher(await call(accessToken, "GET", voucherPath(organizationId, guid)));
+  } catch (error) {
+    if (error instanceof DineroError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/**
+ * Books a draft manual voucher. `timestamp` is the one Dinero gave when the voucher was read: an older one is refused
+ * (code 58), so a voucher the accountant changed meanwhile is never booked unseen. The voucher gets its number now.
+ * A lost answer is safe: the next attempt reads the voucher first and sees that it is booked.
+ */
+export async function bookManualVoucher(accessToken, organizationId, guid, timestamp) {
+  return readVoucher(await call(accessToken, "POST", `${voucherPath(organizationId, guid)}/book`, { body: { Timestamp: timestamp } }));
+}
+
+/**
+ * Deletes a draft manual voucher. (Dinero answers a delete of a booked voucher with an offsetting entry; StarPay never
+ * asks for that: booked vouchers are reversed with a voucher of their own, carrying its own Bilag.)
+ */
+export async function deleteManualVoucher(accessToken, organizationId, guid, timestamp) {
+  await call(accessToken, "DELETE", voucherPath(organizationId, guid), { body: { Timestamp: timestamp }, empty: true });
+}
+
+/**
+ * Puts a file (the Bilag PDF) in the company's file archive and returns its FileGuid, which a voucher then refers to.
+ * Dinero takes images and PDFs of up to 6 MB. A lost answer only leaves an unused file in the archive, so it is not
+ * "unknown"; StarPay looks for the file by its name before uploading it again.
+ */
+export async function uploadFile(accessToken, organizationId, pdf, name) {
+  const form = new FormData();
+  form.append("file", new Blob([pdf], { type: "application/pdf" }), name);
+  const saved = await call(accessToken, "POST", `/v1/${organizationId}/files`, { form });
+  const fileGuid = get(saved, "FileGuid");
+  if (typeof fileGuid !== "string" || !fileGuid) throw new DineroError("temporary", "Dinero did not say which file it saved.");
+  return fileGuid.slice(0, 64);
+}
+
+/** "2026-12-22" → "2026/12/22", the date format of the file archive. */
+const archiveDate = (day) => day.replace(/-/g, "/");
+
+/**
+ * Files in the archive uploaded on or after `since` (a day), with the vouchers each is linked to. `status`: "All",
+ * "Used" (linked to a voucher) or "Unused".
+ */
+export async function listFiles(accessToken, organizationId, { since, status = "All" } = {}) {
+  const query = new URLSearchParams({ fileStatus: status, extensions: "pdf" });
+  if (since) query.set("uploadedAfter", archiveDate(since));
+  const rows = await call(accessToken, "GET", `/v1/${organizationId}/files?${query}`);
+  return (Array.isArray(rows) ? rows : []).map((f) => ({
+    fileGuid: get(f, "FileGuid") || null,
+    name: String(get(f, "Name") || ""),
+    linked: (Array.isArray(get(f, "Linked")) ? get(f, "Linked") : []).map((l) => ({ voucherGuid: get(l, "VoucherGuid") || null, voucherId: get(l, "VoucherId") ?? null })),
+  }));
+}
+
+/**
+ * The company's accounting years (Name, FromDate, ToDate). Dinero says nothing about whether a year is closed; a
+ * new year starts when a voucher is booked in it.
+ */
+export async function listAccountingYears(accessToken, organizationId) {
+  const rows = await call(accessToken, "GET", `/v1/${organizationId}/accountingyears`);
+  return (Array.isArray(rows) ? rows : [])
+    .map((y) => ({ name: String(get(y, "Name") || "").slice(0, 16), fromDate: String(get(y, "FromDate") || "").slice(0, 10), toDate: String(get(y, "ToDate") || "").slice(0, 10) }))
+    .filter((y) => /^\d{4}-\d{2}-\d{2}$/.test(y.fromDate) && /^\d{4}-\d{2}-\d{2}$/.test(y.toDate));
+}
+
+/**
+ * Booked entries between two days (one accounting year at most), debit positive. Each names the voucher it belongs to
+ * (VoucherGuid), so the entries of one voucher can be compared with what StarPay sent.
+ */
+export async function listEntries(accessToken, organizationId, fromDate, toDate) {
+  const query = new URLSearchParams({ fromDate, toDate, includePrimo: "false" });
+  const rows = await call(accessToken, "GET", `/v1/${organizationId}/entries?${query}`);
+  return (Array.isArray(rows) ? rows : []).map((e) => ({
+    accountNumber: Number(get(e, "AccountNumber")),
+    amountOre: Math.round(Number(get(e, "Amount") || 0) * 100),
+    voucherGuid: get(e, "VoucherGuid") || null,
+    voucherNumber: voucherNumberOf(get(e, "VoucherNumber")),
+    date: get(e, "Date") || null,
+  }));
 }

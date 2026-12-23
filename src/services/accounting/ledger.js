@@ -36,15 +36,18 @@ function merge(lines) {
     .sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
 }
 
+/** The VAT a system takes out when it rounds once per line (e-conomic), signed like the lines. */
+const perLineVat = (lines, rateBps) => lines.filter((l) => l.vatCode && l.rateBps === rateBps).reduce((s, l) => s + vatIncluded(l.amountOre, rateBps), 0);
+
 /** Per VAT rate: the VAT on the receipts against the VAT the bookkeeping system will compute from the coded lines. */
-function vatCheck(facts, lines, mapping, problems) {
+function vatCheck(facts, lines, mapping, problems, systemVatOf) {
   const checks = [];
   const extra = [];
   for (const v of facts.vat || []) {
     if (!v.rateBps) continue;
     const coded = lines.filter((l) => l.vatCode && l.rateBps === v.rateBps);
     if (!coded.length) continue; // the missing account is reported already
-    const systemVat = -coded.reduce((s, l) => s + vatIncluded(l.amountOre, v.rateBps), 0);
+    const systemVat = -systemVatOf(lines, v.rateBps);
     const diffOre = v.vatOre - systemVat;
     const vatAccount = mapping?.vatAdjustment?.outputVatAccount ?? null;
     checks.push({ rateBps: v.rateBps, receiptsVatOre: v.vatOre, systemVatOre: systemVat, diffOre, adjusted: Boolean(diffOre && vatAccount) });
@@ -65,9 +68,10 @@ function vatCheck(facts, lines, mapping, problems) {
 
 /**
  * The voucher for one source. Returns `{ lines, problems, checks }`; `checks.vat` shows the VAT comparison per rate and
- * `checks.debitOre` / `checks.creditOre` the totals.
+ * `checks.debitOre` / `checks.creditOre` the totals. `systemVat(lines, rateBps)`: how the bookkeeping system computes
+ * the VAT of a rate, when it does not round once per line (Dinero: dineroVoucher.js).
  */
-export function buildLedger(facts, mapping, { requireJournal = true } = {}) {
+export function buildLedger(facts, mapping, { requireJournal = true, systemVat = perLineVat } = {}) {
   const problems = [...(facts.problems || [])];
   if (requireJournal && !mapping?.journalNumber) problems.push({ code: "journal" });
   let lines = [];
@@ -78,7 +82,7 @@ export function buildLedger(facts, mapping, { requireJournal = true } = {}) {
     problems.push(...result.problems);
   }
   lines = merge(lines);
-  const { checks: vat, extra } = vatCheck(facts, lines, mapping, problems);
+  const { checks: vat, extra } = vatCheck(facts, lines, mapping, problems, systemVat);
   lines = merge([...lines, ...extra]);
 
   if (!lines.length) problems.push({ code: "empty" });

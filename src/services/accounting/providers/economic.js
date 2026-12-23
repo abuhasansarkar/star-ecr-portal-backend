@@ -30,6 +30,9 @@ import { compareBooking } from "../verify.js";
 const MAX_BILAG_BYTES = 9 * 1024 * 1024;
 
 export const STAGES = { draft: ["create", "attach"], book: ["create", "attach", "book", "verify"] };
+/** Steps before anything exists in e-conomic: a refusal there can be fixed and the voucher built again. */
+export const BEFORE_CREATE = ["create"];
+export const FIRST_STAGE = "create";
 
 export const periodCheck = checkPeriod;
 
@@ -112,3 +115,6 @@ export async function deleteDraft(token, d) {
   for (const e of entries) await deleteDraftEntry(token, e.entryNumber);
   return true;
 }
+
+/** Whether there is a voucher in e-conomic StarPay can delete as a draft. */
+export const hasVoucher = (d) => Number.isInteger(d.voucherNumber);

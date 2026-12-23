@@ -539,23 +539,41 @@ function economicMappingErrors(mapping, options) {
   return errors;
 }
 
-/** Dinero: sales go to entry accounts; payments and rounding may also use deposit accounts (cash, bank). */
+/**
+ * Dinero: sales, discounts, refunds, cost of goods sold and stock adjustments go to entry accounts (the profit and loss
+ * side); payments, rounding, the cash drawer and the other balances may also use deposit accounts (cash, bank).
+ */
 function dineroMappingErrors(mapping, options) {
   const types = new Map(options.accounts.map((a) => [a.accountNumber, a.type]));
   const codes = new Map(options.vatCodes.map((v) => [v.vatCode, v.rateBps]));
   const errors = [];
   const checkAccount = (number, field, { entryOnly = false } = {}) => {
+    if (number == null) return;
     if (!types.has(number) || (entryOnly && types.get(number) !== "entry")) errors.push(`${field}: Account ${number} cannot be used in Dinero.`);
   };
-  for (const [rate, target] of Object.entries(mapping.vat)) {
-    checkAccount(target.accountNumber, `vat.${rate}`, { entryOnly: true });
-    // The VAT code decides how much VAT Dinero takes out of the sale, so it must have the same rate.
-    if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
-      errors.push(`vat.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+  /** The VAT code decides how much VAT Dinero takes out of the amount, so it must have the same rate. */
+  const checkRates = (byRate, field) => {
+    for (const [rate, target] of Object.entries(byRate || {})) {
+      checkAccount(target.accountNumber, `${field}.${rate}`, { entryOnly: true });
+      if (target.vatCode ? codes.get(target.vatCode) !== Number(rate) : Number(rate) !== 0) {
+        errors.push(`${field}.${rate}: Choose a sales VAT code with the rate ${Number(rate) / 100}%.`);
+      }
     }
-  }
+  };
+  checkRates(mapping.vat, "vat");
+  for (const [code, byRate] of Object.entries(mapping.revenueAccounts || {})) checkRates(byRate, `revenueAccounts.${code}`);
+  checkRates(mapping.discounts, "discounts");
+  checkRates(mapping.refunds, "refunds");
   for (const [code, number] of Object.entries(mapping.payments)) checkAccount(number, `payments.${code}`);
-  if (mapping.roundingAccount) checkAccount(mapping.roundingAccount, "roundingAccount");
+  checkAccount(mapping.roundingAccount, "roundingAccount");
+  for (const [key, number] of Object.entries(mapping.cash || {})) checkAccount(number, `cash.${key}`);
+  checkAccount(mapping.vatAdjustment?.outputVatAccount, "vatAdjustment.outputVatAccount");
+  const stock = mapping.inventory;
+  if (stock) {
+    checkAccount(stock.cogsAccount, "inventory.cogsAccount", { entryOnly: true });
+    checkAccount(stock.inventoryAccount, "inventory.inventoryAccount");
+    checkAccount(stock.adjustmentAccount, "inventory.adjustmentAccount", { entryOnly: true });
+  }
   return errors;
 }
 

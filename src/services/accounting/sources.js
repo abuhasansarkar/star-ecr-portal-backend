@@ -17,6 +17,7 @@ import { ApiError } from "../../utils/ApiError.js";
 import { localDateString } from "../../utils/localDate.js";
 import { renderBilag } from "./bilag.js";
 import { PROVIDERS, settingsOf } from "./connection.js";
+import { sidesOf } from "./dineroVoucher.js";
 import { loadInventoryDayFacts, loadZReportFacts } from "./facts.js";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -90,9 +91,10 @@ export function originalDateOf(facts) {
   return localDateString(last ?? facts.source.periodEnd);
 }
 
-/** The lines a delivery sent. Rows from before migration 0029 have them only in the e-conomic request. */
+/** The lines a delivery sent. Rows from before migration 0029 have them only in the request (e-conomic or Dinero). */
 export function linesOf(delivery) {
   if (Array.isArray(delivery.lines)) return delivery.lines;
+  if (Array.isArray(delivery.payload?.Lines)) return sidesOf(delivery.payload.Lines);
   return (delivery.payload?.entries?.financeVouchers || []).map((v) => ({
     kind: "sent",
     text: String(v.text || "").replace(/ \(SP[^)]*\)$/, ""),
@@ -138,7 +140,8 @@ export async function renderDeliveryBilag(delivery) {
     facts,
     lines,
     reference: delivery.reference,
-    voucherNumber: delivery.voucherNumber,
+    // Dinero gets the Bilag before the voucher exists, so its Bilag never carries Dinero's number.
+    voucherNumber: delivery.provider === "dinero" ? null : delivery.voucherNumber,
     entryDate: delivery.entryDate ?? originalDateOf(facts),
     originalDate: delivery.originalDate ?? null,
     providerLabel: PROVIDERS[delivery.provider].label,
