@@ -238,7 +238,13 @@ export async function findDraftEntries(grantToken, journalNumber, voucherNumber)
   const json = await call(grantToken, "GET", `/draft-entries?filter=${filter}`, journalsApi());
   return items(json)
     .filter((e) => Number(e.journalNumber ?? journalNumber) === journalNumber && Number(e.voucherNumber) === voucherNumber)
-    .map((e) => ({ entryNumber: Number(e.entryNumber), date: e.date ? String(e.date).slice(0, 10) : null }))
+    .map((e) => ({
+      entryNumber: Number(e.entryNumber),
+      date: e.date ? String(e.date).slice(0, 10) : null,
+      accountNumber: e.accountNumber ?? null,
+      amountOre: Math.round(Number(e.amount || 0) * 100),
+      text: e.text || "",
+    }))
     .filter((e) => Number.isInteger(e.entryNumber));
 }
 
@@ -254,12 +260,16 @@ export async function deleteDraftEntry(grantToken, entryNumber) {
   });
 }
 
-/** The booked entries of a voucher number in an accounting year. */
+/**
+ * The booked journal entries with a voucher number in an accounting year. Invoices and payments have number series of
+ * their own, so the same number can belong to one of those too: they are left out.
+ */
 export async function getBookedEntries(grantToken, yearPath, voucherNumber) {
   const rows = await list(grantToken, `${yearPath}/entries?filter=${encodeURIComponent(`voucherNumber$eq:${voucherNumber}`)}`);
   return rows
-    .filter((e) => Number(e.voucherNumber) === voucherNumber)
+    .filter((e) => Number(e.voucherNumber) === voucherNumber && (!e.entryType || e.entryType === "financeVoucher"))
     .map((e) => ({
+      date: e.date ? String(e.date).slice(0, 10) : null,
       accountNumber: e.account?.accountNumber ?? null,
       amountOre: Math.round(Number(e.amount || 0) * 100),
       vatCode: e.vatAccount?.vatCode ? String(e.vatAccount.vatCode).trim() : null,

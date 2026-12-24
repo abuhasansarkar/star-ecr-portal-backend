@@ -135,7 +135,7 @@ const fakeServer = http.createServer(async (req, res) => {
     );
   const inYear = /^\/accounting-years\/(\d{4})\/(entries|periods)$/.exec(url.pathname);
   if (inYear && inYear[2] === "periods") return collection(periodsOf(inYear[1]));
-  if (inYear) return collection(fake.booked.filter((v) => v.year === inYear[1]).flatMap((v) => v.lines.filter((l) => matches(l, v)).map((l) => ({ ...l, voucherNumber: v.number }))));
+  if (inYear) return collection(fake.booked.filter((v) => v.year === inYear[1]).flatMap((v) => v.lines.filter((l) => matches(l, v)).map((l) => ({ entryType: "financeVoucher", ...l, voucherNumber: v.number }))));
   if (url.pathname === "/journals/1/entries") {
     if (fake.mode === "down") return send(503, {});
     return collection(fake.vouchers.flatMap((v) => v.lines.filter((l) => l.text.includes(text)).map((l) => ({ ...l, voucher: { voucherNumber: v.number } }))));
@@ -164,6 +164,7 @@ const fakeServer = http.createServer(async (req, res) => {
     const v = draftOf(attachment[1], Number(attachment[2]));
     if (!v) return send(404, { message: "Voucher not found among the drafts.", httpStatusCode: 404 });
     if (req.method === "GET" && !attachment[3]) return send(200, { pages: v.attachment ? 1 : 0 });
+    if (req.method === "POST" && attachment[3] && fake.mode === "noAttach") return send(503, {});
     if (req.method === "POST" && attachment[3]) {
       fake.attachPosts++;
       if (v.attachment) return send(400, { message: "The voucher already has an attachment.", httpStatusCode: 400 });
@@ -177,7 +178,7 @@ const fakeServer = http.createServer(async (req, res) => {
   }
   // Journals OpenAPI: draft entries, booking and deleting them.
   if (url.pathname === `${OPENAPI}/draft-entries` && req.method === "GET") {
-    return send(200, fake.vouchers.filter((v) => v.number === number).flatMap((v) => v.lines.map((l, i) => ({ entryNumber: v.entries[i], journalNumber: 1, voucherNumber: v.number, date: l.date, accountNumber: l.account.accountNumber, amount: l.amount }))));
+    return send(200, fake.vouchers.filter((v) => v.number === number).flatMap((v) => v.lines.map((l, i) => ({ entryNumber: v.entries[i], journalNumber: 1, voucherNumber: v.number, date: l.date, accountNumber: l.account.accountNumber, amount: l.amount, text: l.text }))));
   }
   const deleting = new RegExp(`^${OPENAPI}/draft-entries/(\\d+)$`).exec(url.pathname);
   if (deleting && req.method === "DELETE") {
@@ -663,6 +664,107 @@ async function run() {
     );
     const { rows: corrections } = await executeQuery(`SELECT entity_type, action FROM config_audit_logs WHERE merchant_id = $1 AND action IN ('reverse','delete_draft')`, [merchantId]);
     assert(corrections.some((a) => a.action === "reverse") && corrections.some((a) => a.action === "delete_draft"), "corrections are in the activity log");
+
+    // =============================== WHAT THE ACCOUNTANT DOES IN E-CONOMIC ===============================
+    const correct = (id, action) => api("POST", `${API}/deliveries/${id}/${action}`, { reason: "Forkert konto" });
+    const draftNumbered = (n) => fake.vouchers.find((v) => v.number === n);
+    const bookByHand = (v) => {
+      fake.vouchers.splice(fake.vouchers.indexOf(v), 1);
+      fake.booked.push({ ...v, lines: bookedLines(v) });
+    };
+    // A customer invoice has the same number: e-conomic numbers invoices and journal vouchers apart (seen in its demo agreement).
+    const invoiceNumbered = (n) =>
+      fake.booked.push({ number: n, year, lines: [[1010, -70], [7250, -17.5], [5600, 87.5]].map(([accountNumber, amount]) => ({ account: { accountNumber }, amount, text: "Faktura", date: `${year}-01-02`, entryType: "customerInvoice" })) });
+
+    await settings({ autoSend: false, bookingMode: "book", inventory: false });
+    const zShared = await quickZ();
+    invoiceNumbered(500 + fake.vouchers.length + fake.booked.length + 1);
+    const shared = await send(zShared.id);
+    row = await deliveryOf(zShared.id);
+    assert(fake.booked.filter((v) => v.number === row.voucher_number).length === 2 && shared.status === 200 && row.verified_at, "an invoice with the same number does not disturb the check of the booking", JSON.stringify([shared.json?.message, row.voucher_number]));
+
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+    const zGone = await quickZ();
+    await send(zGone.id);
+    row = await deliveryOf(zGone.id);
+    invoiceNumbered(row.voucher_number);
+    fake.vouchers.splice(fake.vouchers.indexOf(draftNumbered(row.voucher_number)), 1);
+    const gonePosts = fake.posts;
+    const goneRedo = await correct(row.id, "delete-draft");
+    assert(goneRedo.status === 200 && goneRedo.json.data.resent?.status === "sent" && fake.posts === gonePosts + 1, "a draft the accountant deleted is sent again, although an invoice has its number", JSON.stringify(goneRedo.json));
+
+    const zMoved = await quickZ();
+    await send(zMoved.id);
+    row = await deliveryOf(zMoved.id);
+    let moved = draftNumbered(row.voucher_number);
+    moved.number = 9001;
+    bookByHand(moved);
+    const movedPosts = fake.posts;
+    const movedDelete = await correct(row.id, "delete-draft");
+    assert(movedDelete.status === 409 && movedDelete.json.errors?.[0]?.code === "ALREADY_BOOKED" && fake.posts === movedPosts, "a voucher booked under another number is not taken for deleted and booked twice", JSON.stringify(movedDelete.json));
+    const movedReverse = await correct(row.id, "reverse");
+    assert(movedReverse.status === 200 && (await rowsOf(zMoved.id))[0].voucher_number === 9001, "it can be reversed, and the portal shows its new number", JSON.stringify(movedReverse.json));
+
+    const zRenamed = await quickZ();
+    await send(zRenamed.id);
+    row = await deliveryOf(zRenamed.id);
+    for (const l of draftNumbered(row.voucher_number).lines) l.text = "Kassesalg";
+    const renamedPosts = fake.posts;
+    const renamed = await correct(row.id, "delete-draft");
+    assert(renamed.status === 200 && fake.posts === renamedPosts + 1 && !fake.vouchers.some((v) => v.lines[0].text === "Kassesalg"), "a draft whose texts were changed is still known by its payments, and deleted", JSON.stringify(renamed.json));
+
+    const zEdited = await quickZ();
+    await send(zEdited.id);
+    row = await deliveryOf(zEdited.id);
+    const edited = draftNumbered(row.voucher_number);
+    edited.lines = edited.lines.map((l) => ({ ...l, text: "Rettet", amount: l.amount * 2 }));
+    const editedPosts = fake.posts;
+    const editedRedo = await correct(row.id, "delete-draft");
+    assert(editedRedo.status === 422 && editedRedo.json.errors?.[0]?.code === "VOUCHER_CHANGED" && fake.posts === editedPosts && fake.vouchers.includes(edited), "a voucher rewritten in e-conomic is left alone, and not sent a second time", JSON.stringify(editedRedo.json));
+
+    // Booked by the accountant between "create" and "attach": finished, with the Bilag to attach by hand.
+    fake.mode = "noAttach";
+    const zEarly = await quickZ();
+    await send(zEarly.id);
+    row = await deliveryOf(zEarly.id);
+    fake.mode = "ok";
+    bookByHand(draftNumbered(row.voucher_number));
+    await due(zEarly.id);
+    await retryDueDeliveries();
+    row = await deliveryOf(zEarly.id);
+    const earlyItem = (await items()).find((i) => i.id === zEarly.id).delivery;
+    assert(row.status === "sent" && row.booked_at && earlyItem.bilagMissing === true, "booked before the Bilag arrived: finished, and the portal asks for the Bilag by hand", JSON.stringify([row.status, row.stage, row.last_error]));
+
+    // Refused while booking, then the draft was deleted in e-conomic: the portal offers a way on.
+    await settings({ autoSend: false, bookingMode: "book", inventory: false });
+    fake.mode = "noRole";
+    const zStuck = await quickZ();
+    await send(zStuck.id);
+    fake.mode = "ok";
+    row = await deliveryOf(zStuck.id);
+    fake.vouchers.splice(fake.vouchers.indexOf(draftNumbered(row.voucher_number)), 1);
+    const stuckAgain = await send(zStuck.id);
+    const stuck = (await items()).find((i) => i.id === zStuck.id).delivery;
+    const stuckRedo = await correct(row.id, "delete-draft");
+    assert(stuckAgain.status === 422 && stuck.status === "failed" && stuck.correctable === true && stuckRedo.json.data?.resent?.status === "sent", "a voucher that failed after it was created can be corrected", JSON.stringify([stuckAgain.status, stuck.correctable, stuckRedo.json]));
+    assert((await items()).find((i) => i.id === zWrong.id).delivery.correctable === false, "a booking that differs is left to the accountant");
+
+    // A refused reversal is built again: e-conomic repeats a refusal for the same key, and the period may be closed by now.
+    const zRev = await quickZ();
+    await send(zRev.id);
+    row = await deliveryOf(zRev.id);
+    fake.mode = "reject";
+    const revRefused = await correct(row.id, "reverse");
+    fake.mode = "ok";
+    const refusedKey = (await rowsOf(zRev.id))[1].idempotency_key;
+    fake.barred.add(today.slice(0, 7));
+    fake.nextYear = true;
+    const revAgain = await correct(row.id, "reverse");
+    fake.barred.clear();
+    fake.nextYear = false;
+    const revRow = (await rowsOf(zRev.id))[1];
+    assert(revRefused.status === 422 && revAgain.status === 200 && revRow.idempotency_key !== refusedKey && revRow.entry_day > today && revRow.original_day === today, "a refused reversal is built again with a new key, on a day that is open now", JSON.stringify([revAgain.json, revRow.entry_day, revRow.original_day]));
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
 
     // =============================== CLOSED PERIODS ===============================
     fake.nextYear = true;
