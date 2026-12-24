@@ -857,6 +857,12 @@ async function run() {
     const zOlder = await quickZ();
     const zChosen = await quickZ();
     const zEmpty = await closeDay();
+    const zElsewhere = await quickZ(); // sent to the books the merchant used before
+    await executeQuery(
+      `INSERT INTO accounting_deliveries (merchant_id, z_report_id, provider, agreement_number, status, stage, reference, payload, idempotency_key)
+       VALUES ($1, $2, 'dinero', 999, 'sent', 'done', 'SP-elsewhere', '{}', gen_random_uuid())`,
+      [merchantId, zElsewhere.id]
+    );
     await setZDay(zOlder.id, 5);
     await setZDay(zChosen.id, 3);
     const tabList = async (status) => (await api("GET", `${API}/z-reports?limit=100${status ? `&status=${status}` : ""}`)).json.data;
@@ -865,6 +871,9 @@ async function run() {
 
     const badDay = await settings({ autoSend: true, autoSendFrom: "2026-02-31", bookingMode: "draft", inventory: false });
     assert(badDay.status === 400, "a day that does not exist is refused", JSON.stringify(badDay.json));
+    const typo = await settings({ autoSend: true, autoSendFrom: "0026-12-24", bookingMode: "draft", inventory: false });
+    const farAhead = await settings({ autoSend: true, autoSendFrom: ago(-800), bookingMode: "draft", inventory: false });
+    assert(typo.status === 400 && farAhead.status === 400, "a mistyped year is refused", JSON.stringify([typo.status, farAhead.status]));
     const future = await settings({ autoSend: true, autoSendFrom: ago(-2), bookingMode: "draft", inventory: false });
     await autoSendNew();
     assert(future.status === 200 && !(await deliveryOf(zChosen.id)) && !(await deliveryOf(zOlder.id)), "with a start day ahead nothing is sent yet", JSON.stringify(future.json));
@@ -876,6 +885,9 @@ async function run() {
     for (let i = 0; i < 5; i++) await autoSendNew(); // 20 at a time
     row = await deliveryOf(zChosen.id);
     assert(row?.status === "sent" && vouchersFor(row.reference).length === 1 && !(await deliveryOf(zOlder.id)), "reports from the chosen day on are sent, older ones are not", JSON.stringify([row?.status, row?.last_error]));
+
+    const elsewhere = (await executeQuery(`SELECT provider FROM accounting_deliveries WHERE z_report_id = $1`, [zElsewhere.id])).rows;
+    assert(elsewhere.length === 1, "a report already sent to other books is left to a person, so sales are not booked twice", JSON.stringify(elsewhere));
 
     const emptyItem = (await tabList("empty")).items.find((i) => i.id === zEmpty.id);
     assert(

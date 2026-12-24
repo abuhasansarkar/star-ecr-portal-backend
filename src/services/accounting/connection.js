@@ -617,10 +617,6 @@ export async function saveMapping(merchantId, provider, mapping, actorUserId) {
 }
 
 /**
- * Automatic sending, booking mode and stock bookkeeping. Turning automatic sending (or stock) on starts from now:
- * reports made before are sent by hand, so nothing already booked another way is sent again.
- */
-/**
  * The moment automatic sending counts from. A chosen day starts at local midnight; the day that is already set, or no
  * day at all, keeps the moment it was turned on.
  */
@@ -632,6 +628,10 @@ function autoSendStart(old, values, now) {
   return current ?? now;
 }
 
+/**
+ * Automatic sending, booking mode and stock bookkeeping. Automatic sending starts on the chosen day, stock when it is
+ * turned on. Reports from before are sent by hand.
+ */
 export async function saveSettings(merchantId, provider, values, actorUserId) {
   await db.transaction(async (tx) => {
     const before = await loadConnection(merchantId, tx);

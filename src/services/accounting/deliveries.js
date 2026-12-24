@@ -1072,8 +1072,9 @@ const AUTO_PROVIDERS = ["economic", "dinero"];
 
 /**
  * Background job: sends new Z-reports (and, with stock bookkeeping, days of stock adjustments) of merchants who turned
- * on automatic sending, from the day they chose (or the moment they turned it on). Sources with a replaced voucher are left to people: a
- * correction is sent when someone has fixed what was wrong.
+ * on automatic sending, from the day they chose (or the moment they turned it on). Sources with a replaced voucher are
+ * left to people: a correction is sent when someone has fixed what was wrong. So are Z-reports that went to other books
+ * (another agreement or system) before: the chosen day can be in the past, and their sales would be booked twice.
  */
 export async function autoSendNew() {
   const summary = { checked: 0, sent: 0, failed: 0 };
@@ -1090,6 +1091,9 @@ export async function autoSendNew() {
     WHERE (d.id IS NULL OR (d.status = 'failed' AND d.payload ? 'problems' AND d.claimed_at < c.updated_at))
       AND NOT EXISTS (SELECT 1 FROM accounting_deliveries x WHERE x.z_report_id = z.id AND x.provider = c.provider
                       AND x.agreement_number = c.agreement_number AND x.superseded_at IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM accounting_deliveries o WHERE o.z_report_id = z.id AND o.kind <> 'reversal' AND o.superseded_at IS NULL
+                      AND (o.provider <> c.provider OR o.agreement_number <> c.agreement_number)
+                      AND (o.status IN ('sent', 'sending', 'unknown') OR o.voucher_number IS NOT NULL OR o.external_id IS NOT NULL))
     ORDER BY z.created_at
     LIMIT ${AUTO_SEND_BATCH}`);
 

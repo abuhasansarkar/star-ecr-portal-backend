@@ -8,6 +8,11 @@ const day = z
     const time = Date.parse(`${value}T00:00:00Z`);
     return !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
   }, "This date does not exist.");
+/** Automatic sending starts between 2020 and a year ahead: a mistyped year must not send everything, or nothing. */
+const startDay = day.refine(
+  (value) => value >= "2020-01-01" && Date.parse(`${value}T00:00:00Z`) <= Date.now() + 366 * 86_400_000,
+  "Choose a day from 2020 to a year from now."
+);
 const number = z.number().int().min(1).max(2_147_483_647);
 
 /** Shared by e-conomic and Dinero. Key: VAT rate in basis points, e.g. "2500". vatCode null = no VAT code (0% only). */
@@ -70,11 +75,11 @@ export const sendZReportSchema = z.object({
 export const confirmSentSchema = z.object({ params: z.object({ id: z.string().uuid() }) });
 
 /**
- * `autoSendFrom`: Z-reports made on this local day or later are sent automatically; left out = from now on.
  * Automatic sending, and whether StarPay books the vouchers ("book") or leaves them as drafts for the accountant.
+ * `autoSendFrom`: Z-reports made on this local day or later are sent; left out = the start already set, or from now on.
  */
 export const settingsSchema = z.object({
-  body: z.object({ autoSend: z.boolean(), autoSendFrom: day.optional(), bookingMode: z.enum(["draft", "book"]), inventory: z.boolean() }),
+  body: z.object({ autoSend: z.boolean(), autoSendFrom: startDay.optional(), bookingMode: z.enum(["draft", "book"]), inventory: z.boolean() }),
 });
 
 const reason = z.string().trim().min(3).max(500);
