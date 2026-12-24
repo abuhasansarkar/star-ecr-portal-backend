@@ -1,6 +1,9 @@
 import { env } from "../config/env.js";
 import { errorFields, log } from "../utils/logger.js";
 
+// Values Postgres cannot store: bad format, NUL character, too long, or an impossible date.
+const BAD_VALUE_CODES = new Set(["22P02", "22P05", "22021", "22001", "22007", "22008"]);
+
 function getPgError(err) {
   const code = err?.code || err?.cause?.code;
   const constraint = err?.constraint || err?.cause?.constraint;
@@ -21,7 +24,7 @@ function normalizeStatusCode(err) {
   const { code } = getPgError(err);
   if (code === "23505") return 409;
   if (code === "23503" && String(err?.detail || err?.cause?.detail || "").includes("still referenced")) return 409;
-  if (code === "23503" || code === "22P02" || code === "22003" || code === "22P05") return 400;
+  if (code === "23503" || code === "22003" || BAD_VALUE_CODES.has(code)) return 400;
   if (code === "P0001" && String(err?.message || err?.cause?.message || "").includes("append-only")) return 409;
 
   if (typeof err?.status === "string" && TEXT_STATUS_MAP[err.status]) {
@@ -73,7 +76,9 @@ export function errorHandler(err, req, res, next) {
       : "Referenced resource does not exist.";
   } else if (statusCode === 409 && code === "P0001") {
     message = "Fiscal records (sales, payments, journal) are append-only and cannot be changed or deleted.";
-  } else if (code === "22P02" || code === "22P05") {
+  } else if (code === "22001") {
+    message = "A text in the request is too long.";
+  } else if (BAD_VALUE_CODES.has(code)) {
     message = "Invalid request data.";
   } else if (code === "22003") {
     message = "A number in the request is too large.";

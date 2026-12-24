@@ -62,14 +62,17 @@ export async function ensureDefaultBranch(merchantId) {
 
   const addressStreet = [merchant?.addressStreet, merchant?.addressNumber].filter(Boolean).join(" ").trim();
 
+  // A branch name holds 100 characters; a company name can be longer.
+  const company = merchant?.companyName?.trim().slice(0, 93).trim();
+
   await db
     .insert(branches)
     .values({
       merchantId,
-      name: merchant?.companyName ? `${merchant.companyName} - Main` : "Main Branch",
-      addressStreet: addressStreet || null,
-      addressPostal: merchant?.postCode || null,
-      addressCity: merchant?.city || null,
+      name: company ? `${company} - Main` : "Main Branch",
+      addressStreet: addressStreet.slice(0, 200) || null,
+      addressPostal: merchant?.postCode?.slice(0, 200) || null,
+      addressCity: merchant?.city?.slice(0, 200) || null,
       timeZone: env.DEFAULT_TIMEZONE,
       active: true,
     })

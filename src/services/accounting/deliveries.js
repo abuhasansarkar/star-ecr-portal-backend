@@ -109,8 +109,10 @@ function serializeDelivery(x) {
     stage: x.stage,
     // Past the step that makes the voucher (Dinero may number a draft only when it is booked).
     created: pastCreate(x),
-    // Sent, in force, and StarPay knows the voucher, so it can be reversed or its draft deleted.
-    correctable: x.status === "sent" && x.kind !== "reversal" && !x.supersededAt && adapterOf(x.provider).hasVoucher(x),
+    // In force, and StarPay knows the voucher: sent, so it can be reversed or its draft deleted; or stopped after it was
+    // created and before it was booked, so its draft can be deleted.
+    correctable:
+      (x.status === "sent" || (x.status === "failed" && pastCreate(x) && !x.bookedAt)) && x.kind !== "reversal" && !x.supersededAt && adapterOf(x.provider).hasVoucher(x),
     bookingMode: x.bookingMode,
     kind: x.kind,
     revision: x.revision,
@@ -376,7 +378,7 @@ async function attemptEconomic(token, delivery, { lookup = false, rebuilt = null
     }
     while (current.stage !== "done") {
       const step = current.stage;
-      const done = await economic[step](token, current, { bilag: () => renderDeliveryBilag(current) });
+      const done = await economic[step](token, current, { bilag: (voucher = current) => renderDeliveryBilag(voucher) });
       current = await advance(current, done);
     }
     return current;
@@ -674,42 +676,50 @@ export async function reverseDelivery(merchantId, provider, deliveryId, actorUse
     if (original.kind === "reversal") throw new ApiError(409, "A reversal cannot be reversed.");
     if (original.supersededAt) throw new ApiError(409, "This voucher has been replaced already.");
     if (original.status !== "sent") throw new ApiError(409, "Only a voucher that has been sent can be reversed.");
+    /** The reversal as it has to be sent today: on the original date, or the first open day when that is closed. */
+    const prepareReversal = async () => {
+      const source = await sourceOfDelivery(original);
+      const originalDate = original.entryDate ?? original.payload?.entries?.financeVouchers?.[0]?.date ?? original.payload?.VoucherDate;
+      const period = await adapter.periodCheck(token, originalDate, connection);
+      const entryDate = period.open ? originalDate : period.suggestedDate;
+      if (!entryDate) throw periodClosed(originalDate, period, provider);
+      const request = await prepareVoucher(provider, token, connection, source, {
+        kind: "reversal",
+        revision: original.revision,
+        entryDate,
+        originalDate,
+        lines: reverseLines(linesOf(original)),
+      });
+      return { source, request };
+    };
     const [earlier] = await db.select().from(d).where(eq(d.reversesDeliveryId, original.id)).limit(1);
     if (earlier) {
       // An earlier reversal did not finish: carry it on.
       if (earlier.status === "sent") throw new ApiError(409, "This voucher has been reversed already.");
       if (earlier.status === "sending" && earlier.claimedAt > staleClaim()) throw alreadySending();
+      // e-conomic refused to create it: made anew, because the period may be closed by now and e-conomic repeats a
+      // refusal for the same key.
+      const rebuilt = provider === "economic" && earlier.status === "failed" && adapter.BEFORE_CREATE.includes(earlier.stage) ? (await prepareReversal()).request : null;
       const claimed = await claimAgain(earlier, actorUserId);
       if (!claimed) throw alreadySending();
       if (provider === "dinero") {
         const uncertain = ["unknown", "sending"].includes(earlier.status) && earlier.stage === "create";
         return attemptDinero(token, claimed, { lookup: true, mayCreate: !uncertain || confirmUnknown });
       }
-      return attemptEconomic(token, claimed, { lookup: prepared(earlier) && claimed.stage === "create" });
+      return attemptEconomic(token, claimed, { lookup: prepared(earlier) && claimed.stage === "create", rebuilt });
     }
     const { state, voucherNumber } = await adapter.bookingState(token, original);
     if (state === "draft") {
       throw new ApiError(409, `This voucher is still a draft in ${label(provider)}. Delete the draft and send it again instead of reversing it.`, [{ code: "STILL_DRAFT" }]);
     }
     if (state === "missing") throw new ApiError(409, `StarPay cannot find this voucher in ${label(provider)}.`, [{ code: "NOT_FOUND" }]);
-    // Dinero numbers a voucher when it is booked, which the accountant may have done after StarPay sent it.
+    // Dinero numbers a voucher when it is booked, and in e-conomic the accountant can give it another number.
     if (voucherNumber && voucherNumber !== original.voucherNumber) {
       await db.update(d).set({ voucherNumber }).where(eq(d.id, original.id));
       original.voucherNumber = voucherNumber;
     }
 
-    const source = await sourceOfDelivery(original);
-    const originalDate = original.entryDate ?? original.payload?.entries?.financeVouchers?.[0]?.date ?? original.payload?.VoucherDate;
-    const period = await adapter.periodCheck(token, originalDate, connection);
-    const entryDate = period.open ? originalDate : period.suggestedDate;
-    if (!entryDate) throw periodClosed(originalDate, period, provider);
-    const request = await prepareVoucher(provider, token, connection, source, {
-      kind: "reversal",
-      revision: original.revision,
-      entryDate,
-      originalDate,
-      lines: reverseLines(linesOf(original)),
-    });
+    const { source, request } = await prepareReversal();
     const [created] = await db
       .insert(d)
       .values({

@@ -1536,7 +1536,9 @@ export async function importProductsFromSpreadsheet(
     const createdIds = [];
     const updatedPreviousStates = [];
 
-    for (const row of evaluatedRows) {
+    // Rows with a number of their own go first, so a number picked for another row never takes it.
+    const numbered = (row) => row._resolved && row._resolved.sequence !== undefined;
+    for (const row of [...evaluatedRows.filter(numbered), ...evaluatedRows.filter((r) => !numbered(r))]) {
       if (!row._resolved) continue;
       const spec = row._resolved;
       const resolvedCat =

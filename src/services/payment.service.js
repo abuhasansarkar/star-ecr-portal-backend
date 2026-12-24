@@ -91,12 +91,13 @@ export async function createPaymentIntent(merchantId, { amount, isTraining = fal
   return serializeIntent(row);
 }
 
-async function loadIntent(merchantId, id, executor = db) {
-  const [row] = await executor
+async function loadIntent(merchantId, id, executor = db, { lock = false } = {}) {
+  const query = executor
     .select()
     .from(paymentIntents)
     .where(and(eq(paymentIntents.id, id), eq(paymentIntents.merchantId, merchantId)))
     .limit(1);
+  const [row] = await (lock ? query.for("update") : query);
   if (!row) throw new ApiError(404, "Card payment not found.");
   return row;
 }
@@ -146,23 +147,29 @@ export async function refreshPaymentIntent(merchantId, id, { deviceId = null } =
   return serializeIntent(row);
 }
 
-/** Stops a payment the customer has not completed, or releases an approval that never became a sale. */
+/**
+ * Stops a payment the customer has not completed, or releases an approval that never became a sale.
+ * The payment stays locked while the provider gives the money back, so a sale that wants to use it
+ * waits (claimIntentForSale) and is then refused.
+ */
 export async function cancelPaymentIntent(merchantId, id, { deviceId = null } = {}) {
-  const row = await loadIntent(merchantId, id);
-  assertDeviceOwnsIntent(row, deviceId);
-  if (row.kind !== "sale") throw new ApiError(400, "Refunds cannot be canceled.");
-  if (row.transactionId) throw new ApiError(409, "This card payment is part of a recorded sale. Refund the sale instead.");
-  if (row.status !== "pending" && row.status !== "approved") return serializeIntent(row);
+  return db.transaction(async (tx) => {
+    const row = await loadIntent(merchantId, id, tx, { lock: true });
+    assertDeviceOwnsIntent(row, deviceId);
+    if (row.kind !== "sale") throw new ApiError(400, "Refunds cannot be canceled.");
+    if (row.transactionId) throw new ApiError(409, "This card payment is part of a recorded sale. Refund the sale instead.");
+    if (row.status !== "pending" && row.status !== "approved") return serializeIntent(row);
 
-  const provider = getPaymentProvider(row.provider);
-  const result = await provider.cancelPayment(row);
-  const status = result?.status && result.status !== "canceled" && FINAL.has(result.status) ? result.status : "canceled";
-  const [updated] = await db
-    .update(paymentIntents)
-    .set({ status, failureReason: status === "canceled" ? "Canceled at the register." : row.failureReason, completedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(paymentIntents.id, row.id), eq(paymentIntents.status, row.status), isNull(paymentIntents.transactionId)))
-    .returning();
-  return serializeIntent(updated || (await loadIntent(merchantId, id)));
+    const provider = getPaymentProvider(row.provider);
+    const result = await provider.cancelPayment(row);
+    const status = result?.status && result.status !== "canceled" && FINAL.has(result.status) ? result.status : "canceled";
+    const [updated] = await tx
+      .update(paymentIntents)
+      .set({ status, failureReason: status === "canceled" ? "Canceled at the register." : row.failureReason, completedAt: new Date(), updatedAt: new Date() })
+      .where(eq(paymentIntents.id, row.id))
+      .returning();
+    return serializeIntent(updated);
+  });
 }
 
 const ORPHAN_AFTER_MINUTES = 30;

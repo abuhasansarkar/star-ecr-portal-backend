@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../config/db.js";
 import { env } from "../config/env.js";
 import { isMailerConfigured, sendMail } from "../config/mailer.js";
@@ -144,13 +144,19 @@ export async function runNotificationChecks(merchantId, { force = false } = {}) 
   // Low margin products check.
   const { getLowMarginPct } = await import("./settings.service.js");
   const lowMarginPct = await getLowMarginPct(merchantId);
+  // Only products that may be low and have no alert yet, so the limit never hides the rest of a large catalog.
+  const netPriceOre = sql`(${products.salePriceOre} / CASE WHEN ${products.isTaxInclusive} THEN 1 + ${products.taxRateBps} / 10000.0 ELSE 1 END)`;
   const lowMarginProducts = await db
     .select({ id: products.id, name: products.name, salePriceOre: products.salePriceOre, purchasePriceOre: products.purchasePriceOre, taxRateBps: products.taxRateBps, isTaxInclusive: products.isTaxInclusive })
     .from(products)
-    .where(and(eq(products.merchantId, merchantId), eq(products.isActive, true), isNull(products.deletedAt), eq(products.trackStock, true)))
+    .where(and(eq(products.merchantId, merchantId), eq(products.isActive, true), isNull(products.deletedAt), eq(products.trackStock, true),
+      gt(products.purchasePriceOre, 0), gt(products.salePriceOre, 0),
+      sql`(${netPriceOre} - ${products.purchasePriceOre}) * 100 < ${netPriceOre} * ${lowMarginPct}::numeric`,
+      sql`NOT EXISTS (SELECT 1 FROM ${notifications} n WHERE n.merchant_id = ${merchantId} AND n.dedupe_key = 'low_margin:' || ${products.id} || ':' || ${String(lowMarginPct)}::text)`
+    ))
+    .orderBy(asc(products.sequence), asc(products.id))
     .limit(200);
   for (const p of lowMarginProducts) {
-    if (p.purchasePriceOre <= 0 || p.salePriceOre <= 0) continue;
     const metrics = calculateProductMetrics({
       salePriceOre: p.salePriceOre,
       purchasePriceOre: p.purchasePriceOre,

@@ -55,11 +55,47 @@ async function pathOf(token, d) {
   return voucherPath({ journalNumber: d.journalNumber, yearPath: await accountingYearPath(token, yearOf(d)), voucherNumber: d.voucherNumber, link: d.voucherLink });
 }
 
-/** Only the draft entries of this voucher: a journal can hold the same number for another accounting year. */
-async function draftEntriesOf(token, d) {
-  const entries = await findDraftEntries(token, d.journalNumber, d.voucherNumber);
+/** A text with the reference of some StarPay voucher (sources.js: SP-, SPC1-, SPX0-, SPI-, ...). */
+const ANY_REFERENCE = /\(SP[A-Z]*\d*-[0-9a-f]+\)/;
+
+/**
+ * This voucher's own entries among `entries`, which only share its number. A number is not enough: e-conomic can use it
+ * again, also in another journal or year. Every line StarPay sends carries the reference, and e-conomic copies the text
+ * to the VAT entries it makes. When the accountant changed the texts, the lines without VAT (the payments) tell: the
+ * same accounts and amounts on the same day. Entries that only look like it stop the work, because taking the voucher
+ * for gone would send it a second time.
+ */
+function ownEntries(d, entries) {
+  const own = entries.filter((e) => e.text.includes(d.reference));
+  if (own.length) return own;
   const date = dateOf(d);
-  return entries.filter((e) => !e.date || !date || e.date === date);
+  const unnamed = entries.filter((e) => (!e.date || !date || e.date === date) && !ANY_REFERENCE.test(e.text));
+  const sent = d.payload?.entries?.financeVouchers ?? [];
+  if (!unnamed.length || !sent.length) return [];
+  const plain = sent.filter((l) => !l.vatAccount);
+  if (plain.length && plain.every((l) => unnamed.some((e) => e.accountNumber === l.account.accountNumber && e.amountOre === Math.round(l.amount * 100)))) return unnamed;
+  if (sent.every((l) => unnamed.some((e) => e.accountNumber === l.account.accountNumber))) {
+    throw new EconomicError("rejected", `Voucher ${d.voucherNumber} was changed in e-conomic, so StarPay cannot tell whether it is the one it sent. Check it in e-conomic.`, 0, "VOUCHER_CHANGED");
+  }
+  return [];
+}
+
+/**
+ * Where the voucher stands in e-conomic now: `{ state: "draft" | "booked" | "missing", entries, voucherNumber }`. The
+ * accountant can give it another number, so when it is not under its own it is looked up by its reference.
+ */
+async function locate(token, d) {
+  const under = async (voucherNumber) => {
+    if (!Number.isInteger(voucherNumber)) return null;
+    const drafts = ownEntries(d, await findDraftEntries(token, d.journalNumber, voucherNumber));
+    if (drafts.length) return { state: "draft", entries: drafts, voucherNumber };
+    const booked = ownEntries(d, await getBookedEntries(token, await accountingYearPath(token, yearOf(d)), voucherNumber));
+    return booked.length ? { state: "booked", entries: booked, voucherNumber } : null;
+  };
+  const here = await under(d.voucherNumber);
+  if (here) return here;
+  const found = await lookup(token, d);
+  return (found && found.voucherNumber !== d.voucherNumber && (await under(found.voucherNumber))) || { state: "missing", entries: [], voucherNumber: d.voucherNumber };
 }
 
 /**
@@ -68,49 +104,53 @@ async function draftEntriesOf(token, d) {
  */
 export async function attach(token, d, { bilag }) {
   if (d.bookedAt) return {};
-  const path = await pathOf(token, d);
-  const { pdf, sha256 } = await bilag();
-  if (pdf.length > MAX_BILAG_BYTES) throw new EconomicError("rejected", "The Bilag is larger than the 9 MB e-conomic accepts.");
-  // Attached already (by an attempt whose answer got lost): the Bilag is the same file, so it is not sent twice.
-  if (!(await getAttachment(token, path))) await uploadAttachment(token, path, pdf, `${d.reference}.pdf`);
-  return { attachedAt: new Date(), attachmentSha256: sha256 };
+  const put = async (voucher) => {
+    const path = await pathOf(token, voucher);
+    const { pdf, sha256 } = await bilag(voucher);
+    if (pdf.length > MAX_BILAG_BYTES) throw new EconomicError("rejected", "The Bilag is larger than the 9 MB e-conomic accepts.");
+    // Attached already (by an attempt whose answer got lost): the Bilag is the same file, so it is not sent twice.
+    if (!(await getAttachment(token, path))) await uploadAttachment(token, path, pdf, `${d.reference}.pdf`);
+    return { attachedAt: new Date(), attachmentSha256: sha256 };
+  };
+  try {
+    return await put(d);
+  } catch (error) {
+    // No such draft any more: booked meanwhile, or given another number.
+    if (error.status !== 404) throw error;
+    const now = await locate(token, d);
+    if (now.state === "booked") return { bookedAt: new Date(), voucherNumber: now.voucherNumber };
+    if (now.state !== "draft" || now.voucherNumber === d.voucherNumber) throw error;
+    const renumbered = { voucherNumber: now.voucherNumber, voucherLink: null };
+    return { ...(await put({ ...d, ...renumbered })), ...renumbered };
+  }
 }
 
 export async function book(token, d) {
-  const entries = await draftEntriesOf(token, d);
-  if (!entries.length) {
-    const booked = await getBookedEntries(token, await accountingYearPath(token, yearOf(d)), d.voucherNumber);
-    if (booked.length) return { bookedAt: new Date() }; // booked by an earlier attempt, or by the accountant
-    throw new EconomicError("rejected", "The voucher is no longer among the drafts in the e-conomic journal.");
-  }
+  const { state, entries, voucherNumber } = await locate(token, d);
+  if (state === "booked") return { bookedAt: new Date(), voucherNumber }; // by an earlier attempt, or by the accountant
+  if (state === "missing") throw new EconomicError("rejected", "The voucher is no longer among the drafts in the e-conomic journal.");
   const entryNumbers = entries.map((e) => e.entryNumber);
   await bookEntries(token, d.journalNumber, entryNumbers, d.bookIdempotencyKey);
-  return { bookedAt: new Date(), externalEntryIds: entryNumbers };
+  return { bookedAt: new Date(), externalEntryIds: entryNumbers, voucherNumber };
 }
 
 export async function verify(token, d) {
-  const [booked, vatAccounts] = await Promise.all([getBookedEntries(token, await accountingYearPath(token, yearOf(d)), d.voucherNumber), getVatAccounts(token)]);
-  const verification = compareBooking(d.lines, booked, vatAccounts);
+  const [now, vatAccounts] = await Promise.all([locate(token, d), getVatAccounts(token)]);
+  const verification = compareBooking(d.lines, now.state === "booked" ? now.entries : [], vatAccounts);
   if (!verification.ok) {
     const error = new EconomicError("rejected", `What e-conomic booked differs from the voucher: ${verification.problems.join("; ")}.`, 0, "VERIFY_MISMATCH");
     error.verification = verification;
     throw error;
   }
-  return { verifiedAt: new Date(), verification };
+  return { verifiedAt: new Date(), verification, voucherNumber: now.voucherNumber };
 }
 
-/** Where the voucher stands in e-conomic now: "draft", "booked" or "missing". */
-export async function bookingState(token, d) {
-  if (!Number.isInteger(d.voucherNumber)) return { state: "missing", entries: [] };
-  const entries = await draftEntriesOf(token, d);
-  if (entries.length) return { state: "draft", entries };
-  const booked = await getBookedEntries(token, await accountingYearPath(token, yearOf(d)), d.voucherNumber);
-  return { state: booked.length ? "booked" : "missing", entries: [] };
-}
+/** Where the voucher stands in e-conomic now: "draft", "booked" or "missing", with its number (which can change). */
+export const bookingState = locate;
 
 /** Deletes the voucher's draft entries. Returns false when the voucher was booked meanwhile. */
 export async function deleteDraft(token, d) {
-  const { state, entries } = await bookingState(token, d);
+  const { state, entries } = await locate(token, d);
   if (state === "booked") return false;
   for (const e of entries) await deleteDraftEntry(token, e.entryNumber);
   return true;

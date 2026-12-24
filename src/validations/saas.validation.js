@@ -192,6 +192,7 @@ export const merchantSettingsSchema = z.object({
           cash: z.boolean().optional(),
           registers: z.boolean().optional(),
           billing: z.boolean().optional(),
+          margin: z.boolean().optional(),
         })
         .strict()
         .optional(),

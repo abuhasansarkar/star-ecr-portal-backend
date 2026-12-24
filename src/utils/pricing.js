@@ -22,7 +22,9 @@ export function parseMoneyInputToDkk(value) {
   if (!trimmed) return null;
 
   if (trimmed.includes(",") && trimmed.includes(".")) {
-    // Danish format: "1.234,50" (period = thousands, comma = decimal)
+    // Danish format: "1.234,50" (period = thousands, comma = decimal). English "1,234.5" is refused:
+    // read as Danish it would become 1.23.
+    if (trimmed.lastIndexOf(",") < trimmed.lastIndexOf(".")) return null;
     trimmed = trimmed.replace(/\./g, "").replace(",", ".");
   } else if (trimmed.includes(",")) {
     trimmed = trimmed.replace(",", ".");
