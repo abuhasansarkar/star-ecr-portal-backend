@@ -21,6 +21,12 @@ import { systemRoutes } from "./platform/system.js";
  * (services/platformPolicy.js); a merchant, team member or register never gets past `platformOnly`.
  */
 export const adminRouter = Router();
+// Without a body Express leaves req.body undefined; the routes then answer which field is missing.
+const emptyBody = (req, _res, next) => {
+  req.body ??= {};
+  next();
+};
+adminRouter.use(emptyBody);
 
 // Public: the invited person opens the secret link (rate-limited in app.js).
 adminRouter.get("/invitations/lookup", validate(invitationTokenQuerySchema), handle((req) => lookupStaffInvitation(req.query.token)));
@@ -42,6 +48,7 @@ adminRouter.use("/support", platformOnly("tickets"), staffSupport);
 
 /** /api/v1/support: the merchant owner's own tickets and support access. */
 export const supportRouter = Router();
+supportRouter.use(emptyBody);
 supportRouter.use(requireAuth, rejectDevices, (req, _res, next) => {
   if (req.actor || req.user.role !== "merchant") fail("Merchant owner required.", 403);
   next();

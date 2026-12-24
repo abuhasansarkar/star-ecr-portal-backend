@@ -146,7 +146,7 @@ export const updateWhitelistSchema = z.object({
   body: z
     .object({
       isActive: z.boolean().optional(),
-      merchantName: z.string().trim().min(2, "Merchant name must be at least 2 characters").optional(),
+      merchantName: z.string().trim().min(2, "Merchant name must be at least 2 characters").max(255).optional(),
       notes: z.string().trim().max(500).optional(),
       country: z.string().trim().regex(/^[A-Za-z]{2}$/, "Country must be a 2-letter ISO code").optional(),
       registrationNumber: z.string().trim().min(2).max(64).optional(),

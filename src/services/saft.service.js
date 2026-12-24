@@ -143,8 +143,14 @@ const SOFTWARE_VERSION = APP_VERSION;
 
 // ---------------------------------------------------------------- formatting helpers
 
+// Characters XML 1.0 does not allow, not even escaped (a barcode scanner or an import can leave them in a name).
+// eslint-disable-next-line no-control-regex
+const NOT_XML = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g;
+
 function escapeXml(value) {
   return String(value ?? "")
+    .toWellFormed()
+    .replace(NOT_XML, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -183,13 +189,14 @@ function paymentBasicId(code) {
 function predefinedPaymentCode(code) {
   const c = String(code || "").toUpperCase();
   if (c === "CASH" || c === "KONTANT") return "12001";
+  // Before the cards: GIFTCARD, GAVEKORT and CREDITNOTE contain CARD, KORT and CREDIT.
+  if (/GIFT|GAVEKORT/.test(c)) return "12005";
+  if (/CREDIT_?-?NOTE|TILGODE/.test(c)) return "12010";
   if (/MOBILEPAY|VIPPS|MOBILE|APPLEPAY|GOOGLEPAY/.test(c)) return "12011";
   if (/CREDIT|VISA|MASTERCARD|AMEX|DINERS/.test(c)) return "12003";
   if (/DANKORT|DEBIT|CARD|KORT/.test(c)) return "12002";
-  if (/GIFT|GAVEKORT/.test(c)) return "12005";
   if (/BANK|TRANSFER|OVERFORSEL/.test(c)) return "12004";
   if (/CHECK|CHEQUE/.test(c)) return "12009";
-  if (/CREDITNOTE|TILGODE/.test(c)) return "12010";
   if (/DEPOSIT|PANT/.test(c)) return "12008";
   return "12999";
 }

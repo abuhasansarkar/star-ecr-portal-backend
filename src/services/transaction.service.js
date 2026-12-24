@@ -132,12 +132,15 @@ async function loadTransactionDetail(executor, txRow) {
   return serializeTransaction(txRow, lines, payments);
 }
 
+// The shift is locked (shared) until the sale is saved: closeShift takes it FOR UPDATE, so the cash of a
+// sale or refund is either in the count or refused, never added to a shift that was closed meanwhile.
 async function assertShiftOpen(tx, merchantId, shiftId) {
   if (!shiftId) return;
   const [shiftRow] = await tx
     .select({ endTime: shifts.endTime })
     .from(shifts)
     .where(and(eq(shifts.id, shiftId), eq(shifts.merchantId, merchantId)))
+    .for("share")
     .limit(1);
   if (shiftRow?.endTime) {
     throw new ApiError(409, "Selected shift is already closed. Open a new shift before recording sales.");
@@ -153,6 +156,7 @@ async function tillShift(tx, merchantId, deviceId, shiftId) {
     .select({ id: shifts.id })
     .from(shifts)
     .where(and(eq(shifts.merchantId, merchantId), eq(shifts.deviceId, deviceId), isNull(shifts.endTime)))
+    .for("share")
     .limit(1);
   if (shiftId && shiftId !== open?.id) {
     throw new ApiError(409, "This is not the open shift of this register. Send this register's own shift, or leave shiftId out.");
@@ -646,9 +650,10 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
   // Taken from the request as sent, before the server fills in the till's shift, so a resend matches.
   const fingerprint = payload.clientTransactionId && isPilotMerchant(merchantId) ? checkoutFingerprint(payload) : null;
   return db.transaction(async (tx) => {
+    // Same lock as sales and always first: two copies of one refund request are handled one after the
+    // other, and refunds with and without a key cannot wait for each other.
+    await lockMerchantReceipts(tx, merchantId);
     if (payload.clientTransactionId) {
-      // Same lock as sales, so two copies of one refund request are handled one after the other.
-      await lockMerchantReceipts(tx, merchantId);
       const [done] = await tx
         .select()
         .from(posTransactions)
@@ -755,7 +760,7 @@ export async function refundPosTransaction(merchantId, transactionId, payload = 
     let refundShiftId = payload.shiftId ?? null;
     // A till always uses its own drawer (set above); only the portal falls back to the sale's open shift.
     if (!refundShiftId && orig.shiftId && !fromTill) {
-      const [saleShift] = await tx.select({ endTime: shifts.endTime }).from(shifts).where(eq(shifts.id, orig.shiftId)).limit(1);
+      const [saleShift] = await tx.select({ endTime: shifts.endTime }).from(shifts).where(eq(shifts.id, orig.shiftId)).for("share").limit(1);
       if (saleShift && !saleShift.endTime) refundShiftId = orig.shiftId;
     }
     if (fromTill && payload.deviceId && !refundShiftId && !orig.isTraining) {

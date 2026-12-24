@@ -91,6 +91,8 @@ function sharedRoutes(router) {
       let status = option(req.body.status ?? t.status, STATUSES);
       const priority = option(req.body.priority ?? t.priority, PRIORITIES);
       if (!req.platform && (!["open", "closed"].includes(status) || priority !== t.priority)) fail("Staff only.", 403);
+      // For the merchant "open" means reopen; it must not take a ticket away from the team working on it.
+      if (!req.platform && status === "open" && t.status !== "open" && !DONE.includes(t.status)) fail("This ticket is already open.", 409);
       if (status === "escalated" && t.status !== "escalated") fail("Choose the team to escalate to.", 400);
       // A reopened ticket goes back to the agent who had it.
       if (status === "open" && DONE.includes(t.status) && t.assigned_to) status = "assigned";
