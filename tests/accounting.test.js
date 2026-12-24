@@ -842,6 +842,66 @@ async function run() {
     assert(row.status === "sent" && vouchersFor(row.reference).length === 1, "when the accounts are chosen it is sent by itself", JSON.stringify([row.status, row.last_error]));
     await settings({ autoSend: false, bookingMode: "draft", inventory: false });
 
+    // =============================== A CHOSEN START DAY, AND THE TABS ===============================
+    const ago = (days) => new Intl.DateTimeFormat("en-CA", { timeZone: env.DEFAULT_TIMEZONE }).format(new Date(Date.now() - days * 86_400_000));
+    const setZDay = async (id, days) => {
+      const c = await pool.connect();
+      try {
+        await c.query("SET session_replication_role = replica");
+        await c.query("UPDATE z_reports SET created_at = NOW() - make_interval(days => $2) WHERE id = $1", [id, days]);
+      } finally {
+        await c.query("SET session_replication_role = DEFAULT");
+        c.release();
+      }
+    };
+    const zOlder = await quickZ();
+    const zChosen = await quickZ();
+    const zEmpty = await closeDay();
+    await setZDay(zOlder.id, 5);
+    await setZDay(zChosen.id, 3);
+    const tabList = async (status) => (await api("GET", `${API}/z-reports?limit=100${status ? `&status=${status}` : ""}`)).json.data;
+    const has = (data, z) => data.items.some((i) => i.id === z.id);
+    assert(has(await tabList("empty"), zEmpty) && has(await tabList("unsent"), zChosen) && !has(await tabList("unsent"), zEmpty), "a report without sales has its own tab, apart from those not sent");
+
+    const badDay = await settings({ autoSend: true, autoSendFrom: "2026-02-31", bookingMode: "draft", inventory: false });
+    assert(badDay.status === 400, "a day that does not exist is refused", JSON.stringify(badDay.json));
+    const future = await settings({ autoSend: true, autoSendFrom: ago(-2), bookingMode: "draft", inventory: false });
+    await autoSendNew();
+    assert(future.status === 200 && !(await deliveryOf(zChosen.id)) && !(await deliveryOf(zOlder.id)), "with a start day ahead nothing is sent yet", JSON.stringify(future.json));
+
+    const chosen = await settings({ autoSend: true, autoSendFrom: ago(4), bookingMode: "draft", inventory: false });
+    const autoStart = new Date(chosen.json.data.settings.autoSendFrom);
+    const localStart = new Intl.DateTimeFormat("en-GB", { timeZone: env.DEFAULT_TIMEZONE, dateStyle: "short", timeStyle: "short" }).format(autoStart);
+    assert(new Intl.DateTimeFormat("en-CA", { timeZone: env.DEFAULT_TIMEZONE }).format(autoStart) === ago(4) && localStart.endsWith("00:00"), "the chosen day starts at local midnight", localStart);
+    for (let i = 0; i < 5; i++) await autoSendNew(); // 20 at a time
+    row = await deliveryOf(zChosen.id);
+    assert(row?.status === "sent" && vouchersFor(row.reference).length === 1 && !(await deliveryOf(zOlder.id)), "reports from the chosen day on are sent, older ones are not", JSON.stringify([row?.status, row?.last_error]));
+
+    const emptyItem = (await tabList("empty")).items.find((i) => i.id === zEmpty.id);
+    assert(
+      (await deliveryOf(zEmpty.id))?.status === "failed" && emptyItem && emptyItem.delivery === null && !(await notifications()).some((n) => n.data?.zReportId === zEmpty.id),
+      "a report without sales is not shown as failed, and the owner is not alerted",
+      JSON.stringify(emptyItem)
+    );
+    const kept = await settings({ autoSend: true, autoSendFrom: ago(4), bookingMode: "book", inventory: false });
+    const omitted = await settings({ autoSend: true, bookingMode: "draft", inventory: false });
+    assert([kept, omitted].every((r) => r.json.data.settings.autoSendFrom === autoStart.toISOString()), "saving other settings keeps the start");
+
+    const everything = await tabList();
+    const tabs = await Promise.all(["unsent", "draft", "booked", "attention", "empty"].map(async (s) => [s, await tabList(s)]));
+    assert(
+      tabs.every(([s, x]) => x.pagination.total === everything.counts[s] && x.items.length === Math.min(100, x.pagination.total)) &&
+        tabs.reduce((n, [, x]) => n + x.pagination.total, 0) === everything.counts.all && everything.counts.all === everything.pagination.total,
+      "every Z-report is in exactly one tab, and the counts match",
+      JSON.stringify(everything.counts)
+    );
+    assert(
+      tabs[1][1].items.every((i) => i.delivery.status === "sent" && !i.delivery.bookedAt) && tabs[2][1].items.length > 0 && tabs[2][1].items.every((i) => i.delivery.bookedAt) && tabs[4][1].items.every((i) => i.problems.some((p) => p.code === "empty")),
+      "drafts, booked reports and reports without sales are told apart"
+    );
+    assert((await api("GET", `${API}/z-reports?status=nonsense`)).status === 400, "an unknown tab is refused");
+    await settings({ autoSend: false, bookingMode: "draft", inventory: false });
+
     // =============================== STOCK ===============================
     const tax25 = await api("POST", "/api/v1/taxes", { name: `Moms ${stamp}`, rate: "25", isDefault: false, isActive: true });
     const cat = await api("POST", "/api/v1/categories", { name: `Varer ${stamp}`, sequence: 1, isActive: true });

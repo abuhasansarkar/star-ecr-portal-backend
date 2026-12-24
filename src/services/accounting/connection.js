@@ -9,6 +9,7 @@ import { env } from "../../config/env.js";
 import { accountingConnectRequests, accountingConnections, cashMovements, paymentMethods, products, revenueAccounts, shifts, taxes, user, zReports } from "../../db/schema.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { recordConfigAudit } from "../../utils/audit.js";
+import { localDateString, startOfLocalDay } from "../../utils/localDate.js";
 import { errorFields, log } from "../../utils/logger.js";
 import { isEncryptionKey, open, seal } from "../../utils/secretBox.js";
 import { createNotification } from "../notification.service.js";
@@ -619,6 +620,18 @@ export async function saveMapping(merchantId, provider, mapping, actorUserId) {
  * Automatic sending, booking mode and stock bookkeeping. Turning automatic sending (or stock) on starts from now:
  * reports made before are sent by hand, so nothing already booked another way is sent again.
  */
+/**
+ * The moment automatic sending counts from. A chosen day starts at local midnight; the day that is already set, or no
+ * day at all, keeps the moment it was turned on.
+ */
+function autoSendStart(old, values, now) {
+  if (!values.autoSend) return null;
+  const current = old.autoSend ? old.autoSendFrom : null;
+  const day = values.autoSendFrom;
+  if (day && !(current && localDateString(new Date(current)) === day)) return startOfLocalDay(day).toISOString();
+  return current ?? now;
+}
+
 export async function saveSettings(merchantId, provider, values, actorUserId) {
   await db.transaction(async (tx) => {
     const before = await loadConnection(merchantId, tx);
@@ -627,7 +640,7 @@ export async function saveSettings(merchantId, provider, values, actorUserId) {
     const now = new Date().toISOString();
     const settings = {
       autoSend: values.autoSend,
-      autoSendFrom: values.autoSend ? (old.autoSend && old.autoSendFrom ? old.autoSendFrom : now) : null,
+      autoSendFrom: autoSendStart(old, values, now),
       bookingMode: values.bookingMode,
       inventory: values.inventory,
       inventoryFrom: values.inventory ? (old.inventory && old.inventoryFrom ? old.inventoryFrom : now) : null,
@@ -644,8 +657,8 @@ export async function saveSettings(merchantId, provider, values, actorUserId) {
       entityType: "accounting_settings",
       entityId: PROVIDERS[provider].slug,
       action: before.settings && Object.keys(before.settings).length ? "update" : "create",
-      oldValues: { autoSend: old.autoSend, bookingMode: old.bookingMode, inventory: old.inventory },
-      newValues: { autoSend: settings.autoSend, bookingMode: settings.bookingMode, inventory: settings.inventory },
+      oldValues: { autoSend: old.autoSend, autoSendFrom: old.autoSendFrom, bookingMode: old.bookingMode, inventory: old.inventory },
+      newValues: { autoSend: settings.autoSend, autoSendFrom: settings.autoSendFrom, bookingMode: settings.bookingMode, inventory: settings.inventory },
     });
   });
   return getOverview(merchantId, provider, actorUserId);

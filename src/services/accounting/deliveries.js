@@ -157,21 +157,56 @@ function groupDeliveries(rows) {
   return { current, history };
 }
 
-/** Z-reports, newest first, with the lines that would be booked and what happened to each in these books. */
-export async function listZReportsForAccounting(merchantId, provider, { page = 1, limit = 10 } = {}) {
+/** Automatic sending came to a report with nothing to book. Not a failure: the portal shows it as "No sales to book". */
+const nothingToBook = (x) => x?.status === "failed" && !prepared(x) && (x.payload?.problems ?? []).some((p) => p.code === "empty");
+
+/** The same for a report nobody tried to send: no receipts, no cash in or out and no cash difference (see facts.js). */
+const isEmptyReport = sql`(${zReports.transactionCount} = 0 AND COALESCE(${zReports.cashInOre}, 0) = 0 AND COALESCE(${zReports.cashOutOre}, 0) = 0
+  AND NOT EXISTS (
+    SELECT 1 FROM shifts s
+    LEFT JOIN z_reports p ON p.merchant_id = ${zReports.merchantId} AND p.scope_key = ${zReports.scopeKey} AND p.z_number = ${zReports.zNumber} - 1
+    WHERE s.merchant_id = ${zReports.merchantId} AND s.device_id IS NOT DISTINCT FROM ${zReports.deviceId}
+      AND s.end_time <= ${zReports.periodEnd} AND (p.id IS NULL OR s.end_time > p.period_end) AND COALESCE(s.cash_difference_ore, 0) <> 0))`;
+
+/** The tab a Z-report belongs to in the portal: exactly one each, so the counts add up. */
+const reportTab = sql`CASE
+  WHEN ${d.id} IS NULL THEN CASE WHEN ${isEmptyReport} THEN 'empty' ELSE 'unsent' END
+  WHEN ${d.status} = 'sent' THEN CASE WHEN ${d.bookedAt} IS NOT NULL THEN 'booked' ELSE 'draft' END
+  WHEN ${d.status} = 'sending' THEN 'unsent'
+  WHEN ${d.status} = 'failed' AND ${d.payload}->'problems' @> '[{"code":"empty"}]'::jsonb THEN 'empty'
+  ELSE 'attention' END`;
+
+/**
+ * Z-reports, newest first, with the lines that would be booked and what happened to each in these books. `status`
+ * keeps one tab; `counts` always covers all of them.
+ */
+export async function listZReportsForAccounting(merchantId, provider, { page = 1, limit = 10, status } = {}) {
   const row = await loadConnection(merchantId);
   const connection = row?.provider === provider ? row : null;
-  const [rows, [{ total }]] = await Promise.all([
+  const inBooks = and(eq(d.zReportId, zReports.id), eq(d.provider, provider), eq(d.agreementNumber, connection?.agreementNumber ?? -1), inForce);
+  const [rows, tabs] = await Promise.all([
     db
       .select({ z: zReports, registerName: posRegisters.name })
       .from(zReports)
       .leftJoin(posRegisters, eq(posRegisters.id, zReports.deviceId))
-      .where(eq(zReports.merchantId, merchantId))
+      .leftJoin(d, inBooks)
+      .where(and(eq(zReports.merchantId, merchantId), status ? sql`${reportTab} = ${status}` : undefined))
       .orderBy(desc(zReports.createdAt))
       .limit(limit)
       .offset((page - 1) * limit),
-    db.select({ total: sql`COUNT(*)::int` }).from(zReports).where(eq(zReports.merchantId, merchantId)),
+    db
+      .select({ tab: reportTab, total: sql`COUNT(*)::int` })
+      .from(zReports)
+      .leftJoin(d, inBooks)
+      .where(eq(zReports.merchantId, merchantId))
+      .groupBy(sql`1`),
   ]);
+  const counts = { all: 0, unsent: 0, draft: 0, booked: 0, attention: 0, empty: 0 };
+  for (const x of tabs) {
+    counts[x.tab] = x.total;
+    counts.all += x.total;
+  }
+  const total = counts[status ?? "all"];
   const reports = rows.map((r) => r.z);
   const ids = reports.map((z) => z.id);
   const [deliveries, periods, facts] = await Promise.all([
@@ -201,10 +236,11 @@ export async function listZReportsForAccounting(merchantId, provider, { page = 1
         lines: previewLines(current && prepared(current) ? linesOf(current) : preview.lines),
         problems: preview.problems,
         checks: preview.checks ?? null,
-        delivery: serializeDelivery(current),
+        delivery: nothingToBook(current) ? null : serializeDelivery(current),
         history: history.map(serializeHistory),
       };
     }),
+    counts,
     pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   };
 }
@@ -1027,7 +1063,8 @@ async function recordNotPrepared(merchantId, provider, source, error) {
       .onConflictDoNothing()
       .returning();
   }
-  if (row) await notifyNotSent(row, sourceTitle(source), row.attempts, status);
+  // A day without sales is nothing the owner has to act on.
+  if (row && !nothingToBook(row)) await notifyNotSent(row, sourceTitle(source), row.attempts, status);
 }
 
 /** Providers whose vouchers the background job sends by itself. */
@@ -1035,7 +1072,7 @@ const AUTO_PROVIDERS = ["economic", "dinero"];
 
 /**
  * Background job: sends new Z-reports (and, with stock bookkeeping, days of stock adjustments) of merchants who turned
- * on automatic sending, from the moment they turned it on. Sources with a replaced voucher are left to people: a
+ * on automatic sending, from the day they chose (or the moment they turned it on). Sources with a replaced voucher are left to people: a
  * correction is sent when someone has fixed what was wrong.
  */
 export async function autoSendNew() {
@@ -1060,12 +1097,14 @@ export async function autoSendNew() {
   for (const r of reports) sources.push({ merchantId: r.merchant_id, provider: r.provider, load: () => loadZSource(r.merchant_id, r.id) });
 
   const { rows: stocked } = await db.execute(sql`
-    SELECT c.merchant_id, c.provider, c.agreement_number, c.settings->>'inventoryFrom' AS inventory_from
+    SELECT c.merchant_id, c.provider, c.agreement_number, c.settings->>'inventoryFrom' AS inventory_from, c.settings->>'autoSendFrom' AS auto_send_from
     FROM accounting_connections c
     WHERE c.status = 'active' AND c.provider IN (${providerList}) AND c.mapping IS NOT NULL
       AND (c.settings->>'autoSend') = 'true' AND (c.settings->>'inventory') = 'true'`);
   for (const c of stocked) {
-    const days = await listInventoryDays(c.merchant_id, localDateString(new Date(c.inventory_from)), { limit: 10 });
+    // Not before stock bookkeeping, and not before the day automatic sending starts.
+    const from = [c.inventory_from, c.auto_send_from].map((x) => localDateString(new Date(x))).sort().at(-1);
+    const days = await listInventoryDays(c.merchant_id, from, { limit: 10 });
     for (const day of days.reverse()) {
       const source = { type: "inventory_day", merchantId: c.merchant_id, day };
       const existing = await currentDelivery(c.merchant_id, c.provider, c.agreement_number, source);

@@ -1,5 +1,13 @@
 import { z } from "zod";
 
+/** A real calendar day, so 2026-02-31 is refused. */
+const day = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Use the format YYYY-MM-DD.")
+  .refine((value) => {
+    const time = Date.parse(`${value}T00:00:00Z`);
+    return !Number.isNaN(time) && new Date(time).toISOString().startsWith(value);
+  }, "This date does not exist.");
 const number = z.number().int().min(1).max(2_147_483_647);
 
 /** Shared by e-conomic and Dinero. Key: VAT rate in basis points, e.g. "2500". vatCode null = no VAT code (0% only). */
@@ -44,8 +52,10 @@ export const dineroMappingSchema = z.object({
 
 export const chooseOrganizationSchema = z.object({ body: z.object({ organizationId: number }) });
 
+/** `status`: only the reports of one tab in the portal; left out = all. */
 export const accountingZReportsSchema = z.object({
   query: z.object({
+    status: z.enum(["unsent", "draft", "booked", "attention", "empty"]).optional(),
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(10),
   }),
@@ -59,12 +69,14 @@ export const sendZReportSchema = z.object({
 
 export const confirmSentSchema = z.object({ params: z.object({ id: z.string().uuid() }) });
 
-/** Automatic sending, and whether StarPay books the vouchers ("book") or leaves them as drafts for the accountant. */
+/**
+ * `autoSendFrom`: Z-reports made on this local day or later are sent automatically; left out = from now on.
+ * Automatic sending, and whether StarPay books the vouchers ("book") or leaves them as drafts for the accountant.
+ */
 export const settingsSchema = z.object({
-  body: z.object({ autoSend: z.boolean(), bookingMode: z.enum(["draft", "book"]), inventory: z.boolean() }),
+  body: z.object({ autoSend: z.boolean(), autoSendFrom: day.optional(), bookingMode: z.enum(["draft", "book"]), inventory: z.boolean() }),
 });
 
-const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use the format YYYY-MM-DD.");
 const reason = z.string().trim().min(3).max(500);
 
 export const zReportParamSchema = z.object({ params: z.object({ id: z.string().uuid() }) });
