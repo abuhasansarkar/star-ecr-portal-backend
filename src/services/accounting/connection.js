@@ -341,7 +341,7 @@ export async function finishDineroConnect(merchantId, actorUserId, { code, state
   const toApi = (error) => {
     throw toApiError(error, "dinero");
   };
-  const tokens = await dinero.exchangeCode(code).catch(toApi);
+  const tokens = await dinero.exchangeCode(code, state).catch(toApi);
   if (!tokens.refreshToken) throw new ApiError(409, "Visma did not give StarPay lasting access. Connect again and accept all the access StarPay asks for.");
   const organizations = await dinero.listOrganizations(tokens.accessToken).catch(toApi);
   if (!organizations.length) throw new ApiError(409, "This Visma login has no Dinero company.");

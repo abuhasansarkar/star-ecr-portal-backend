@@ -71,16 +71,17 @@ const fake = {
   vouchers: [],
   files: [],
   entries: [],
-  logins: new Map(), // code -> organization ids
+  challenge: null, // the PKCE challenge of the latest "Connect"
+  logins: new Map(), // code -> { organization ids, PKCE challenge }
   refresh: new Map(), // refresh token -> organization ids
   access: new Map(), // access token -> organization ids
   orgs: {},
   seq: 0,
 };
-/** A person signing in at Visma: returns the code Visma would put in the redirect. */
-const vismaLogin = (orgIds) => {
+/** A person signing in at Visma, from an address with this PKCE challenge: returns the code Visma would put in the redirect. */
+const vismaLogin = (orgIds, challenge = fake.challenge) => {
   const code = `C0DE${++fake.seq}${crypto.randomBytes(16).toString("hex")}`;
-  fake.logins.set(code, orgIds);
+  fake.logins.set(code, { orgIds, challenge });
   return code;
 };
 
@@ -150,9 +151,11 @@ const fakeServer = http.createServer(async (req, res) => {
       return send(200, { access_token: accessToken, expires_in: 3600, token_type: "Bearer", refresh_token: refreshToken, scope: "dineropublicapi:read dineropublicapi:write offline_access" });
     };
     if (form.get("grant_type") === "authorization_code") {
-      const orgIds = fake.logins.get(form.get("code"));
+      const { orgIds, challenge } = fake.logins.get(form.get("code")) || {};
       fake.logins.delete(form.get("code"));
-      if (!orgIds || form.get("redirect_uri") !== env.DINERO_REDIRECT_URI) return send(400, { error: "invalid_grant" });
+      const verifier = form.get("code_verifier") || "";
+      const proven = /^[\w.~-]{43,128}$/.test(verifier) && crypto.createHash("sha256").update(verifier).digest("base64url") === challenge;
+      if (!orgIds || !proven || form.get("redirect_uri") !== env.DINERO_REDIRECT_URI) return send(400, { error: "invalid_grant" });
       const refreshToken = `ref-${++fake.seq}`;
       fake.refresh.set(refreshToken, orgIds);
       return issue(orgIds, refreshToken);
@@ -424,6 +427,11 @@ async function run() {
     const start = await api("POST", `${API}/connect`);
     const authorize = new URL(start.json.data.url);
     const state = authorize.searchParams.get("state");
+    fake.challenge = authorize.searchParams.get("code_challenge");
+    assert(
+      /^[\w-]{43}$/.test(fake.challenge || "") && authorize.searchParams.get("code_challenge_method") === "S256" && fake.challenge !== crypto.createHash("sha256").update(state).digest("base64url"),
+      "connect sends a PKCE challenge that the state alone does not explain"
+    );
     assert(
       authorize.origin + authorize.pathname === `${FAKE}/connect/authorize` &&
         authorize.searchParams.get("client_id") === "isv_StarPayTest" &&
@@ -1044,8 +1052,14 @@ async function run() {
     const [gone] = (await executeQuery(`SELECT * FROM accounting_connections WHERE merchant_id = $1`, [merchantId])).rows;
     assert(offNow.json.data.connection.status === "disconnected" && gone.grant_token_encrypted === null && gone.access_token_encrypted === null && (await send(z1.id)).status === 409, "disconnecting deletes the tokens");
 
+    const newState = async () => {
+      const { searchParams } = new URL((await api("POST", `${API}/connect`)).json.data.url);
+      fake.challenge = searchParams.get("code_challenge");
+      return searchParams.get("state");
+    };
+
     // A login that opens several companies.
-    const start2 = new URL((await api("POST", `${API}/connect`)).json.data.url).searchParams.get("state");
+    const start2 = await newState();
     const choose = await api("GET", `${API}/callback?code=${vismaLogin([1001, 1002, 2001])}&state=${start2}`);
     const picking = (await api("GET", API)).json.data;
     assert(choose.location.endsWith("dinero=choose") && picking.organizations?.length === 3 && picking.organizations.find((o) => o.id === 2001)?.hasPro === false && picking.connection.status === "disconnected", "several companies: the portal asks which one", JSON.stringify(picking.organizations));
@@ -1059,7 +1073,7 @@ async function run() {
 
     // The only company has no Pro.
     await api("POST", `${API}/disconnect`);
-    const start3 = new URL((await api("POST", `${API}/connect`)).json.data.url).searchParams.get("state");
+    const start3 = await newState();
     const noPro = await api("GET", `${API}/callback?code=${vismaLogin([2001])}&state=${start3}`);
     const cancelled = await api("GET", `${API}/callback?error=access_denied&state=${start3}`);
     assert(noPro.location.endsWith("dinero=nopro") && cancelled.location.endsWith("dinero=cancelled"), "no Pro, and a cancel at Visma, are told apart");

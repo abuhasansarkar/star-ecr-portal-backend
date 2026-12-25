@@ -7,6 +7,7 @@
  * it could book the Z-report twice. The Bilag file the voucher refers to can be found again, though: the file archive
  * names the vouchers each file is linked to (providers/dinero.js uses that to settle an unknown outcome).
  */
+import crypto from "node:crypto";
 import { env } from "../../config/env.js";
 import { ProviderError } from "./errors.js";
 
@@ -96,6 +97,14 @@ async function call(accessToken, method, path, { body, form, creates = false, em
 
 // ---------------------------------------------------------------- Visma Connect (OAuth)
 
+/**
+ * PKCE: the secret that proves the code is redeemed by the server that asked for it. StarPay's Visma application
+ * requires it. It is derived from the one-time state with a server key, so nothing extra is stored, and the state in
+ * the address does not reveal it.
+ */
+const codeVerifier = (state) => crypto.createHmac("sha256", env.ACCOUNTING_ENCRYPTION_KEY).update(`dinero-pkce:${state}`).digest("base64url");
+const codeChallenge = (state) => crypto.createHash("sha256").update(codeVerifier(state)).digest("base64url");
+
 /** Visma Connect's page where the merchant signs in and gives StarPay access. It returns to DINERO_REDIRECT_URI. */
 export function authorizeUrl(state) {
   const query = new URLSearchParams({
@@ -106,6 +115,8 @@ export function authorizeUrl(state) {
     scope: SCOPES,
     redirect_uri: env.DINERO_REDIRECT_URI,
     state,
+    code_challenge: codeChallenge(state),
+    code_challenge_method: "S256",
     ui_locales: "da-DK",
   });
   return `${env.DINERO_AUTH_BASE_URL}/connect/authorize?${query}`;
@@ -144,8 +155,9 @@ async function tokenRequest(params) {
   throw new DineroError("rejected", String(json?.error_description || json?.error || `Visma Connect refused (${res.status}).`).slice(0, 300), res.status);
 }
 
-/** The code from the redirect, for an access token (about an hour) and a refresh token (a year, reusable). */
-export const exchangeCode = (code) => tokenRequest({ grant_type: "authorization_code", code, redirect_uri: env.DINERO_REDIRECT_URI });
+/** The code from the redirect (and the state it came with), for an access token (about an hour) and a refresh token (a year, reusable). */
+export const exchangeCode = (code, state) =>
+  tokenRequest({ grant_type: "authorization_code", code, redirect_uri: env.DINERO_REDIRECT_URI, code_verifier: codeVerifier(state) });
 
 /** A new access token. The answer may carry a new refresh token too; null means keep the old one. */
 export const refreshTokens = (refreshToken) => tokenRequest({ grant_type: "refresh_token", refresh_token: refreshToken });
