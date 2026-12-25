@@ -129,8 +129,19 @@ export async function handleCallback(req, res) {
 /**
  * Visma Connect sends the browser here after the person decided: ?code=...&state=... when access was given,
  * ?error=access_denied when not. The code is exchanged here, so no token reaches the portal's address bar.
- * Outcomes: connected | choose (several companies: pick one in the portal) | cancelled | nopro | signin | failed.
+ * Outcomes: connected | choose (several companies: pick one in the portal) | cancelled | signin | failed, or one of
+ * DINERO_OUTCOMES. The log line has what Visma or Dinero answered.
  */
+const DINERO_OUTCOMES = {
+  DINERO_NO_PRO: "nopro",
+  CONNECT_EXPIRED: "expired", // no matching request: too late, another person, or already used
+  DINERO_REFUSED: "refused", // Visma sent the browser back with an error instead of a code
+  DINERO_TOKEN: "token", // Visma did not exchange the code
+  DINERO_NO_REFRESH: "norefresh", // no refresh token: offline access is off in the Visma application
+  DINERO_COMPANIES: "companies", // Dinero did not list the companies
+  DINERO_NO_COMPANY: "nocompany",
+};
+const shortText = (value) => (typeof value === "string" ? value.replace(/[^\x20-\x7e]/g, " ").slice(0, 200) : undefined);
 export async function handleDineroCallback(req, res) {
   let outcome;
   try {
@@ -139,6 +150,8 @@ export async function handleDineroCallback(req, res) {
     const { code, state, error } = req.query;
     if (error === "access_denied") {
       outcome = "cancelled";
+    } else if (error) {
+      throw new ApiError(400, `Visma refused: ${[shortText(error), shortText(req.query.error_description)].filter(Boolean).join(": ")}`, [{ code: "DINERO_REFUSED" }]);
     } else {
       if (typeof code !== "string" || !/^[\w.~-]{8,2048}$/.test(code) || typeof state !== "string" || !/^[\w-]{20,128}$/.test(state)) {
         throw new ApiError(400, "No answer from Dinero.");
@@ -147,9 +160,13 @@ export async function handleDineroCallback(req, res) {
     }
   } catch (error) {
     const status = error?.statusCode ?? 500;
-    const noPro = Array.isArray(error?.errors) && error.errors.some((e) => e?.code === "DINERO_NO_PRO");
-    outcome = status === 401 ? "signin" : noPro ? "nopro" : "failed";
-    log(status >= 500 ? "error" : "warn", "Connecting Dinero failed", { requestId: req.id, ...(status >= 500 ? errorFields(error) : { error: error.message }) });
+    const known = Array.isArray(error?.errors) ? error.errors.map((e) => DINERO_OUTCOMES[e?.code]).find(Boolean) : undefined;
+    outcome = status === 401 ? "signin" : known ?? "failed";
+    log(status >= 500 ? "error" : "warn", "Connecting Dinero failed", {
+      requestId: req.id,
+      outcome,
+      ...(status >= 500 ? errorFields(error) : { error: error.message, answer: error.cause?.message, answerStatus: error.cause?.status || undefined }),
+    });
   }
   return backToPortal(res, "dinero", outcome);
 }

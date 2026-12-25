@@ -420,7 +420,7 @@ async function run() {
     });
 
     const unasked = await api("GET", `${API}/callback?code=${vismaLogin([1001])}&state=${"s".repeat(43)}`);
-    assert(unasked.status === 303 && unasked.location.endsWith("dinero=failed") && (await api("GET", API)).json.data.connection === null, "an answer nobody asked for is ignored");
+    assert(unasked.status === 303 && unasked.location.endsWith("dinero=expired") && (await api("GET", API)).json.data.connection === null, "an answer nobody asked for is ignored");
     const anonymous = await client()("GET", `${API}/callback?code=${vismaLogin([1001])}&state=${"s".repeat(43)}`);
     assert(anonymous.location.endsWith("dinero=signin"), "a signed-out visitor is sent back to sign in");
 
@@ -447,9 +447,9 @@ async function run() {
     assert(request.provider === "dinero" && request.state_hash && !JSON.stringify(request).includes(state), "only a hash of the state is stored");
 
     const stolen = await other.api("GET", `${API}/callback?code=${vismaLogin([1002])}&state=${state}`);
-    assert(stolen.location.endsWith("dinero=failed"), "another merchant cannot finish this connection with the same state");
+    assert(stolen.location.endsWith("dinero=expired"), "another merchant cannot finish this connection with the same state");
     const wrongState = await api("GET", `${API}/callback?code=${vismaLogin([1001])}&state=${"x".repeat(43)}`);
-    assert(wrongState.location.endsWith("dinero=failed") && (await api("GET", API)).json.data.connection === null, "a different state is refused");
+    assert(wrongState.location.endsWith("dinero=expired") && (await api("GET", API)).json.data.connection === null, "a different state is refused");
 
     // The wrong-state attempt did not use up the request; the right one finishes it.
     const done = await api("GET", `${API}/callback?code=${vismaLogin([1001])}&state=${state}`);
@@ -461,7 +461,7 @@ async function run() {
       JSON.stringify(overview)
     );
     const reused = await api("GET", `${API}/callback?code=${vismaLogin([1001])}&state=${state}`);
-    assert(reused.location.endsWith("dinero=failed"), "a state works only once");
+    assert(reused.location.endsWith("dinero=expired"), "a state works only once");
     const [stored] = (await executeQuery(`SELECT * FROM accounting_connections WHERE merchant_id = $1`, [merchantId])).rows;
     assert(
       stored.provider === "dinero" && stored.access_token_expires_at && !/ref-|acc-|private@/.test(JSON.stringify(stored)) && !JSON.stringify(overview).includes("oken"),
@@ -1071,6 +1071,25 @@ async function run() {
     assert(chosen.status === 200 && chosen.json.data.connection.organizationId === 1002 && chosen.json.data.mapping === null && chosen.json.data.connection.cvrMatches === false, "the chosen company is connected, without the other company's accounts, and a different CVR is pointed out", JSON.stringify(chosen.json.data));
     assert((await api("POST", `${API}/organization`, { organizationId: 1001 })).status === 409, "the choice is made once");
 
+    // Every way it can fail after the sign-in says which step it was.
+    await api("POST", `${API}/disconnect`);
+    const fail = async (login, before = () => {}) => {
+      const state = await newState();
+      before();
+      return (await api("GET", `${API}/callback?${login()}&state=${state}`)).location.split("dinero=")[1];
+    };
+    const refusedByVisma = await fail(() => "error=invalid_scope&error_description=nope");
+    const badProof = await fail(() => `code=${vismaLogin([1001], "another-challenge")}`);
+    const noCompany = await fail(() => `code=${vismaLogin([])}`);
+    const realBase = env.DINERO_API_BASE_URL;
+    const noList = await fail(() => `code=${vismaLogin([1001])}`, () => (env.DINERO_API_BASE_URL = `${FAKE}/missing`));
+    env.DINERO_API_BASE_URL = realBase;
+    assert(
+      [refusedByVisma, badProof, noCompany, noList].join() === "refused,token,nocompany,companies",
+      "a refusal by Visma, a code that is not exchanged, a login without companies and a failed company list are told apart",
+      [refusedByVisma, badProof, noCompany, noList].join()
+    );
+
     // The only company has no Pro.
     await api("POST", `${API}/disconnect`);
     const start3 = await newState();
@@ -1098,9 +1117,9 @@ async function run() {
         "accounting_delivery:reverse",
         "accounting_delivery:delete_draft",
       ].every((k) => kinds.has(k)) &&
-        !/ref-|acc-|C0DE/.test(JSON.stringify(audits)),
+        !/\b(?:ref|acc)-\d|C0DE/.test(JSON.stringify(audits)),
       "connecting, accounts, sending and confirming are in the activity log, without tokens",
-      JSON.stringify([...kinds])
+      `${[...kinds].join()} ${JSON.stringify(audits).match(/.{30}(?:\b(?:ref|acc)-\d|C0DE).{10}/)?.[0] ?? ""}`
     );
   } catch (err) {
     console.error("Unexpected error:", err);

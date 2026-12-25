@@ -63,7 +63,7 @@ async function assertNoOtherSystem(merchantId, provider, executor = db) {
 
 const connectAgain = (provider) =>
   new ApiError(409, `${label(provider)} no longer accepts this connection. Connect again.`, [{ code: provider === "dinero" ? "DINERO_AUTH" : "ECONOMIC_AUTH" }]);
-const startAgain = () => new ApiError(409, "Start the connection again from the portal.");
+const startAgain = () => new ApiError(409, "Start the connection again from the portal.", [{ code: "CONNECT_EXPIRED" }]);
 const noPro = () =>
   new ApiError(409, "This Dinero company does not have Dinero Pro or Total. StarPay needs one of them to send vouchers.", [{ code: "DINERO_NO_PRO" }]);
 
@@ -338,13 +338,16 @@ export async function finishDineroConnect(merchantId, actorUserId, { code, state
     )
     .returning();
   if (!request) throw startAgain();
-  const toApi = (error) => {
-    throw toApiError(error, "dinero");
+  // Which step failed goes to the portal (`code`), and what Visma or Dinero answered goes to the log (`cause`).
+  const failedAt = (code) => (error) => {
+    const shown = toApiError(error, "dinero");
+    if (shown !== error) Object.assign(shown, { errors: [{ code }], cause: error });
+    throw shown;
   };
-  const tokens = await dinero.exchangeCode(code, state).catch(toApi);
-  if (!tokens.refreshToken) throw new ApiError(409, "Visma did not give StarPay lasting access. Connect again and accept all the access StarPay asks for.");
-  const organizations = await dinero.listOrganizations(tokens.accessToken).catch(toApi);
-  if (!organizations.length) throw new ApiError(409, "This Visma login has no Dinero company.");
+  const tokens = await dinero.exchangeCode(code, state).catch(failedAt("DINERO_TOKEN"));
+  if (!tokens.refreshToken) throw new ApiError(409, "Visma did not give StarPay lasting access. Connect again and accept all the access StarPay asks for.", [{ code: "DINERO_NO_REFRESH" }]);
+  const organizations = await dinero.listOrganizations(tokens.accessToken).catch(failedAt("DINERO_COMPANIES"));
+  if (!organizations.length) throw new ApiError(409, "This Visma login has no Dinero company.", [{ code: "DINERO_NO_COMPANY" }]);
   if (organizations.length === 1) {
     await connectDinero(merchantId, actorUserId, tokens, organizations[0]);
     return "connected";

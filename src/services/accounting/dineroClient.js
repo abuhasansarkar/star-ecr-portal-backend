@@ -150,7 +150,7 @@ async function tokenRequest(params) {
   // invalid_grant: the code was used or the refresh token is gone (access withdrawn, or the year is over).
   // invalid_client: StarPay's own client id or secret is wrong.
   if (res.status === 401 || ["invalid_grant", "invalid_client", "unauthorized_client"].includes(json?.error)) {
-    throw new DineroError("auth", "Visma Connect no longer accepts this access.", res.status);
+    throw new DineroError("auth", `Visma Connect no longer accepts this access (${String(json?.error || res.status).slice(0, 60)}).`, res.status);
   }
   throw new DineroError("rejected", String(json?.error_description || json?.error || `Visma Connect refused (${res.status}).`).slice(0, 300), res.status);
 }
