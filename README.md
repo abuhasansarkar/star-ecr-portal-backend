@@ -37,6 +37,8 @@ npm run dev                   # http://localhost:5000, restarts on change
 | `npm run test:skat` | Till signing: format checks (no database), then the HTTP suite |
 | `npm run test:till` | Cash in/out and till logs |
 | `npm run saft:validate` | Check generated SAF-T files against the XSD in `compliance/saft/` |
+| `npm run demo:catalog -- --email <merchant>` | Demo products with scannable barcodes, for testing a scanner on any server. Preview by default; `--commit` imports and links the pant, `--reset` restores the demo values, `--pause` pauses them again. Without a server shell, upload `scripts/demo/barcode-demo-products.csv` in the portal (Products → Import). Print `scripts/demo/barcode-sheet.html` to scan (regenerate it with `-- --sheet`) |
+| `npm run test:barcode` / `test:demo` | Barcode look-up (`GET /products/barcode/:code`) and the demo catalog |
 
 ## Layout
 

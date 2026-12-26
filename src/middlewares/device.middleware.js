@@ -18,6 +18,8 @@ const DEVICE_ALLOWLIST = [
   ["GET", /^\/devices\/me$/],
   ["GET", /^\/products$/],
   ["GET", /^\/products\/sync$/],
+  // Scanner look-up by barcode (exact match, active products only).
+  ["GET", /^\/products\/barcode\/[^/]+$/],
   ["GET", new RegExp(`^/products/${UUID}$`)],
   ["GET", /^\/categories$/],
   ["GET", /^\/taxes$/],

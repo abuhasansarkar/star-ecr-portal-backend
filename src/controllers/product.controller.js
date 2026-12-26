@@ -1,6 +1,7 @@
 import {
   listProducts,
   getProductById,
+  findProductByBarcode,
   getProductPriceHistory,
   setProductLinks,
   createProduct,
@@ -21,6 +22,19 @@ export async function handleListProducts(req, res, next) {
   try {
     const result = await listProducts(req.user.id, req.validated?.query || req.query);
     return res.status(200).json(new ApiResponse(200, result, "Products retrieved successfully"));
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** Scanner look-up: GET /products/barcode/:code (portal and paired tills). */
+export async function handleGetProductByBarcode(req, res, next) {
+  try {
+    const { code } = req.validated?.params || req.params;
+    // A till never sells a paused product, whatever it asks for.
+    const includeInactive = !req.device && req.validated?.query?.includeInactive === true;
+    const product = await findProductByBarcode(req.user.id, code, { includeInactive });
+    return res.status(200).json(new ApiResponse(200, product, "Product found"));
   } catch (error) {
     next(error);
   }

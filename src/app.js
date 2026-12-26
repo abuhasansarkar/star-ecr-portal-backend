@@ -86,6 +86,9 @@ const cvrLimiter = rateLimit({
 const catalogWriteLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 180,
+  // Writes only: reads (barcode scans, till sync, list pages) are signed-in and cheap, and every till
+  // in a shop shares one IP, so counting each scan would stop a busy checkout.
+  skip: (req) => req.method === "GET" || req.method === "HEAD",
   standardHeaders: true,
   legacyHeaders: false,
   message: {
