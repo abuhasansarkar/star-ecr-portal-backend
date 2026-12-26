@@ -53,6 +53,16 @@ export const listProductsQuerySchema = z.object({
   }),
 });
 
+export const barcodeLookupSchema = z.object({
+  params: z.object({
+    code: z.string().min(1, "Scan or enter a barcode").max(80, "Barcode is too long"),
+  }),
+  query: z.object({
+    // Portal look-ups may also find paused products; tills never sell them.
+    includeInactive: queryBool.optional(),
+  }),
+});
+
 export const productIdParamSchema = z.object({
   params: uuidParam,
 });

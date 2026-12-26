@@ -502,6 +502,74 @@ export async function getProductById(merchantId, productId) {
   return product;
 }
 
+// AIM symbology identifier some scanners put in front of the data (e.g. "]E0" for EAN-13).
+const AIM_PREFIX = /^\][A-Za-z][0-9]/;
+const GTIN_LENGTHS = [8, 12, 13, 14];
+
+/**
+ * What a scanner sends, cleaned up: no surrounding whitespace, no Enter/Tab suffix, no AIM prefix.
+ * Internal codes ("1001") are kept exactly as typed.
+ */
+export function cleanScannedBarcode(raw) {
+  // eslint-disable-next-line no-control-regex
+  return String(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().replace(AIM_PREFIX, "").trim();
+}
+
+/**
+ * Spellings of one scanned code that GS1 treats as the same product. GTIN-8/12/13/14 are equal once
+ * zero-padded to 14 digits, so a UPC-A scan ("012345678905") finds a product saved as EAN-13
+ * ("0012345678905") and the other way round. Only codes that look like a GTIN are widened; short
+ * shop codes such as "1001" must match exactly, never "100001".
+ */
+export function barcodeCandidates(code) {
+  const candidates = new Set([code]);
+  if (/^\d+$/.test(code) && GTIN_LENGTHS.includes(code.length)) {
+    const significant = code.replace(/^0+/, "");
+    for (const len of GTIN_LENGTHS) {
+      if (len >= significant.length) candidates.add(significant.padStart(len, "0"));
+    }
+  }
+  return [...candidates];
+}
+
+/**
+ * Product for a scanned barcode, with its price, VAT and auto-added linked products (bottle
+ * deposit). Exact match only (unlike the list search, which also matches parts of names).
+ * Paused products are refused with PRODUCT_INACTIVE unless `includeInactive` (portal look-ups).
+ */
+export async function findProductByBarcode(merchantId, rawCode, { includeInactive = false } = {}) {
+  const code = cleanScannedBarcode(rawCode);
+  if (!code) throw new ApiError(400, "Scan or enter a barcode.", [{ code: "BARCODE_REQUIRED" }]);
+
+  const candidates = barcodeCandidates(code);
+  const rows = await db
+    .select({ product: products, category: productCategories, tax: taxes, revenueAccount: revenueAccounts })
+    .from(products)
+    .leftJoin(productCategories, eq(products.categoryId, productCategories.id))
+    .leftJoin(taxes, eq(products.taxId, taxes.id))
+    .leftJoin(revenueAccounts, eq(products.revenueAccountId, revenueAccounts.id))
+    .where(and(eq(products.merchantId, merchantId), isNull(products.deletedAt), inArray(products.barcode, candidates)));
+
+  if (rows.length === 0) {
+    throw new ApiError(404, `No product has the barcode ${code}.`, [{ code: "PRODUCT_NOT_FOUND", barcode: code }]);
+  }
+  // Prefer the exact spelling that was scanned, then an active product.
+  rows.sort(
+    (a, b) =>
+      Number(b.product.barcode === code) - Number(a.product.barcode === code) ||
+      Number(b.product.isActive) - Number(a.product.isActive)
+  );
+  const product = mapJoinedProduct(rows[0]);
+  if (!product.isActive && !includeInactive) {
+    throw new ApiError(409, `${product.name} is paused and cannot be sold. Turn it on under Products.`, [
+      { code: "PRODUCT_INACTIVE", barcode: product.barcode, productId: product.id, name: product.name },
+    ]);
+  }
+  applyMarginThreshold([product], await getLowMarginPct(merchantId));
+  await attachLinks(db, merchantId, [product]);
+  return { ...product, scannedCode: code };
+}
+
 export async function listProductsByCategory(merchantId, categoryId, { includeInactive = false } = {}) {
   const [category] = await db
     .select()
