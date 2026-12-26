@@ -161,6 +161,35 @@ async function run() {
       };
       await runAll(folder.item);
     }
+
+    // The collection is also run against live servers: it may only change what the run itself created.
+    console.log("\n--- Clean-up guards ---");
+    const guard = (ok, name, detail = "") => {
+      if (ok) {
+        passed++;
+        console.log(`✅ PASS: ${name}`);
+      } else {
+        failed++;
+        failures.push(name);
+        console.log(`❌ FAIL: ${name} ${detail}`);
+      }
+    };
+    const [plan] = (await executeQuery(
+      `SELECT archived FROM platform_plan_versions WHERE code = $1 ORDER BY effective_at DESC, id DESC LIMIT 1`,
+      [`pm${vars.runId}`]
+    )).rows;
+    guard(plan?.archived === true, "the plan the run created ends archived (merchants never see it)", JSON.stringify(plan));
+    const [device] = vars.adminDeviceId
+      ? (await executeQuery(`SELECT merchant_id FROM pos_registers WHERE id::text = $1`, [vars.adminDeviceId])).rows
+      : [];
+    guard(!device || device.merchant_id === vars.merchantId, "device revoke/replace only touched the run's own till", JSON.stringify(device));
+    guard(!vars.subscriptionId || vars.subscriptionId === vars.merchantId, "the subscription change only touched the run's own merchant", vars.subscriptionId);
+    const [invite] = vars.staffInvitationId
+      ? (await executeQuery(`SELECT email FROM platform_invitations WHERE id::text = $1`, [vars.staffInvitationId])).rows
+      : [];
+    guard(!invite || invite.email === `agent${vars.runId}@example.test`, "the invitation revoke only touched the run's own invitation", JSON.stringify(invite));
+    const [setting] = (await executeQuery(`SELECT value FROM platform_settings WHERE key = 'support_access_minutes'`)).rows;
+    guard(!setting || String(setting.value) === String(vars.supportAccessMinutes), "the settings step wrote back the value it read", JSON.stringify([setting, vars.supportAccessMinutes]));
   } catch (error) {
     console.error("Suite crashed:", error);
     failed++;
