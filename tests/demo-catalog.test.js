@@ -74,7 +74,8 @@ async function run() {
   const codes = new Set(rows.map((r) => r.productCode));
   assert(Object.entries(DEMO_LINKS).every(([a, b]) => codes.has(a) && codes.has(b)), "every pant link points at demo products");
   assert(rows.some((r) => r.barcode.length === 8) && rows.some((r) => printedCode(r.barcode).length === 12), "the sheet covers EAN-8 and UPC-A as well as EAN-13");
-  const sheet = await readFile(DEMO_SHEET_PATH, "utf8");
+  // Git on Windows may check the file out with CRLF line endings.
+  const sheet = (await readFile(DEMO_SHEET_PATH, "utf8")).replace(/\r\n/g, "\n");
   assert(sheet === renderBarcodeSheet(rows), "the committed barcode sheet matches the CSV (regenerate with npm run demo:catalog -- --sheet)");
   assert(gtinIsValid("5701234567899") && !gtinIsValid("5701234567892") && !gtinIsValid("1001"), "check-digit helper accepts good and refuses bad codes");
 
